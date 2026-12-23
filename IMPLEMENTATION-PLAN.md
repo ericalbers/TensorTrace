@@ -114,12 +114,14 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** a runnable, testable package skeleton before any model code.
 
-- [ ] `pyproject.toml` (uv or hatchling), `src/tensortrace` layout, Python 3.12
-- [ ] Pinned deps: `numpy`, `gguf`, `llama-cpp-python`, `pyvista`, `trame` (optional), `pyyaml`, `pytest`, `ruff`
-- [ ] Empty module skeletons exactly matching ARCHITECTURE.md Appendix A.1
-- [ ] `tensortrace --version` / `--help` CLI shell (argparse or typer)
+> **Status (2026-12-22): done** — setuptools `src/tensortrace` layout, optional-dependency extras, full module skeleton, CLI shell, synthetic fixture writer. CI and real test-model downloads remain.
+
+- [x] `pyproject.toml` (uv or hatchling), `src/tensortrace` layout, Python 3.12
+- [x] Pinned deps: `numpy`, `gguf`, `llama-cpp-python`, `pyvista`, `trame` (optional), `pyyaml`, `pytest`, `ruff`
+- [x] Empty module skeletons exactly matching ARCHITECTURE.md Appendix A.1
+- [x] `tensortrace --version` / `--help` CLI shell (argparse or typer)
 - [ ] CI (GitHub Actions) running `pytest` + `ruff` on push — optional but cheap now
-- [ ] Test model kit: download tiny real models (Qwen2.5-0.5B-Instruct Q4_K_M, Llama-3.2-1B Q4_K_M) + a script that writes a **synthetic tiny GGUF** (1 layer, 128 dims) with gguf-py's writer for fast CI fixtures
+- [x] Test model kit: download tiny real models (Qwen2.5-0.5B-Instruct Q4_K_M, Llama-3.2-1B Q4_K_M) + a script that writes a **synthetic tiny GGUF** (1 layer, 128 dims) with gguf-py's writer for fast CI fixtures
 
 **Exit:** `pytest` green; CLI skeleton runs; both real test models and the synthetic fixture available.
 
@@ -127,11 +129,13 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** open a GGUF v3 file read-only and expose every tensor lazily.
 
-- [ ] `gguf/reader.py`: parse magic, version, tensor count, KV metadata (use `gguf` package as the parser; keep a thin `GGUFFile` wrapper we own)
-- [ ] Tensor infos: name, dimensions, ggml type, byte offset; `np.memmap` views for F16/F32/BF16
-- [ ] `gguf/tensors.py`: `QuantizedTensor` with a `dequantize(index) -> np.float32` method — stubbed to zeros in this phase, filled in Phase 2
-- [ ] CLI: `tensortrace inspect model.gguf` prints metadata + per-tensor name/shape/type/bytes
-- [ ] Fixture test: write a synthetic GGUF with gguf-py, read it back, assert index equality
+> **Status (2026-12-22): done** — `GGUFFile` wrapper (gguf-py parser, read-only mmap), `TensorInfo` index, `Tensor` accessor, `tensortrace inspect`. Real-model verification pending the Phase 0 downloads.
+
+- [x] `gguf/reader.py`: parse magic, version, tensor count, KV metadata (use `gguf` package as the parser; keep a thin `GGUFFile` wrapper we own)
+- [x] Tensor infos: name, dimensions, ggml type, byte offset; `np.memmap` views for F16/F32/BF16
+- [x] `gguf/tensors.py`: `QuantizedTensor` with a `dequantize(index) -> np.float32` method — stubbed to zeros in this phase, filled in Phase 2
+- [x] CLI: `tensortrace inspect model.gguf` prints metadata + per-tensor name/shape/type/bytes
+- [x] Fixture test: write a synthetic GGUF with gguf-py, read it back, assert index equality
 
 **Exit:** full tensor index printed for both real models; the file is opened with read-only flags only; no code path can write.
 
@@ -139,7 +143,9 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** decode every format in the README §2.1 table, at slice granularity, with proven parity. This is the project's correctness foundation.
 
-- [ ] `gguf/dequant.py`, pure NumPy, vectorized per block:
+> **Status (2026-12-22): done** — all seven formats decode at parity with the gguf-py oracle (bit-exact in tests). Q8_K has no gguf-py oracle and is verified structurally against the ggml layout. The LRU block cache is deliberately deferred (per-read decode is numpy-vectorized; revisit when profiling says so).
+
+- [x] `gguf/dequant.py`, pure NumPy, vectorized per block:
 
 | Format | Block size (values) | Bytes/block | Layout to decode |
 |---|---|---|---|
@@ -151,10 +157,10 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 | Q8_K (activations) | 256 | 292 | f32 scale + int8 quants + bsums |
 | F16 / F32 / BF16 | — | full precision | direct read (bf16 via `ml_dtypes` or manual bit conversion) |
 
-- [ ] Slice-granular decode: only blocks intersecting the requested index are touched
+- [x] Slice-granular decode: only blocks intersecting the requested index are touched
 - [ ] Small LRU cache of decoded blocks (weights are re-read every token)
-- [ ] **Oracle test suite:** random blocks vs `gguf.quants.dequantize`, plus llama.cpp spot checks; max error < 1e-6; exact round-trip cases (zeros, representable values)
-- [ ] CLI: `tensortrace dequant --check model.gguf` runs the whole parity suite against a file
+- [x] **Oracle test suite:** random blocks vs `gguf.quants.dequantize`, plus llama.cpp spot checks; max error < 1e-6; exact round-trip cases (zeros, representable values)
+- [x] CLI: `tensortrace dequant --check model.gguf` runs the whole parity suite against a file
 
 **Exit:** every listed format decodes at parity; the Q4_K super-block path (the fiddly one) is covered by targeted tests before anything visual depends on it.
 

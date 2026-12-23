@@ -1,0 +1,49 @@
+"""Edit records and enums (ARCHITECTURE.md Appendix A.2).
+
+The edit layer depends on nothing below it in the package graph; ``ExecPoint``
+is referenced only as a string annotation to keep the ``edits`` package free
+of runtime ``exec`` imports.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum, auto
+
+
+class EditScope(Enum):
+    WEIGHT = auto()
+    ACTIVATION = auto()
+    STRUCTURAL = auto()
+
+
+class Lifetime(Enum):
+    STEP = auto()
+    TOKEN = auto()
+    SESSION = auto()
+
+
+class EditOp(Enum):
+    SET = auto()
+    ZERO = auto()
+    SCALE = auto()
+    ADD = auto()
+    CLAMP = auto()
+    MASK = auto()
+    FREEZE = auto()
+
+
+@dataclass(frozen=True)
+class EditRecord:
+    """One entry in the patch table; corresponds to Part II section 10."""
+
+    tensor: str
+    index: tuple[int | slice, ...]          # element or slice coordinates
+    op: EditOp
+    value: float | tuple[float, ...]        # operand: factor, bound, delta, ...
+    scope: EditScope
+    lifetime: Lifetime
+    label: str                              # user-facing name, e.g. "disable neuron 1342"
+    created_at: "ExecPoint"
+    original_value: float | None = None     # dequantized value before the edit
+    original_block: bytes | None = None     # retained for exact "bake" revert

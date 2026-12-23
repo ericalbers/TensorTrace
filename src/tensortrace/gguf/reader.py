@@ -1,0 +1,172 @@
+"""Thin read-only wrapper over the GGUF format.
+
+The ``gguf`` (gguf-py) package does the low-level parsing; this module owns the
+API TensorTrace actually uses: a lazy, read-only view over the file with a
+per-tensor :class:`TensorInfo` and on-demand byte access. The GGUF file is
+opened read-only and there is no code path that writes to it (spec Part II,
+section 16).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+
+import numpy as np
+from numpy.typing import NDArray
+
+from gguf.constants import GGMLQuantizationType as Q
+from gguf.constants import GGUFValueType
+from gguf.gguf_reader import GGUFReader, ReaderField
+
+from . import dequant
+from .tensors import Tensor
+
+__all__ = ["GGUFFile", "TensorInfo"]
+
+
+@dataclass(frozen=True)
+class TensorInfo:
+    """Static description of one tensor in the file (no data is read)."""
+
+    name: str
+    shape: tuple[int, ...]
+    qtype: Q
+    n_elements: int
+    n_bytes: int
+    data_offset: int
+
+    @property
+    def is_quantized(self) -> bool:
+        return self.qtype in dequant.BLOCKED_TYPES
+
+    @property
+    def block_size(self) -> int:
+        return dequant.block_size(self.qtype)
+
+    @property
+    def n_blocks(self) -> int:
+        return self.n_elements // self.block_size
+
+    @property
+    def element_size(self) -> int:
+        return dequant.element_size(self.qtype)
+
+    def __str__(self) -> str:
+        return (
+            f"{self.name:<44} shape={str(self.shape):<18} type={self.qtype.name:<6}"
+            f" elems={self.n_elements:<10} bytes={self.n_bytes}"
+        )
+
+
+def _field_value(field: ReaderField) -> Any:
+    """Convert a gguf-py ``ReaderField`` into a plain Python value."""
+    types = field.types
+    if types[0] == GGUFValueType.STRING:
+        return bytes(field.parts[field.data[0]]).decode("utf-8", errors="replace")
+    if types[0] == GGUFValueType.ARRAY:
+        if len(types) > 1 and types[1] == GGUFValueType.STRING:
+            return [bytes(field.parts[i]).decode("utf-8", errors="replace") for i in field.data]
+        values = [field.parts[i][0] for i in field.data]
+        return np.array(values)
+    return field.parts[field.data[0]][0].item()
+
+
+class GGUFFile:
+    """Read-only, lazy view over a GGUF v3 model file.
+
+    The file is memory-mapped read-only; tensor bytes are never copied unless
+    the caller asks for them (and even then dequantization produces fresh
+    float32 arrays, never writes into the mmap).
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._reader = GGUFReader(self.path, mode="r")
+        self.tensor_infos: dict[str, TensorInfo] = {}
+        for t in self._reader.tensors:
+            # gguf-py leaves tensor dims in on-disk (ggml) order, which is the
+            # reverse of the numpy-order value shape; reverse them here.
+            self.tensor_infos[t.name] = TensorInfo(
+                name=t.name,
+                shape=tuple(int(d) for d in reversed(t.shape)),
+                qtype=Q(t.tensor_type),
+                n_elements=int(t.n_elements),
+                n_bytes=int(t.n_bytes),
+                data_offset=int(t.data_offset),
+            )
+        self.fields: Mapping[str, Any] = {
+            name: _field_value(field) for name, field in self._reader.fields.items()
+        }
+        self.metadata: Mapping[str, Any] = {
+            name: value for name, value in self.fields.items() if not name.startswith("GGUF.")
+        }
+
+    # ------------------------------------------------------------------ info
+
+    @property
+    def version(self) -> int:
+        return int(self.fields.get("GGUF.version", 0))
+
+    @property
+    def architecture(self) -> str:
+        return str(self.metadata.get("general.architecture", "unknown"))
+
+    @property
+    def name(self) -> str:
+        return str(self.metadata.get("general.name", self.path.stem))
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.metadata.get(key, default)
+
+    def tensor_names(self) -> list[str]:
+        return list(self.tensor_infos)
+
+    # ------------------------------------------------------------------ data
+
+    def read_tensor_bytes(self, name: str) -> NDArray[np.uint8]:
+        """Return a read-only uint8 view of the tensor's raw stored bytes."""
+        info = self._info(name)
+        view = self._reader.data[info.data_offset : info.data_offset + info.n_bytes]
+        view = np.asarray(view, dtype=np.uint8)
+        view.flags.writeable = False
+        return view
+
+    def tensor(self, name: str) -> Tensor:
+        return Tensor(self, self._info(name))
+
+    def _info(self, name: str) -> TensorInfo:
+        try:
+            return self.tensor_infos[name]
+        except KeyError:
+            raise KeyError(f"no tensor named {name!r} in {self.path.name}") from None
+
+    def iter_tensors(self) -> Iterator[tuple[str, TensorInfo]]:
+        yield from self.tensor_infos.items()
+
+    # ------------------------------------------------------------ lifecycle
+
+    def close(self) -> None:
+        """Release the mmap. The object is unusable afterwards."""
+        reader = getattr(self, "_reader", None)
+        if reader is not None:
+            data = getattr(reader, "data", None)
+            if isinstance(data, np.memmap):
+                try:
+                    data._mmap.close()
+                except Exception:
+                    pass
+            self._reader = None
+
+    def __enter__(self) -> "GGUFFile":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __repr__(self) -> str:
+        return (
+            f"GGUFFile(path={self.path.name!r}, arch={self.architecture!r}, "
+            f"tensors={len(self.tensor_infos)})"
+        )
