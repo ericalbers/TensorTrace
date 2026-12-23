@@ -542,3 +542,53 @@ def run_shell(model_path: str, prompt: str = "", tokenizer: str = "auto") -> int
     code = app.exec()
     shell.close()
     return code
+
+
+def run_fly(model_path: str, prompt: str = "", max_tokens: int = 0,
+            tokenizer: str = "auto", max_per_row: int = 512) -> int:
+    """Bare 3D flight viewport used by ``tensortrace fly``.
+
+    A minimal QMainWindow with nothing but the PyVista viewport, the HUD,
+    and game-style fly controls (W A S D + E/Q, Shift fast, -/+ speed). The
+    prompt's forward pass (if any) runs before the window appears, so the
+    scene is already populated when you start flying. Returns the Qt exit
+    code.
+    """
+    from PySide6.QtWidgets import QApplication, QMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    gguf = GGUFFile(model_path)
+    from tensortrace.exec import ModelDesc
+    desc = ModelDesc.from_gguf(gguf)
+    graph = SceneGraph(desc, max_per_row=max_per_row)
+
+    window = QMainWindow()
+    from pyvistaqt import QtInteractor
+    viewport = QtInteractor(window)
+    renderer = SceneRenderer(graph, plotter=viewport, off_screen=False)
+    renderer.enable_hud(gguf)
+    renderer.enable_fly_controls()
+    window.setCentralWidget(viewport)
+    window.setWindowTitle(f"TensorTrace fly — {gguf.name}")
+    window.resize(1400, 900)
+
+    tok = _make_fly_tokenizer(gguf, model_path, tokenizer)
+    stepper = ExecutionStepper(gguf, tok)
+    for ev in stepper.run(prompt, max_new_tokens=max_tokens):
+        graph.on_event(ev)
+        renderer.hud.on_event(ev)
+    renderer.update()
+
+    window.show()
+    code = app.exec()
+    renderer.close()
+    gguf.close()
+    return code
+
+
+def _make_fly_tokenizer(gguf, model_path: str, choice: str):
+    if choice == "char":
+        vocab = gguf.tensor_infos["token_embd.weight"].shape[0] \
+            if "token_embd.weight" in gguf.tensor_infos else 256
+        return CharTokenizer(vocab)
+    return LlamaCppTokenizer(model_path)

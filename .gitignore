@@ -7,3 +7,6 @@ build/
 .pytest_cache/
 .ruff_cache/
 *.gguf
+
+# rendered frame output
+frames/

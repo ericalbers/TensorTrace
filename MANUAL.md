@@ -372,6 +372,19 @@ height of the layer stack), and the on-screen hint in the lower-left corner
 reminds you of the bindings. The same controls work if you call
 `renderer.enable_fly_controls()` before `renderer.show()`.
 
+**Fly-only mode** — a bare 3D window with nothing but the scene, the HUD,
+and the flight controls, no debugger docks:
+
+```bash
+tensortrace fly models/Qwen3-0.6B-Q4_K_M.gguf \
+  --prompt "The meaning of life" --max-tokens 5 --tokenizer llamacpp
+```
+
+The prompt's forward pass runs before the window opens, so the scene is
+already populated (spheres, attention arcs, token strip) when you start
+flying. The full shell (`tensortrace ui`) also has flight enabled by
+default, plus stepping, breakpoints, and editing.
+
 ### 5.9 The HUD overlay
 
 The viewport carries a heads-up display (see section 5.7 for the panel

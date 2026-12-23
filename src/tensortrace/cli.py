@@ -155,6 +155,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_script.add_argument("--out", default="sidecar-patch.json",
                           help="output path for 'sidecar'")
 
+    p_fly = sub.add_parser("fly", help="fly around a model in a bare 3D window")
+    p_fly.add_argument("model", help="path to a .gguf file")
+    p_fly.add_argument("--prompt", default="",
+                       help="prompt to run before flying (populates the scene)")
+    p_fly.add_argument("--max-tokens", type=int, default=0,
+                       help="extra tokens to generate (0 = prompt only)")
+    p_fly.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"),
+                       default="auto")
+    p_fly.add_argument("--max-per-row", type=int, default=512,
+                       help="cap channel-row spheres")
+
     return parser
 
 
@@ -576,6 +587,14 @@ def cmd_ablate(args: argparse.Namespace) -> int:
         gguf.close()
 
 
+def cmd_fly(args: argparse.Namespace) -> int:
+    """Open a bare 3D window with fly controls (WASD/EQ) around the model."""
+    from tensortrace.ui.shell import run_fly
+
+    return run_fly(args.model, prompt=args.prompt, max_tokens=args.max_tokens,
+                   tokenizer=args.tokenizer, max_per_row=args.max_per_row)
+
+
 def cmd_script(args: argparse.Namespace) -> int:
     """Apply an edit script (replay + diff) or export a sidecar patch."""
     from tensortrace.edits import PatchTable, export_patch, load_script
@@ -644,6 +663,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_ablate(args)
         if args.command == "script":
             return cmd_script(args)
+        if args.command == "fly":
+            return cmd_fly(args)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2
