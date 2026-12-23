@@ -52,3 +52,7 @@ class EditRecord:
     # ``dynamic(values, layer)`` on the write path; the result replaces
     # ``value`` for that application. Kept out of the A.2 contract on purpose.
     dynamic: "Callable | None" = None
+    # Phase-10 extension: the block index of a baked-in-memory edit (set by
+    # PatchTable.put_baked), so remove()/revert_all() can drop the baked
+    # bytes and restore the pristine block exactly.
+    baked_block: int | None = None

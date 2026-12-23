@@ -36,6 +36,7 @@ from tensortrace.edits import (
     TampRule,
     apply_chain,
 )
+from tensortrace.analysis import InterventionLog
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import SceneGraph, SceneRenderer, SpherePicker
 
@@ -158,6 +159,7 @@ class TensorTraceShell:
         self.last_point = ExecPoint(-1, OpType.EMBED_LOOKUP, 0)
         self.chain = Chain("tamp")
         self.rule_engine = RuleEngine()
+        self.intervention_log = InterventionLog()
 
         # -- tokenizer ---------------------------------------------------------
         self.tokenizer = self._make_tokenizer(model_path, tokenizer_choice)
@@ -378,6 +380,7 @@ class TensorTraceShell:
         record = build_edit(self.gguf, hit, op, value, lifetime, self.last_point,
                             label=f"{op.name} {hit.tensor}[{hit.index[0]}]")
         self.ledger.commit(record)
+        self.intervention_log.record_edit(record)
         self._refresh_edits()
         self._status(f"edit applied: {record.label} ({lifetime.name})")
 
@@ -429,6 +432,8 @@ class TensorTraceShell:
         records = apply_chain(self.chain, self.last_point)
         for record in records:
             self.ledger.commit(record)
+            self.intervention_log.record_edit(record, source="chain")
+        self.intervention_log.record_chain(self.chain.name, len(records))
         self._refresh_edits()
         self._status(f"chain applied: {len(records)} edit(s)")
 
@@ -473,6 +478,11 @@ class TensorTraceShell:
                 max_new_tokens=3)
             diff = compute_diff(clean, edited, self.desc,
                                 decode=self.tokenizer.decode)
+            self.intervention_log.record_replay("edited", checkpoint.kv_len, 3)
+            self.intervention_log.record_diff(
+                diff.summarize(),
+                flips=sum(1 for td in diff.token_diffs if td.flipped),
+                tokens=len(diff.token_diffs))
             self.graph.set_diff(diff.residual_diffs)
             self.renderer.update()
             summary = diff.summarize().replace("\n", " | ")
@@ -518,6 +528,8 @@ class TensorTraceShell:
     def close(self) -> None:
         self.thread.quit()
         self.thread.wait(2000)
+        if len(self.intervention_log):
+            self.intervention_log.write("tensortrace-interventions.json")
         self.renderer.close()
         self.gguf.close()
 

@@ -503,6 +503,43 @@ in the status bar plus the residual Δ heat in the viewport. The rule row
 adds conditional tamp rules ("whenever `condition`, apply op/value") that
 the executor inserts into the patch table as events fire.
 
+### 5.13 Export, safety, and bake-into-block (Part II §15-16)
+
+**Edit scripts** (`edits/script.py`, JSON or YAML) are declarative records
+of every edit — tensor, index, operation, value, scope, lifetime, label,
+created-at execution point, original value, and original block bytes.
+Reproduce an experiment, or sweep by hand-editing values:
+
+```bash
+tensortrace script apply MODEL session.json --prompt "..." --tokenizer llamacpp
+tensortrace script sidecar MODEL session.json sidecar-patch.json
+```
+
+`sidecar` exports session-scoped weight edits as a GGUF-compatible patch
+file (original value, override, quantization metadata, block bytes) that
+llama.cpp-style tools can apply at load time with the same
+override-after-dequantize semantics.
+
+**Intervention logs** — the shell records every edit, chain application,
+replay, and diff into `tensortrace-interventions.json` on close (also
+usable headless via `analysis.InterventionLog`), consumable by analysis
+scripts.
+
+**Safety** (Part II §16): the executor halts with `NonFiniteValuesError`
+(offending channels named) if an edit produces NaN/Inf instead of silently
+propagating it; `divergence_threshold=` on the stepper records residual-norm
+divergence per layer (`stepper.diverged_layers` /
+`stepper.divergence_events`; `tensortrace step` prints warnings). The GGUF
+file is opened read-only — every code path keeps that guarantee.
+
+**Bake-into-block** (`edits/bake.py`) is now real for Q4_0/Q8_0: the block
+is re-quantized **in memory** and substituted at read time, so the edit
+participates in the block's scale arithmetic (neighbors re-quantize when
+the block scale moves). It is lossy and badged as such; the original block
+bytes are retained and undo restores the pristine block exactly.
+K-quant bakes report `supported=False` with a clear note (gguf-py 0.19 has
+no K-quant quantizer); the exact override remains active either way.
+
 ---
 
 ## 6. Understanding the Event Stream

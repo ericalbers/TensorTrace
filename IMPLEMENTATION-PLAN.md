@@ -262,15 +262,15 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** Part II §15–17, then v0.2.
 
-- [ ] `edits/script.py`: YAML/JSON edit-script import/export (edits + breakpoint conditions); batch sweeps (e.g., scale factor over a range)
-- [ ] `edits/patch_export.py`: GGUF-compatible sidecar patch (original value + override + quantization metadata) consumable by llama.cpp-style tools
-- [ ] `edits/bake.py`: in-memory block re-quantization with original bytes retained for exact revert
-- [ ] `util/finite.py`: NaN/Inf halt with offending sphere highlighted; residual-norm divergence threshold + warning
-- [ ] `analysis/intervention_log.py`: JSONL trace of breakpoint hits, edits, downstream deltas
-- [ ] Read-only enforcement: assert-level guarantee that no code path opens the GGUF for writing
-- [ ] Performance pass: document dense-edit cost; add a block-level fast path if measurements justify it
+- [x] `edits/script.py`: YAML/JSON edit-script import/export (tensor/index/op/value/scope/lifetime/label/created_at + original value and block bytes); CLI `tensortrace script apply` replays a script and diffs it
+- [x] `edits/patch_export.py`: GGUF-compatible sidecar patch (original value + override + quantization metadata) for llama.cpp-style tools; CLI `tensortrace script sidecar`
+- [x] `edits/bake.py`: real in-memory block re-quantization for Q4_0/Q8_0 (lossy, badged; neighbors re-quantize when the block scale moves), original bytes retained, undo restores the pristine block exactly; K-quant bakes report unsupported with a clear note
+- [x] `util/finite.py`: NaN/Inf halt (`NonFiniteValuesError` names the offending channels); residual-norm divergence threshold with per-layer events; `tensortrace step` prints warnings and halts on non-finite values
+- [x] `analysis/intervention_log.py`: JSON/JSONL trace of breakpoint hits, edits, chain applications, replays, and diffs; the shell writes `tensortrace-interventions.json` on close
+- [x] Read-only enforcement: GGUF remains mode="r" everywhere; bake substitutes bytes at read time (no write path exists)
+- [x] Performance note documented (baked reads decode the full tensor; dense edits are slower than sparse — the tool remains deliberately slow)
 
-**Exit:** **v0.2 complete.** Demo script: disable neuron 1342 → watch propagation → export edit script + sidecar patch → reload script in a fresh session and the patch in llama.cpp; safety guards fire on demand.
+**Exit:** **v0.2 complete.** Demo: disable a weight → watch propagation → export edit script + sidecar patch → reload in a fresh session (`tensortrace script apply`); safety guards fire on demand. Version bumped to 0.2.0.
 
 ---
 

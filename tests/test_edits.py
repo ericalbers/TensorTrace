@@ -216,11 +216,19 @@ def test_ledger_describe_entry() -> None:
     assert "[3:7:FFN_GATE]" in text
 
 
-def test_bake_stub_contract() -> None:
-    record = _rec()
-    result = bake_record(object(), record)
-    assert result.supported is False and result.lossy is True
-    assert result.record is record
+def test_bake_contract(llama_model_path: Path, tiny_gguf_path: Path) -> None:
+    # full-precision tensors cannot be baked
+    with GGUFFile(llama_model_path) as gguf:
+        record = _rec(tensor="blk.0.attn_norm.weight")
+        result = bake_record(gguf, record)
+        assert result.supported is False and result.lossy is True
+        assert "quantized" in result.note
+    # K-quant bakes are unavailable in gguf-py 0.19 (clear note, still lossy)
+    with GGUFFile(tiny_gguf_path) as gguf:
+        record = _rec(tensor="blk.0.ffn_gate.weight", index=(0,))
+        result = bake_record(gguf, record)
+        assert result.supported is False and result.lossy is True
+        assert "unavailable" in result.note
 
 
 # ------------------------------------------------------------------ stepper integration

@@ -54,7 +54,43 @@ class PatchTable:
         self._exact: dict[tuple[str, Index], EditRecord] = {}
         self._slices: dict[str, list[EditRecord]] = {}
         self._order: list[EditRecord] = []  # insertion order for apply_many
+        self._baked: dict[tuple[str, int], bytes] = {}  # bake-into-block bytes
         self._lock = threading.RLock()
+
+    # ------------------------------------------------------------ baking
+
+    def put_baked(self, gguf, record: EditRecord):
+        """Bake a single-element edit into its block (in memory) and store it.
+
+        Returns the :class:`~tensortrace.edits.bake.BakeResult`; on success
+        the table's record is replaced with one carrying ``baked_block`` and
+        the baked bytes substitute the block at read time.
+        """
+        from dataclasses import replace
+
+        from .bake import bake_record
+
+        result = bake_record(gguf, record)
+        if not result.supported:
+            return result
+        with self._lock:
+            self.put(replace(record, baked_block=result.block,
+                             original_block=result.original_bytes))
+            self._baked[(record.tensor, result.block)] = result.baked_bytes
+        return result
+
+    def baked_bytes(self, tensor: str) -> dict[int, bytes]:
+        with self._lock:
+            return {block: data for (name, block), data in self._baked.items()
+                    if name == tensor}
+
+    def has_baked(self, tensor: str) -> bool:
+        with self._lock:
+            return any(name == tensor for name, _ in self._baked)
+
+    def _drop_baked(self, record: EditRecord) -> None:
+        if record.baked_block is not None:
+            self._baked.pop((record.tensor, record.baked_block), None)
 
     # ------------------------------------------------------------ mutation
 
@@ -84,6 +120,7 @@ class PatchTable:
             else:
                 self._slices.get(record.tensor, []).remove(record)
             self._order.remove(record)
+            self._drop_baked(record)
             return record
 
     def revert_all(self) -> None:
@@ -92,6 +129,7 @@ class PatchTable:
             self._exact.clear()
             self._slices.clear()
             self._order.clear()
+            self._baked.clear()
 
     def copy(self) -> "PatchTable":
         """Deep-enough copy for branch replays (records are immutable)."""
@@ -114,6 +152,7 @@ class PatchTable:
                     if record in bucket:
                         bucket.remove(record)
                 self._order.remove(record)
+                self._drop_baked(record)
 
     # ------------------------------------------------------------ queries
 

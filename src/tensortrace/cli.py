@@ -141,6 +141,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ablate.add_argument("--top", type=int, default=10,
                           help="channels to report per layer")
 
+    p_script = sub.add_parser(
+        "script", help="edit scripts: apply or export to a sidecar patch")
+    p_script.add_argument("action", choices=("apply", "sidecar"))
+    p_script.add_argument("model", help="path to a .gguf file")
+    p_script.add_argument("script", help="edit script (JSON or YAML)")
+    p_script.add_argument("--prompt", default="",
+                          help="prompt for 'apply' (replay + diff)")
+    p_script.add_argument("--max-new-tokens", type=int, default=3,
+                          help="tokens to generate for 'apply'")
+    p_script.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"),
+                          default="auto")
+    p_script.add_argument("--out", default="sidecar-patch.json",
+                          help="output path for 'sidecar'")
+
     return parser
 
 
@@ -302,6 +316,7 @@ def _event_summary(ev) -> str:
 def cmd_step(args: argparse.Namespace) -> int:
     from tensortrace.exec import CharTokenizer, ExecutionStepper, LlamaCppTokenizer
     from tensortrace.exec.breakpoints import Breakpoint
+    from tensortrace.util.finite import NonFiniteValuesError
 
     with GGUFFile(args.model) as gguf:
         if args.tokenizer == "llamacpp":
@@ -325,21 +340,30 @@ def cmd_step(args: argparse.Namespace) -> int:
                                     condition=args.break_condition)
 
         stepper = ExecutionStepper(gguf, tokenizer)
-        for ev in stepper.run(args.prompt, max_new_tokens=args.max_new_tokens):
-            if args.json:
-                print(json.dumps({
-                    "token_pos": ev.point.token_pos,
-                    "layer": ev.point.layer,
-                    "op": ev.point.op.name,
-                    "tensor": ev.tensor,
-                    "values_shape": None if ev.values is None else list(ev.values.shape),
-                    "selected_experts": list(ev.selected_experts),
-                }))
-            else:
-                print(_event_summary(ev))
-            if breakpoint is not None and breakpoint.matches(ev):
-                print(f"# breakpoint hit: {breakpoint.describe()}")
-                return 0
+        try:
+            for ev in stepper.run(args.prompt, max_new_tokens=args.max_new_tokens):
+                if args.json:
+                    print(json.dumps({
+                        "token_pos": ev.point.token_pos,
+                        "layer": ev.point.layer,
+                        "op": ev.point.op.name,
+                        "tensor": ev.tensor,
+                        "values_shape": None if ev.values is None else list(ev.values.shape),
+                        "selected_experts": list(ev.selected_experts),
+                    }))
+                else:
+                    print(_event_summary(ev))
+                if breakpoint is not None and breakpoint.matches(ev):
+                    print(f"# breakpoint hit: {breakpoint.describe()}")
+                    return 0
+        except NonFiniteValuesError as exc:
+            print(f"# HALTED: {exc}", file=sys.stderr)
+            return 3
+        finally:
+            for divergence in stepper.divergence_events:
+                print(f"# divergence: layer {divergence.layer} "
+                      f"residual norm {divergence.norm:.2f} "
+                      f"[tok {divergence.token_pos}]", file=sys.stderr)
     return 0
 
 
@@ -552,6 +576,49 @@ def cmd_ablate(args: argparse.Namespace) -> int:
         gguf.close()
 
 
+def cmd_script(args: argparse.Namespace) -> int:
+    """Apply an edit script (replay + diff) or export a sidecar patch."""
+    from tensortrace.edits import PatchTable, export_patch, load_script
+    from tensortrace.exec import Branch, ExecutionStepper, run_branch
+    from tensortrace.gguf import GGUFFile
+    from tensortrace.scene import compute_diff
+
+    records = load_script(args.script)
+    if not records:
+        print("script contains no edits")
+        return 2
+    gguf = GGUFFile(args.model)
+    try:
+        if args.action == "sidecar":
+            patch = export_patch(records, gguf, args.out)
+            print(f"{len(patch['edits'])} session-scoped weight edit(s) "
+                  f"written to {args.out}")
+            return 0
+
+        tokenizer = _make_tokenizer(gguf, args.model, args.tokenizer)
+        table = PatchTable()
+        for record in records:
+            table.put(record)
+        stepper = ExecutionStepper(gguf, tokenizer)
+        events = list(stepper.run(args.prompt))
+        checkpoint = stepper.snapshot(created_at=events[-1].point,
+                                      note="script apply")
+        clean = run_branch(gguf, tokenizer, Branch("clean", checkpoint),
+                           max_new_tokens=args.max_new_tokens)
+        edited = run_branch(gguf, tokenizer,
+                            Branch("scripted", checkpoint, patch_table=table),
+                            max_new_tokens=args.max_new_tokens)
+        diff = compute_diff(clean, edited, stepper.model,
+                            decode=tokenizer.decode)
+        print(diff.summarize())
+        if diff.clean_text or diff.edited_text:
+            print(f"\nclean:    {diff.clean_text!r}")
+            print(f"scripted: {diff.edited_text!r}")
+        return 0
+    finally:
+        gguf.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -575,6 +642,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_probe(args)
         if args.command == "ablate":
             return cmd_ablate(args)
+        if args.command == "script":
+            return cmd_script(args)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2

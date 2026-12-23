@@ -25,6 +25,28 @@ if TYPE_CHECKING:
 Index = int | slice | None | tuple[Any, ...]
 
 
+def dequantize_with_blocks(
+    gguf: "GGUFFile", tensor: str, index: Index,
+    replacements: dict[int, bytes],
+) -> NDArray[np.float32]:
+    """Dequantize a tensor with some blocks' raw bytes replaced in memory.
+
+    Bake-into-block (Part II §10.1): the block is re-quantized in memory so
+    the edit participates in the block's scale arithmetic. The GGUF file is
+    never touched — replacements live only in this read. Slightly slower
+    than a plain slice read (full decode + fancy indexing), which is fine
+    because baked edits are rare and the tool is deliberately slow.
+    """
+    info = gguf.tensor_infos[tensor]
+    raw = np.frombuffer(gguf.read_tensor_bytes(tensor), dtype=np.uint8).copy()
+    ts = dequant.type_size(info.qtype)
+    for block, block_bytes in replacements.items():
+        raw[block * ts:(block + 1) * ts] = np.frombuffer(block_bytes, dtype=np.uint8)
+    full = dequant.dequantize(raw, info.qtype).reshape(info.shape)
+    slices, out_shape, _ = normalize_index(index, info.shape)
+    return np.ascontiguousarray(full[slices].reshape(out_shape))
+
+
 def normalize_index(
     index: Index, shape: tuple[int, ...]
 ) -> tuple[tuple[slice, ...], tuple[int, ...], tuple[int, int] | None]:

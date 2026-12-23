@@ -63,11 +63,17 @@ class ExecutionStepper:
         logits_chunk: int = 4096,
         max_kv: int = 8192,
         rule_engine: Any | None = None,
+        finite_check: bool = True,
+        divergence_threshold: float | None = None,
     ) -> None:
         self.gguf = gguf
         self.tokenizer = tokenizer
         self.patch_table = patch_table
         self.rule_engine = rule_engine
+        self.finite_check = finite_check
+        self.divergence_threshold = divergence_threshold
+        self.divergence_events: list = []
+        self.diverged_layers: set[int] = set()
         self.model = ModelDesc.from_gguf(gguf)
         self.chunk_size = chunk_size
         self.logits_chunk = logits_chunk
@@ -145,6 +151,7 @@ class ExecutionStepper:
         """Greedy generation from the current state, expiring and rule-hooked."""
         from .checkpoint import resume_stream
         for ev in resume_stream(self, max_new_tokens):
+            self._before_event(ev)
             yield ev
             self._after_event(ev)
 
@@ -152,8 +159,24 @@ class ExecutionStepper:
         """Restore a checkpoint and resume from it (branch replay)."""
         from .checkpoint import replay as _replay
         for ev in _replay(self, checkpoint, max_new_tokens):
+            self._before_event(ev)
             yield ev
             self._after_event(ev)
+
+    def _before_event(self, ev: StepEvent) -> None:
+        """Pre-yield safety checks: NaN/Inf halt + divergence tracking."""
+        if self.finite_check:
+            from tensortrace.util.finite import check_event
+            check_event(ev)
+        if (self.divergence_threshold is not None
+                and ev.point.op == OpType.RESIDUAL_ADD and ev.values is not None):
+            from tensortrace.util.finite import DivergenceEvent, residual_norm
+            norm = residual_norm(ev.values)
+            if norm > self.divergence_threshold:
+                self.divergence_events.append(
+                    DivergenceEvent(layer=ev.point.layer, norm=norm,
+                                    token_pos=ev.point.token_pos))
+                self.diverged_layers.add(ev.point.layer)
 
     def _after_event(self, ev: StepEvent) -> None:
         """Post-yield housekeeping: lifetime expiry, then conditional rules."""
@@ -177,9 +200,15 @@ class ExecutionStepper:
         The index handed to ``apply`` is padded with trailing full slices to
         the *values* rank: edit records are addressed in full tensor
         coordinates, while reads such as ``(row,)`` return a 2-D array.
+        Baked blocks (Part II §10.1) substitute their re-quantized bytes
+        before dequantization — the file itself is never modified.
         """
         values = self.gguf.tensor(tensor).dequantize(index)
         if self.patch_table is not None:
+            baked = self.patch_table.baked_bytes(tensor)
+            if baked:
+                from tensortrace.gguf.tensors import dequantize_with_blocks
+                values = dequantize_with_blocks(self.gguf, tensor, index, baked)
             if not isinstance(index, tuple):
                 full: tuple = (index,) if index is not None else ()
             else:
@@ -258,6 +287,7 @@ class ExecutionStepper:
             )
 
         for ev in self._run_stream(ids, max_new_tokens):
+            self._before_event(ev)
             yield ev
             # Expiry AFTER the yield: an edit created while paused at P stays
             # alive through the next operation (yielded at Q) and dies once
