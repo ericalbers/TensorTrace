@@ -89,3 +89,110 @@ def tiny_tensors(tiny_gguf_path: Path) -> dict[str, tuple[Q, np.ndarray]]:
     for t in reader.tensors:
         out[t.name] = (Q(t.tensor_type), np.ascontiguousarray(t.data.view(np.uint8).reshape(-1)))
     return out
+
+
+def _write_transformer_model(
+    path: Path, *,
+    arch: str = "llama",
+    n_layers: int = 2,
+    hidden: int = 32,
+    heads: int = 4,
+    kv_heads: int = 2,
+    vocab: int = 64,
+    inter: int = 48,
+    context: int = 64,
+    moe: str = "none",       # "none" | "qwen" (shared _exps) | "llama" (per-expert)
+    experts: int = 4,
+    seed: int = 123,
+) -> Path:
+    """Write a small, fully-resolvable dense or MoE transformer in GGUF.
+
+    Weights are F32 so the stepper tests can compare against an independent
+    reference implementation without dequantization concerns.
+    """
+    rng = np.random.default_rng(seed)
+    head_dim = hidden // heads
+    w = GGUFWriter(path, arch=arch)
+    w.add_name(f"synthetic-{arch}")
+    w.add_context_length(context)
+    w.add_embedding_length(hidden)
+    w.add_block_count(n_layers)
+    w.add_feed_forward_length(inter)
+    w.add_head_count(heads)
+    w.add_head_count_kv(kv_heads)
+    w.add_rope_dimension_count(head_dim)
+    w.add_rope_freq_base(10000.0 if arch == "llama" else 1000000.0)
+    w.add_layer_norm_rms_eps(1e-5)
+    w.add_vocab_size(vocab)
+    w.add_file_type(1)
+    if moe != "none":
+        w.add_expert_count(experts)
+        w.add_expert_used_count(2)
+
+    scale = 0.1
+    w.add_tensor("token_embd.weight", rng.standard_normal((vocab, hidden), dtype=np.float32) * scale)
+    for i in range(n_layers):
+        p = f"blk.{i}"
+        w.add_tensor(f"{p}.attn_norm.weight", np.ones(hidden, dtype=np.float32))
+        w.add_tensor(f"{p}.attn_q.weight",
+                     rng.standard_normal((heads * head_dim, hidden), dtype=np.float32) * scale)
+        w.add_tensor(f"{p}.attn_k.weight",
+                     rng.standard_normal((kv_heads * head_dim, hidden), dtype=np.float32) * scale)
+        w.add_tensor(f"{p}.attn_v.weight",
+                     rng.standard_normal((kv_heads * head_dim, hidden), dtype=np.float32) * scale)
+        w.add_tensor(f"{p}.attn_output.weight",
+                     rng.standard_normal((hidden, heads * head_dim), dtype=np.float32) * scale)
+        w.add_tensor(f"{p}.ffn_norm.weight", np.ones(hidden, dtype=np.float32))
+        if moe == "none":
+            w.add_tensor(f"{p}.ffn_gate.weight",
+                         rng.standard_normal((inter, hidden), dtype=np.float32) * scale)
+            w.add_tensor(f"{p}.ffn_up.weight",
+                         rng.standard_normal((inter, hidden), dtype=np.float32) * scale)
+            w.add_tensor(f"{p}.ffn_down.weight",
+                         rng.standard_normal((hidden, inter), dtype=np.float32) * scale)
+        elif moe == "qwen":
+            w.add_tensor(f"{p}.ffn_gate.weight",       # router, llama.cpp naming for qwen MoE
+                         rng.standard_normal((experts, hidden), dtype=np.float32) * scale)
+            w.add_tensor(f"{p}.ffn_gate_exps.weight",
+                         rng.standard_normal((experts, inter, hidden), dtype=np.float32) * scale)
+            w.add_tensor(f"{p}.ffn_up_exps.weight",
+                         rng.standard_normal((experts, inter, hidden), dtype=np.float32) * scale)
+            w.add_tensor(f"{p}.ffn_down_exps.weight",
+                         rng.standard_normal((experts, hidden, inter), dtype=np.float32) * scale)
+        elif moe == "llama":
+            w.add_tensor(f"{p}.ffn_gate_inp.weight",
+                         rng.standard_normal((experts, hidden), dtype=np.float32) * scale)
+            for e in range(experts):
+                w.add_tensor(f"{p}.ffn_gate.{e}.weight",
+                             rng.standard_normal((inter, hidden), dtype=np.float32) * scale)
+                w.add_tensor(f"{p}.ffn_up.{e}.weight",
+                             rng.standard_normal((inter, hidden), dtype=np.float32) * scale)
+                w.add_tensor(f"{p}.ffn_down.{e}.weight",
+                             rng.standard_normal((hidden, inter), dtype=np.float32) * scale)
+        else:
+            raise ValueError(f"unknown moe style {moe!r}")
+    w.add_tensor("output_norm.weight", np.ones(hidden, dtype=np.float32))
+    w.add_tensor("output.weight", rng.standard_normal((vocab, hidden), dtype=np.float32) * scale)
+
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return path
+
+
+@pytest.fixture(scope="session")
+def llama_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _write_transformer_model(tmp_path_factory.mktemp("gguf") / "llama.gguf")
+
+
+@pytest.fixture(scope="session")
+def qwen2_moe_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _write_transformer_model(tmp_path_factory.mktemp("gguf") / "qwen2-moe.gguf",
+                                    arch="qwen2", moe="qwen", experts=4, n_layers=1)
+
+
+@pytest.fixture(scope="session")
+def llama_moe_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _write_transformer_model(tmp_path_factory.mktemp("gguf") / "llama-moe.gguf",
+                                    arch="llama", moe="llama", experts=3, n_layers=1)

@@ -1,7 +1,443 @@
 """ExecutionStepper — coroutine-based executor (phase 4).
 
-Contract (ARCHITECTURE.md Appendix A.4): a generator that yields one
-:class:`~tensortrace.exec.events.StepEvent` per primitive operation, and whose
-``read()`` method is the single choke point where dequantized values are
-overridden by the patch table. Not implemented yet.
+The stepper is a generator that yields one
+:class:`~tensortrace.exec.events.StepEvent` per primitive operation of a
+token's forward pass. It is deliberately single-threaded and slow: every
+matrix-vector product reads its weights in row chunks, and every read goes
+through :meth:`ExecutionStepper.read` — the single choke point where, in phase
+8, the patch table will substitute edit overrides after dequantization.
+
+Execution model (Llama/Qwen2-family, dense or MoE-aggregate):
+
+    embed -> per layer:
+        attn: rms_norm -> q/k/v proj (+bias) -> RoPE -> KV cache ->
+              scores -> softmax -> value agg -> out proj (+bias) -> residual
+        ffn:  rms_norm -> (dense: gate*up -> silu -> down
+                           | MoE: router -> top-k experts -> aggregate) -> residual
+    -> output rms_norm -> logits
 """
+
+from __future__ import annotations
+
+from typing import Any, Iterator
+
+import numpy as np
+from numpy.typing import NDArray
+
+from tensortrace.gguf import GGUFFile
+
+from . import ops
+from .events import ExecPoint, OpType, StepEvent
+from .model import LayerRoles, ModelDesc
+from .tokenizer import Tokenizer
+
+Float32Array = NDArray[np.float32]
+
+_EXPANDABLE_OPS = {
+    OpType.ATTN_QKV_PROJ,
+    OpType.ATTN_OUT_PROJ,
+    OpType.FFN_GATE,
+    OpType.FFN_UP,
+    OpType.FFN_DOWN,
+    OpType.ROUTER,
+    OpType.LOGITS,
+}
+
+
+class ExecutionStepper:
+    """Coroutine-based executor: yields after every primitive operation.
+
+    See ARCHITECTURE.md Appendix A.4 for the contract. ``read()`` is the only
+    path by which an operation obtains tensor values; it dequantizes and then
+    applies the (optional) patch table — the choke point that will make edits
+    exact and uniform in phase 8.
+    """
+
+    def __init__(
+        self,
+        gguf: GGUFFile,
+        tokenizer: Tokenizer,
+        patch_table: Any | None = None,
+        *,
+        chunk_size: int = 2048,
+        logits_chunk: int = 4096,
+    ) -> None:
+        self.gguf = gguf
+        self.tokenizer = tokenizer
+        self.patch_table = patch_table
+        self.model = ModelDesc.from_gguf(gguf)
+        self.chunk_size = chunk_size
+        self.logits_chunk = logits_chunk
+
+        head_dim = self.model.head_dim
+        n_ctx = self.model.context_length
+        if head_dim <= 0:
+            raise ValueError(
+                f"cannot execute architecture {self.model.architecture!r}: "
+                "head_dim unresolved (missing metadata?)"
+            )
+        self._cos, self._sin = ops.rope_table(self.model.rope_theta, head_dim, n_ctx)
+
+        self._kv: dict[int, tuple[Float32Array, Float32Array]] = {}
+        self._kv_len = 0
+        self._reset_kv()
+
+        # Pull-model state (step_over / step_into / step_out).
+        self._iter: Iterator[StepEvent] | None = None
+        self._current: StepEvent | None = None
+        self._token_pos = 0
+        self._residual: Float32Array | None = None
+        self._logits: Float32Array | None = None
+        # Per-op context for step_into: tensor name + input vector + output rows.
+        self._proj_ctx: dict[OpType, tuple[str, Float32Array, int]] = {}
+
+    # ------------------------------------------------------------------ state
+
+    @property
+    def current_event(self) -> StepEvent | None:
+        return self._current
+
+    @property
+    def residual(self) -> Float32Array | None:
+        return None if self._residual is None else self._residual.copy()
+
+    @property
+    def logits(self) -> Float32Array | None:
+        return None if self._logits is None else self._logits.copy()
+
+    @property
+    def kv_length(self) -> int:
+        return self._kv_len
+
+    def _reset_kv(self) -> None:
+        n_kv = self.model.n_kv_heads
+        head_dim = self.model.head_dim
+        n_ctx = self.model.context_length
+        self._kv = {
+            i: (
+                np.zeros((n_kv, n_ctx, head_dim), dtype=np.float32),
+                np.zeros((n_kv, n_ctx, head_dim), dtype=np.float32),
+            )
+            for i in range(self.model.n_layers)
+        }
+        self._kv_len = 0
+
+    # ------------------------------------------------------------ read path
+
+    def read(self, tensor: str, index=None) -> Float32Array:
+        """The single read choke point.
+
+        Dequantizes the requested slice (a no-op slice-wise for full-precision
+        tensors), then — if a patch table is attached — applies edit overrides
+        via ``patch_table.apply(tensor, values, index)``. Every operation in
+        this class obtains its inputs through here.
+        """
+        values = self.gguf.tensor(tensor).dequantize(index)
+        if self.patch_table is not None:
+            values = self.patch_table.apply(tensor, values, index)
+        return values
+
+    def _matvec(self, weight_name: str, x: Float32Array) -> Float32Array:
+        """``W @ x`` with W read in row chunks (each through the choke point)."""
+        info = self.gguf.tensor_infos[weight_name]
+        out_rows = info.shape[0]
+        y = np.empty(out_rows, dtype=np.float32)
+        for r0 in range(0, out_rows, self.chunk_size):
+            r1 = min(r0 + self.chunk_size, out_rows)
+            w = self.read(weight_name, (slice(r0, r1),))
+            y[r0:r1] = w @ x
+        return y
+
+    def _bias(self, weight_name: str) -> Float32Array | None:
+        candidate = weight_name.replace(".weight", ".bias")
+        if candidate != weight_name and candidate in self.gguf.tensor_infos:
+            return self.read(candidate)
+        return None
+
+    def _proj(self, weight_name: str, x: Float32Array, op: OpType,
+              event_tensor: str | None = None) -> Float32Array:
+        """One projection step: chunked matvec + optional bias, with event context."""
+        y = self._matvec(weight_name, x)
+        bias = self._bias(weight_name)
+        if bias is not None:
+            y = y + bias
+        self._proj_ctx[op] = (weight_name, x, y.shape[0])
+        return y
+
+    def _logits_proj(self, h: Float32Array) -> Float32Array:
+        """Output projection in vocab-sized row chunks (bounds memory)."""
+        out_name = self.model.output or self.model.token_embd
+        vocab = self.gguf.tensor_infos[out_name].shape[0]
+        logits = np.empty(vocab, dtype=np.float32)
+        for r0 in range(0, vocab, self.logits_chunk):
+            r1 = min(r0 + self.logits_chunk, vocab)
+            w = self.read(out_name, (slice(r0, r1),))
+            logits[r0:r1] = w @ h
+        return logits
+
+    # ------------------------------------------------------------ execution
+
+    def run(self, prompt: str, max_new_tokens: int = 0) -> Iterator[StepEvent]:
+        """Full forward pass(es) as a stream of StepEvents.
+
+        Yields every primitive operation for every prompt token, then greedily
+        generates up to ``max_new_tokens`` more (0 = prompt only), stopping at
+        EOS when generation is enabled.
+        """
+        ids = self.tokenizer.encode(prompt)
+        if not ids:
+            raise ValueError("tokenizer produced no tokens for the prompt")
+        if max(ids) >= self.model.vocab_size:
+            raise ValueError(
+                f"token id {max(ids)} out of range for vocab size {self.model.vocab_size}"
+            )
+
+        self._reset_kv()
+        for token_idx, token_id in enumerate(ids):
+            yield from self._forward_token(token_id, position=token_idx, token_idx=token_idx)
+
+        for _ in range(max_new_tokens):
+            assert self._logits is not None
+            next_id = int(np.argmax(self._logits))
+            if next_id == self.tokenizer.eos_token_id:
+                break
+            position = self._kv_len
+            yield from self._forward_token(next_id, position=position, token_idx=position)
+
+    def start(self, prompt: str, max_new_tokens: int = 0) -> None:
+        """Begin an interactive session; advance with step_over/into/out."""
+        self._iter = self.run(prompt, max_new_tokens=max_new_tokens)
+        self._current = None
+
+    def step_over(self) -> StepEvent | None:
+        """Execute one primitive operation; returns its event, or None at end."""
+        if self._iter is None:
+            raise RuntimeError("call start(prompt) before stepping")
+        try:
+            self._current = next(self._iter)
+            return self._current
+        except StopIteration:
+            self._current = None
+            return None
+
+    def step_into(self) -> list[StepEvent]:
+        """Expand the *next* operation into sub-events where possible.
+
+        Projection-like operations are decomposed into row-chunk sub-events
+        (the analogue of stepping into a matmul); non-expandable operations
+        return their own event as a single-element list.
+        """
+        ev = self.step_over()
+        if ev is None:
+            return []
+        sub = self._expand(ev)
+        return sub if sub else [ev]
+
+    def step_out(self) -> StepEvent | None:
+        """Skip the remainder of the current layer; return the first event of
+        the next layer (or None if the stream ends)."""
+        if self._current is None:
+            ev = self.step_over()
+            if ev is None:
+                return None
+        else:
+            ev = self._current
+        current_layer = ev.point.layer
+        while True:
+            nxt = self.step_over()
+            if nxt is None:
+                return None
+            if nxt.point.layer != current_layer:
+                return nxt
+
+    def _expand(self, ev: StepEvent) -> list[StepEvent]:
+        if ev.point.op not in _EXPANDABLE_OPS:
+            return []
+        ctx = self._proj_ctx.get(ev.point.op)
+        if ctx is None:
+            return []
+        tensor_name, x, out_rows = ctx
+        rows = 32 if self.gguf.tensor_infos[tensor_name].is_quantized else 16
+        if out_rows > 1 and rows >= out_rows:
+            rows = max(1, out_rows // 2)  # always decompose when there is room
+        sub: list[StepEvent] = []
+        for r0 in range(0, out_rows, rows):
+            r1 = min(r0 + rows, out_rows)
+            w = self.read(tensor_name, (slice(r0, r1),))
+            values = (w @ x).astype(np.float32)
+            sub.append(StepEvent(point=ev.point, tensor=tensor_name, values=values))
+        return sub
+
+    # ------------------------------------------------------ per-token forward
+
+    def _forward_token(self, token_id: int, position: int, token_idx: int) -> Iterator[StepEvent]:
+        model = self.model
+        dim = model.hidden_dim
+
+        x = self.read(model.token_embd, (token_id,)).reshape(-1)
+        yield StepEvent(ExecPoint(-1, OpType.EMBED_LOOKUP, token_idx), model.token_embd,
+                        values=x.copy())
+
+        for lr in model.layers:
+            # ---- attention ----
+            h = ops.rms_norm(x, self.read(lr.attn_norm), model.norm_eps)
+            yield StepEvent(ExecPoint(lr.index, OpType.LAYERNORM, token_idx),
+                            lr.attn_norm, values=h.copy())
+
+            q = self._proj(lr.attn_q, h, OpType.ATTN_QKV_PROJ)
+            k = self._proj(lr.attn_k, h, OpType.ATTN_QKV_PROJ)
+            v = self._proj(lr.attn_v, h, OpType.ATTN_QKV_PROJ)
+            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_QKV_PROJ, token_idx),
+                            lr.attn_q, values=q.copy())
+
+            q = ops.rope_apply(q.reshape(model.n_heads, model.head_dim), position,
+                               self._cos, self._sin)
+            k = ops.rope_apply(k.reshape(model.n_kv_heads, model.head_dim), position,
+                               self._cos, self._sin)
+            v = v.reshape(model.n_kv_heads, model.head_dim)
+
+            k_cache, v_cache = self._kv[lr.index]
+            k_cache[:, self._kv_len] = k
+            v_cache[:, self._kv_len] = v
+
+            n_pos = self._kv_len + 1
+            k_rep = ops.repeat_kv(k_cache[:, :n_pos], model.n_kv_repeat)
+            scores = ops.attention_scores(q, k_rep, model.head_dim)
+            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
+                            lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
+
+            probs = ops.softmax(scores)
+            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SOFTMAX, token_idx),
+                            lr.attn_q, attention_weights=probs.copy())
+
+            values = ops.repeat_kv(v_cache[:, :n_pos], model.n_kv_repeat)
+            attn = np.einsum("hp,hpd->hd", probs, values)
+            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_VALUE_AGG, token_idx),
+                            lr.attn_v, values=attn.copy())
+
+            attn_out = self._proj(lr.attn_o, attn.reshape(-1), OpType.ATTN_OUT_PROJ)
+            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_OUT_PROJ, token_idx),
+                            lr.attn_o, values=attn_out.copy())
+
+            x = (x + attn_out).astype(np.float32)
+            yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
+                            lr.attn_o, values=x.copy())
+
+            # ---- feed-forward ----
+            h = ops.rms_norm(x, self.read(lr.ffn_norm), model.norm_eps)
+            yield StepEvent(ExecPoint(lr.index, OpType.LAYERNORM, token_idx),
+                            lr.ffn_norm, values=h.copy())
+
+            ffn_out = yield from self._forward_ffn(lr, h, token_idx)
+            x = (x + ffn_out).astype(np.float32)
+            yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
+                            lr.ffn_norm, values=x.copy())
+
+        self._kv_len += 1
+        self._residual = x
+
+        # ---- output ----
+        h = ops.rms_norm(x, self.read(model.output_norm), model.norm_eps)
+        yield StepEvent(ExecPoint(model.n_layers, OpType.LAYERNORM, token_idx),
+                        model.output_norm, values=h.copy())
+
+        logits = self._logits_proj(h)
+        self._logits = logits
+        self._proj_ctx[OpType.LOGITS] = (model.output or model.token_embd, h, logits.shape[0])
+        yield StepEvent(ExecPoint(model.n_layers, OpType.LOGITS, token_idx),
+                        model.output or model.token_embd, values=logits.copy())
+
+    def _forward_ffn(self, lr: LayerRoles, h: Float32Array, token_idx: int) -> Iterator[StepEvent]:
+        model = self.model
+        if lr.is_moe:
+            out = yield from self._forward_moe(lr, h, token_idx)
+            return out
+
+        if model.ffn_gated:
+            g = self._proj(lr.ffn_gate, h, OpType.FFN_GATE)
+            yield StepEvent(ExecPoint(lr.index, OpType.FFN_GATE, token_idx),
+                            lr.ffn_gate, values=g.copy())
+            u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
+            yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
+                            lr.ffn_up, values=u.copy())
+            a = (ops.silu(g) * u).astype(np.float32)
+            yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
+                            lr.ffn_gate, values=a.copy())
+        else:
+            u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
+            yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
+                            lr.ffn_up, values=u.copy())
+            a = ops.silu(u)
+            yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
+                            lr.ffn_up, values=a.copy())
+
+        d = self._proj(lr.ffn_down, a, OpType.FFN_DOWN)
+        yield StepEvent(ExecPoint(lr.index, OpType.FFN_DOWN, token_idx),
+                        lr.ffn_down, values=d.copy())
+        return d
+
+    def _forward_moe(self, lr: LayerRoles, h: Float32Array, token_idx: int) -> Iterator[StepEvent]:
+        """Aggregate MoE contribution: router softmax over top-k experts.
+
+        Spec Part II section 17: expert internals stay aggregate in the
+        initial release. Gate/up/down of the selected experts are computed per
+        expert and combined with renormalized router weights (llama-style);
+        qwen's masked-softmax variant will be reconciled during the phase 5
+        parity pass against a real MoE model.
+        """
+        router = self._proj(lr.router, h, OpType.ROUTER)
+        k = max(1, min(self.model.n_experts_used or 2, self.model.n_experts or 2))
+        probs = ops.softmax(router)
+        top_k = np.argsort(-probs)[:k]
+        weights = probs[top_k]
+        weights = weights / weights.sum()
+        yield StepEvent(ExecPoint(lr.index, OpType.ROUTER, token_idx),
+                        lr.router, values=router.copy(), router_logits=router.copy(),
+                        selected_experts=tuple(int(e) for e in top_k))
+
+        out = np.zeros(self.model.hidden_dim, dtype=np.float32)
+        gates: list[Float32Array] = []
+        ups: list[Float32Array] = []
+        for e, w in zip(top_k, weights):
+            g = self._expert_matvec(lr, "gate", int(e), h)
+            gates.append(g)
+            u = self._expert_matvec(lr, "up", int(e), h)
+            ups.append(u)
+            a = (ops.silu(g) * u).astype(np.float32)
+            d = self._expert_matvec(lr, "down", int(e), a)
+            out = (out + float(w) * d).astype(np.float32)
+
+        yield StepEvent(ExecPoint(lr.index, OpType.FFN_GATE, token_idx),
+                        self._expert_name(lr, "gate", 0), values=np.concatenate(gates))
+        yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
+                        self._expert_name(lr, "up", 0), values=np.concatenate(ups))
+        yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
+                        self._expert_name(lr, "gate", 0), values=np.concatenate(
+                            [(ops.silu(g) * u).astype(np.float32) for g, u in zip(gates, ups)]))
+        yield StepEvent(ExecPoint(lr.index, OpType.FFN_DOWN, token_idx),
+                        self._expert_name(lr, "down", 0), values=out.copy())
+        return out
+
+    def _expert_name(self, lr: LayerRoles, kind: str, expert: int) -> str:
+        per = {"gate": lr.expert_gates, "up": lr.expert_ups, "down": lr.expert_downs}[kind]
+        if per:
+            return per[expert]
+        return {"gate": lr.ffn_gate_exps, "up": lr.ffn_up_exps, "down": lr.ffn_down_exps}[kind]
+
+    def _expert_matvec(self, lr: LayerRoles, kind: str, expert: int,
+                       x: Float32Array) -> Float32Array:
+        per = {"gate": lr.expert_gates, "up": lr.expert_ups, "down": lr.expert_downs}[kind]
+        if per:
+            name = per[expert]
+            index = None
+        else:
+            name = {"gate": lr.ffn_gate_exps, "up": lr.ffn_up_exps, "down": lr.ffn_down_exps}[kind]
+            index = (expert,)
+        info = self.gguf.tensor_infos[name]
+        out_rows = info.shape[0] if index is None else info.shape[1]
+        y = np.empty(out_rows, dtype=np.float32)
+        for r0 in range(0, out_rows, self.chunk_size):
+            r1 = min(r0 + self.chunk_size, out_rows)
+            w = self.read(name, (expert, slice(r0, r1)) if index is not None else (slice(r0, r1),))
+            y[r0:r1] = w @ x
+        return y

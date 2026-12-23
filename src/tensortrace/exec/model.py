@@ -1,6 +1,413 @@
 """Architecture recognition and tensor-role mapping (phase 3).
 
-Builds a :class:`ModelDesc` from GGUF tensor names + metadata for Llama and
-Qwen families (GQA, MoE, hybrid layers), with a declaration-order fallback.
-Not implemented yet.
+Builds a :class:`ModelDesc` from GGUF tensor names + metadata. Two naming
+schemes are recognized:
+
+- **llama.cpp style** (what real converted GGUFs use): ``token_embd.weight``,
+  ``blk.N.attn_norm.weight``, ``blk.N.attn_q/k/v/output.weight``,
+  ``blk.N.ffn_norm.weight``, ``blk.N.ffn_gate/up/down.weight``,
+  ``output_norm.weight``, ``output.weight``; MoE adds ``ffn_gate_inp``
+  (llama), ``ffn_gate.weight`` (qwen router) + ``ffn_gate_exps`` /
+  ``ffn_up_exps`` / ``ffn_down_exps``, or per-expert
+  ``ffn_gate.{e}`` / ``ffn_up.{e}`` / ``ffn_down.{e}``.
+- **HF style** (unconverted checkpoints): ``model.embed_tokens``,
+  ``model.layers.N.self_attn.{q,k,v,o}_proj``, ``mlp.{gate,up,down}_proj``.
+
+Anything else falls back to declaration-order display: the tensor is listed in
+``unrecognized`` and the stepper refuses to execute layers it cannot resolve.
+Tensors that look like hybrid/linear-attention machinery (Qwen3.5/3.8-style
+DeltaNet) are collected in ``deferred``: they are displayed, but execution is
+deferred (spec sections 5 and 17).
 """
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from tensortrace.gguf import GGUFFile
+
+
+class Role(Enum):
+    TOKEN_EMBD = auto()
+    OUTPUT_NORM = auto()
+    OUTPUT = auto()
+    ATTN_NORM = auto()
+    ATTN_Q = auto()
+    ATTN_K = auto()
+    ATTN_V = auto()
+    ATTN_O = auto()
+    FFN_NORM = auto()
+    FFN_GATE = auto()
+    FFN_UP = auto()
+    FFN_DOWN = auto()
+    ROUTER = auto()           # MoE router projection
+    FFN_GATE_EXPS = auto()    # shared expert-gate tensor (qwen-style)
+    FFN_UP_EXPS = auto()
+    FFN_DOWN_EXPS = auto()
+    FFN_GATE_EXP = auto()     # per-expert tensors (llama-style)
+    FFN_UP_EXP = auto()
+    FFN_DOWN_EXP = auto()
+    HYBRID = auto()           # recognized-but-deferred (e.g. DeltaNet)
+    UNRECOGNIZED = auto()
+
+
+_LAYER_GLOBAL = -1
+
+
+@dataclass
+class LayerRoles:
+    """Resolved tensor names for one transformer layer."""
+
+    index: int
+    attn_norm: str | None = None
+    attn_q: str | None = None
+    attn_k: str | None = None
+    attn_v: str | None = None
+    attn_o: str | None = None
+    ffn_norm: str | None = None
+    ffn_gate: str | None = None
+    ffn_up: str | None = None
+    ffn_down: str | None = None
+    router: str | None = None
+    ffn_gate_exps: str | None = None
+    ffn_up_exps: str | None = None
+    ffn_down_exps: str | None = None
+    expert_gates: dict[int, str] = field(default_factory=dict)
+    expert_ups: dict[int, str] = field(default_factory=dict)
+    expert_downs: dict[int, str] = field(default_factory=dict)
+    hybrid: list[str] = field(default_factory=list)
+
+    @property
+    def is_moe(self) -> bool:
+        return bool(
+            self.router
+            or self.ffn_gate_exps
+            or self.ffn_up_exps
+            or self.ffn_down_exps
+            or self.expert_gates
+            or self.expert_ups
+            or self.expert_downs
+        )
+
+    @property
+    def is_complete_dense(self) -> bool:
+        needed = (self.attn_norm, self.attn_q, self.attn_k, self.attn_v, self.attn_o,
+                  self.ffn_norm, self.ffn_up, self.ffn_down)
+        return all(n is not None for n in needed)
+
+    @property
+    def is_complete_moe(self) -> bool:
+        if not self.router:
+            return False
+        if self.ffn_up_exps and self.ffn_down_exps:
+            return True
+        return bool(self.expert_ups and self.expert_downs)
+
+
+# Most-specific patterns first. Each pattern's first group (when present) is
+# the layer index; naming style A = llama.cpp blk.N.*, style B = HF model.layers.N.*.
+_NAME_PATTERNS: list[tuple[Role, re.Pattern[str]]] = [
+    (Role.ROUTER, re.compile(r"^blk\.(\d+)\.ffn_gate_inp\.weight$")),
+    (Role.ROUTER, re.compile(r"^model\.layers\.(\d+)\.mlp\.gate\.weight$")),
+    (Role.FFN_GATE_EXP, re.compile(r"^blk\.(\d+)\.ffn_gate\.(\d+)\.weight$")),
+    (Role.FFN_UP_EXP, re.compile(r"^blk\.(\d+)\.ffn_up\.(\d+)\.weight$")),
+    (Role.FFN_DOWN_EXP, re.compile(r"^blk\.(\d+)\.ffn_down\.(\d+)\.weight$")),
+    (Role.FFN_GATE_EXPS, re.compile(r"^blk\.(\d+)\.ffn_gate_exps\.weight$")),
+    (Role.FFN_UP_EXPS, re.compile(r"^blk\.(\d+)\.ffn_up_exps\.weight$")),
+    (Role.FFN_DOWN_EXPS, re.compile(r"^blk\.(\d+)\.ffn_down_exps\.weight$")),
+    (Role.TOKEN_EMBD, re.compile(r"^(?:token_embd|model\.embed_tokens)\.weight$")),
+    (Role.OUTPUT, re.compile(r"^(?:output|lm_head)\.weight$")),
+    (Role.OUTPUT_NORM, re.compile(r"^(?:output_norm|model\.norm)\.weight$")),
+    (Role.ATTN_NORM, re.compile(r"^(?:blk\.(\d+)\.attn_norm|model\.layers\.(\d+)\.input_layernorm)\.weight$")),
+    (Role.ATTN_Q, re.compile(r"^(?:blk\.(\d+)\.attn_q|model\.layers\.(\d+)\.self_attn\.q_proj)\.weight$")),
+    (Role.ATTN_K, re.compile(r"^(?:blk\.(\d+)\.attn_k|model\.layers\.(\d+)\.self_attn\.k_proj)\.weight$")),
+    (Role.ATTN_V, re.compile(r"^(?:blk\.(\d+)\.attn_v|model\.layers\.(\d+)\.self_attn\.v_proj)\.weight$")),
+    (Role.ATTN_O, re.compile(r"^(?:blk\.(\d+)\.attn_output|model\.layers\.(\d+)\.self_attn\.o_proj)\.weight$")),
+    (Role.FFN_NORM, re.compile(r"^(?:blk\.(\d+)\.ffn_norm|model\.layers\.(\d+)\.post_attention_layernorm)\.weight$")),
+    (Role.FFN_GATE, re.compile(r"^(?:blk\.(\d+)\.ffn_gate|model\.layers\.(\d+)\.mlp\.gate_proj)\.weight$")),
+    (Role.FFN_UP, re.compile(r"^(?:blk\.(\d+)\.ffn_up|model\.layers\.(\d+)\.mlp\.up_proj)\.weight$")),
+    (Role.FFN_DOWN, re.compile(r"^(?:blk\.(\d+)\.ffn_down|model\.layers\.(\d+)\.mlp\.down_proj)\.weight$")),
+]
+
+_HYBRID_HINTS = ("dt_", "delta", "state_", "mix_", "linear_attn", "gated_linear")
+
+
+def resolve_tensor_name(name: str) -> tuple[Role, int]:
+    """Classify one tensor name into ``(role, layer_index)``.
+
+    ``layer_index`` is ``-1`` for model-global tensors (embeddings, output).
+    Unknown names return ``(Role.UNRECOGNIZED, -1)`` unless they carry hybrid
+    hints, in which case they return ``(Role.HYBRID, layer)`` when a layer
+    index can be read from the name.
+    """
+    if name.endswith(".bias"):
+        # Auxiliary bias vector: classified by its weight's role, handled by
+        # the caller via the base name.
+        return Role.UNRECOGNIZED, _LAYER_GLOBAL
+
+    for role, pattern in _NAME_PATTERNS:
+        m = pattern.match(name)
+        if m is None:
+            continue
+        groups = [g for g in m.groups() if g is not None]
+        if not groups:
+            return role, _LAYER_GLOBAL
+        return role, int(groups[0])
+
+    layer = -1
+    m = re.search(r"(?:^blk\.|layers\.)(\d+)", name)
+    if m:
+        layer = int(m.group(1))
+    lowered = name.lower()
+    if any(hint in lowered for hint in _HYBRID_HINTS):
+        return Role.HYBRID, layer
+    return Role.UNRECOGNIZED, _LAYER_GLOBAL
+
+
+def _lookup(gguf: "GGUFFile", key: str, arch: str, default=None):
+    for prefix in (f"{arch}.", "llama.", "qwen2.", ""):
+        value = gguf.get(prefix + key)
+        if value is not None:
+            return value
+    return default
+
+
+@dataclass
+class ModelDesc:
+    """Everything the stepper needs to execute one architecture."""
+
+    architecture: str
+    n_layers: int
+    n_heads: int
+    n_kv_heads: int
+    head_dim: int
+    hidden_dim: int
+    intermediate_dim: int
+    vocab_size: int
+    context_length: int
+    rope_theta: float
+    norm_eps: float
+    ffn_gated: bool
+    n_experts: int = 0
+    n_experts_used: int = 0
+    token_embd: str | None = None
+    output: str | None = None
+    output_norm: str | None = None
+    layers: list[LayerRoles] = field(default_factory=list)
+    roles: dict[str, tuple[Role, int]] = field(default_factory=dict)
+    unrecognized: list[str] = field(default_factory=list)
+    deferred: list[str] = field(default_factory=list)
+
+    @property
+    def tie_embeddings(self) -> bool:
+        return self.output is None and self.token_embd is not None
+
+    @property
+    def is_moe(self) -> bool:
+        return any(layer.is_moe for layer in self.layers)
+
+    @property
+    def n_kv_repeat(self) -> int:
+        return max(1, self.n_heads // max(1, self.n_kv_heads))
+
+    # ------------------------------------------------------------------ build
+
+    @classmethod
+    def from_gguf(cls, gguf: "GGUFFile") -> "ModelDesc":
+        arch = gguf.architecture
+        names = set(gguf.tensor_names())
+        weight_names = [n for n in names if not n.endswith(".bias")]
+
+        # Resolve every weight tensor to a role.
+        roles: dict[str, tuple[Role, int]] = {}
+        per_layer: dict[int, LayerRoles] = {}
+        globals_: dict[str, str] = {}
+        unrecognized: list[str] = []
+        deferred: list[str] = []
+
+        for name in sorted(weight_names):
+            role, layer_idx = resolve_tensor_name(name)
+            if role == Role.UNRECOGNIZED:
+                unrecognized.append(name)
+                continue
+            if role == Role.HYBRID:
+                deferred.append(name)
+                layer_idx = max(layer_idx, 0)
+                if layer_idx >= 0:
+                    per_layer.setdefault(layer_idx, LayerRoles(index=layer_idx)).hybrid.append(name)
+                continue
+            roles[name] = (role, layer_idx)
+            if layer_idx == _LAYER_GLOBAL:
+                globals_[role.name] = name
+                continue
+            lr = per_layer.setdefault(layer_idx, LayerRoles(index=layer_idx))
+            _assign(lr, role, name)
+
+        # Qwen-style MoE names the router "ffn_gate.weight" alongside
+        # "ffn_gate_exps"; reassign it from the dense gate role.
+        for lr in per_layer.values():
+            if lr.ffn_gate is not None and lr.router is None and (
+                lr.ffn_gate_exps or lr.ffn_up_exps or lr.ffn_down_exps
+            ):
+                roles[lr.ffn_gate] = (Role.ROUTER, lr.index)
+                lr.router = lr.ffn_gate
+                lr.ffn_gate = None
+
+        n_layers = int(_lookup(gguf, "block_count", arch, 0) or 0)
+        max_layer = max(per_layer, default=-1)
+        if n_layers == 0 and max_layer >= 0:
+            n_layers = max_layer + 1
+        layers = [per_layer.get(i) or LayerRoles(index=i) for i in range(n_layers)]
+
+        token_embd = globals_.get(Role.TOKEN_EMBD.name)
+        output = globals_.get(Role.OUTPUT.name)
+        output_norm = globals_.get(Role.OUTPUT_NORM.name)
+
+        # Hyperparameters: metadata first, tensor shapes as fallback.
+        vocab_size = int(token_embd and gguf.tensor_infos[token_embd].shape[0] or
+                         _lookup(gguf, "vocab_size", arch, 0) or 0)
+        hidden_dim = int(_lookup(gguf, "embedding_length", arch, 0)
+                         or (token_embd and gguf.tensor_infos[token_embd].shape[1])
+                         or 0)
+        n_heads = int(_lookup(gguf, "attention.head_count", arch, 0) or 0)
+        n_kv_heads = int(_lookup(gguf, "attention.head_count_kv", arch, n_heads))
+        head_dim = hidden_dim // n_heads if n_heads else 0
+        intermediate = int(_lookup(gguf, "feed_forward_length", arch, 0) or 0)
+        if intermediate == 0 and layers:
+            for src in (layers[0].ffn_up, layers[0].ffn_up_exps):
+                if src and gguf.tensor_infos[src].shape:
+                    intermediate = int(gguf.tensor_infos[src].shape[-2])
+                    break
+        ffn_gated = bool(layers and layers[0].ffn_gate)
+
+        n_experts = int(_lookup(gguf, "expert_count", arch, 0) or 0)
+        if n_experts == 0 and layers:
+            for src in (layers[0].ffn_up_exps, layers[0].ffn_gate_exps):
+                if src and gguf.tensor_infos[src].shape:
+                    n_experts = int(gguf.tensor_infos[src].shape[0])
+                    break
+            if n_experts == 0 and layers[0].expert_ups:
+                n_experts = max(layers[0].expert_ups) + 1
+        n_experts_used = int(_lookup(gguf, "expert_used_count", arch, 0) or 0)
+
+        return cls(
+            architecture=arch,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads or n_heads,
+            head_dim=head_dim,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate,
+            vocab_size=vocab_size,
+            context_length=int(_lookup(gguf, "context_length", arch, 2048)),
+            rope_theta=float(_lookup(gguf, "rope.freq_base", arch,
+                                     10000.0 if arch == "llama" else 1000000.0)),
+            norm_eps=float(_lookup(gguf, "attention.layer_norm_rms_epsilon", arch, 1e-5)),
+            ffn_gated=ffn_gated,
+            n_experts=n_experts,
+            n_experts_used=n_experts_used,
+            token_embd=token_embd,
+            output=output,
+            output_norm=output_norm,
+            layers=layers,
+            roles=roles,
+            unrecognized=unrecognized,
+            deferred=deferred,
+        )
+
+    # ------------------------------------------------------------------ utils
+
+    def has_tensor(self, name: str | None) -> bool:
+        return name is not None and name in self.roles or (
+            name is not None and any(
+                n == name for n in [self.token_embd, self.output, self.output_norm]
+            )
+        )
+
+    def bias_name(self, weight_name: str) -> str | None:
+        """Bias tensor name for a weight, if the model has one (e.g. qwen2)."""
+        candidate = weight_name.replace(".weight", ".bias")
+        return candidate if candidate != weight_name else None
+
+    def describe(self) -> str:
+        lines = [
+            f"architecture:   {self.architecture}",
+            f"layers:         {self.n_layers}",
+            f"heads:          {self.n_heads} (kv: {self.n_kv_heads}, head_dim: {self.head_dim})",
+            f"hidden:         {self.hidden_dim}",
+            f"ffn:            {self.intermediate_dim}"
+            + (f" (gated)" if self.ffn_gated else " (non-gated)")
+            + (f", experts {self.n_experts_used}/{self.n_experts}" if self.n_experts else ""),
+            f"vocab:          {self.vocab_size}",
+            f"context:        {self.context_length}",
+            f"rope theta:     {self.rope_theta}",
+            f"norm eps:       {self.norm_eps}",
+            f"tie embeddings:{' yes' if self.tie_embeddings else ' no'}",
+            f"token embd:     {self.token_embd}",
+            f"output norm:    {self.output_norm}",
+            f"output:         {self.output or '<tied to token embd>'}",
+        ]
+        for lr in self.layers:
+            lines.append(f"blk.{lr.index}: " + ", ".join(
+                f"{k}={v}" for k, v in (
+                    ("attn_norm", lr.attn_norm), ("q", lr.attn_q), ("k", lr.attn_k),
+                    ("v", lr.attn_v), ("o", lr.attn_o), ("ffn_norm", lr.ffn_norm),
+                    ("gate", lr.ffn_gate), ("up", lr.ffn_up), ("down", lr.ffn_down),
+                    ("router", lr.router), ("gate_exps", lr.ffn_gate_exps),
+                    ("up_exps", lr.ffn_up_exps), ("down_exps", lr.ffn_down_exps),
+                ) if v is not None
+            ))
+            if lr.expert_gates:
+                lines.append(f"    per-expert gates: {len(lr.expert_gates)} tensors")
+            if lr.hybrid:
+                lines.append(f"    hybrid (deferred): {lr.hybrid}")
+        if self.unrecognized:
+            lines.append("unrecognized: " + ", ".join(self.unrecognized))
+        if self.deferred:
+            lines.append("deferred:     " + ", ".join(self.deferred))
+        return "\n".join(lines)
+
+
+def _assign(lr: LayerRoles, role: Role, name: str) -> None:
+    if role == Role.ATTN_NORM:
+        lr.attn_norm = name
+    elif role == Role.ATTN_Q:
+        lr.attn_q = name
+    elif role == Role.ATTN_K:
+        lr.attn_k = name
+    elif role == Role.ATTN_V:
+        lr.attn_v = name
+    elif role == Role.ATTN_O:
+        lr.attn_o = name
+    elif role == Role.FFN_NORM:
+        lr.ffn_norm = name
+    elif role == Role.FFN_GATE:
+        lr.ffn_gate = name
+    elif role == Role.FFN_UP:
+        lr.ffn_up = name
+    elif role == Role.FFN_DOWN:
+        lr.ffn_down = name
+    elif role == Role.ROUTER:
+        lr.router = name
+    elif role == Role.FFN_GATE_EXPS:
+        lr.ffn_gate_exps = name
+    elif role == Role.FFN_UP_EXPS:
+        lr.ffn_up_exps = name
+    elif role == Role.FFN_DOWN_EXPS:
+        lr.ffn_down_exps = name
+    elif role == Role.FFN_GATE_EXP:
+        lr.expert_gates[int(re.search(r"\.(\d+)\.weight$", name).group(1))] = name
+    elif role == Role.FFN_UP_EXP:
+        lr.expert_ups[int(re.search(r"\.(\d+)\.weight$", name).group(1))] = name
+    elif role == Role.FFN_DOWN_EXP:
+        lr.expert_downs[int(re.search(r"\.(\d+)\.weight$", name).group(1))] = name
+    else:
+        raise AssertionError(f"unhandled role {role}")
+
+
+def iter_unrecognized(desc: ModelDesc) -> Iterable[str]:
+    return iter(desc.unrecognized)

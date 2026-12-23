@@ -168,11 +168,13 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** turn tensor names into architecture roles so the stepper and scene know what everything means.
 
-- [ ] `exec/model.py`: `ModelDesc` dataclass — n_layers, n_heads, n_kv_heads, head_dim, vocab, rope theta/base, norm eps, gated vs non-gated FFN, MoE flag (n_experts, top_k), tie-embeddings, residual layout
-- [ ] Recipe modules for **Llama** and **Qwen** families mapping name patterns → roles: `attn_q/k/v/o`, `ffn_gate/up/down`, `attn_norm`, `ffn_norm`, `output_norm`, `token_embd`, `output`, MoE `router`/expert tensors
-- [ ] Generic fallback: declaration-order display, unrecognized tensors listed explicitly (spec §5)
-- [ ] Hybrid layer detection (Qwen3.5/3.8 Gated DeltaNet): recognize and display, execution marked deferred for v0.1/v0.2 (consistent with spec §5 and §17)
-- [ ] CLI: `tensortrace describe model.gguf` prints the resolved architecture
+> **Status (2026-12-22): done** — `ModelDesc` resolves llama.cpp- and HF-style tensor names for dense and MoE (qwen `_exps` + llama per-expert) layouts, hybrid hints are collected as deferred, and `tensortrace describe` prints the resolved architecture. Real-model verification pending the Phase 0 downloads.
+
+- [x] `exec/model.py`: `ModelDesc` dataclass — n_layers, n_heads, n_kv_heads, head_dim, vocab, rope theta/base, norm eps, gated vs non-gated FFN, MoE flag (n_experts, top_k), tie-embeddings, residual layout
+- [x] Recipe modules for **Llama** and **Qwen** families mapping name patterns → roles: `attn_q/k/v/o`, `ffn_gate/up/down`, `attn_norm`, `ffn_norm`, `output_norm`, `token_embd`, `output`, MoE `router`/expert tensors
+- [x] Generic fallback: declaration-order display, unrecognized tensors listed explicitly (spec §5)
+- [x] Hybrid layer detection (Qwen3.5/3.8 Gated DeltaNet): recognize and display, execution marked deferred for v0.1/v0.2 (consistent with spec §5 and §17)
+- [x] CLI: `tensortrace describe model.gguf` prints the resolved architecture
 
 **Exit:** describe resolves every tensor of both target models to a role; unknowns are explicit, never silent.
 
@@ -180,12 +182,15 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** the coroutine that turns a prompt into a stream of `StepEvent`s.
 
-- [ ] `exec/events.py`: `OpType`, `ExecPoint`, `StepEvent` per ARCHITECTURE.md A.2/A.4
-- [ ] `exec/ops.py`: float32 NumPy primitives — RMSNorm, RoPE (with per-arch interleaving/base), Q/K/V projection, attention scores, causal-masked softmax, value aggregation, output projection, residual add, gated FFN, MoE router + aggregate expert contribution, final norm, logits
-- [ ] KV cache per layer (numpy arrays) so multi-token sequences replay attention correctly
-- [ ] `exec/stepper.py`: `run(prompt)` generator yielding one `StepEvent` per primitive op; `step_over` / `step_into` (block- or element-level sub-events for matmuls) / `step_out`
-- [ ] **Implement `read()` now**, with a passthrough `PatchTable` stub — the choke point must exist from day one so Phase 8 is wiring, not refactoring
-- [ ] CLI: `tensortrace step --max-tokens 1` prints the event log
+> **Status (2026-12-22): done** — the stepper executes dense and MoE-aggregate forward passes token by token, verified against an independent reference implementation in tests (logits match to 1e-4 on synthetic F32 models). `step_out` exists; `continue_until` waits for Phase 5 breakpoints. Real-model parity is the Phase 5 gate.
+
+- [x] `exec/events.py`: `OpType`, `ExecPoint`, `StepEvent` per ARCHITECTURE.md A.2/A.4
+- [x] `exec/ops.py`: float32 NumPy primitives — RMSNorm, RoPE (with per-arch interleaving/base), Q/K/V projection, attention scores, causal-masked softmax, value aggregation, output projection, residual add, gated FFN, MoE router + aggregate expert contribution, final norm, logits
+- [x] KV cache per layer (numpy arrays) so multi-token sequences replay attention correctly
+- [x] `exec/stepper.py`: `run(prompt)` generator yielding one `StepEvent` per primitive op; `step_over` / `step_into` (block- or element-level sub-events for matmuls) / `step_out`
+- [x] **Implement `read()` now**, with a passthrough `PatchTable` stub — the choke point must exist from day one so Phase 8 is wiring, not refactoring
+- [x] `exec/tokenizer.py`: tokenizer protocol, `CharTokenizer` fallback, lazy `LlamaCppTokenizer` (real models use the latter)
+- [x] CLI: `tensortrace step --max-tokens 1` prints the event log
 
 **Exit:** a headless forward pass on the synthetic model produces a coherent event trace; greedy decode on the 0.5B model produces plausible text (sanity, not yet parity).
 
