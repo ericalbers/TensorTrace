@@ -87,6 +87,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_parity.add_argument("--n-ctx", type=int, default=8192, metavar="N",
                           help="llama.cpp context size for the oracle")
 
+    p_render = sub.add_parser("render", help="off-screen 3D scene render (frame export)")
+    p_render.add_argument("model", help="path to a .gguf file")
+    p_render.add_argument("--prompt", required=True, help="input text")
+    p_render.add_argument("--tokenizer", choices=("char", "llamacpp"), default="char",
+                          help="tokenizer: 'char' fallback (synthetic models) or 'llamacpp'")
+    p_render.add_argument("--max-tokens", type=int, default=2, metavar="N",
+                          help="stop after N tokens (0 = prompt only)")
+    p_render.add_argument("--every", type=int, default=25, metavar="N",
+                          help="write a frame every N step events")
+    p_render.add_argument("--out", default="frames", metavar="DIR",
+                          help="output directory for frame_%04d.png files")
+    p_render.add_argument("--max-per-row", type=int, default=512, metavar="N",
+                          help="cap on spheres per channel row")
+    p_render.add_argument("--size", default="1600x1000", metavar="WxH",
+                          help="window size for off-screen frames")
+
     return parser
 
 
@@ -368,6 +384,49 @@ def cmd_parity(args: argparse.Namespace) -> int:
     return 1 if total_fail else 0
 
 
+def cmd_render(args: argparse.Namespace) -> int:
+    """Run the stepper into a SceneGraph, exporting off-screen PNG frames."""
+    from pathlib import Path
+
+    from tensortrace.exec import CharTokenizer, ExecutionStepper, LlamaCppTokenizer, ModelDesc
+    from tensortrace.scene import SceneGraph, SceneRenderer
+
+    width, _, height = args.size.partition("x")
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with GGUFFile(args.model) as gguf:
+        if args.tokenizer == "llamacpp":
+            tokenizer = LlamaCppTokenizer(args.model)
+        else:
+            if "token_embd.weight" in gguf.tensor_infos:
+                vocab = gguf.tensor_infos["token_embd.weight"].shape[0]
+            else:
+                vocab = int(gguf.get(f"{gguf.architecture}.vocab_size", 256))
+            tokenizer = CharTokenizer(vocab)
+
+        desc = ModelDesc.from_gguf(gguf)
+        graph = SceneGraph(desc, max_per_row=args.max_per_row)
+        renderer = SceneRenderer(
+            graph, off_screen=True,
+            window_size=(int(width), int(height)))
+        stepper = ExecutionStepper(gguf, tokenizer)
+
+        frame = 0
+        for i, ev in enumerate(stepper.run(args.prompt, max_new_tokens=args.max_tokens)):
+            graph.on_event(ev)
+            if (i + 1) % args.every == 0 or ev.point.op.name == "LOGITS":
+                frame += 1
+                path = out_dir / f"frame_{frame:04d}.png"
+                renderer.screenshot(path)
+                print(f"frame {frame:4d}: event {i + 1:5d} "
+                      f"[tok {ev.point.token_pos}] layer={ev.point.layer:>2} "
+                      f"op={ev.point.op.name:<14} -> {path.name}")
+        renderer.close()
+    print(f"\n{frame} frames written to {out_dir}/")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -383,6 +442,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_step(args)
         if args.command == "parity":
             return cmd_parity(args)
+        if args.command == "render":
+            return cmd_render(args)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2

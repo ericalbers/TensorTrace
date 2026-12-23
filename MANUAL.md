@@ -12,9 +12,10 @@ The project is under active development; the current release implements the
 | 3 | Done | Architecture recognition (`describe`) |
 | 4 | Done | Headless single-step execution (`step`) |
 | 5 | Done | llama.cpp parity gate (`parity`) + breakpoints |
+| 6 | Done | 3D scene (spheres, arcs, token strip) with off-screen `render` |
 
-The interactive 3D scene (phase 6+) and the edit layer (phases 8–10) are not
-implemented yet — see `IMPLEMENTATION-PLAN.md` for the roadmap.
+The interactive inspector/shell (phase 7) and the edit layer (phases 8–10) are
+not implemented yet — see `IMPLEMENTATION-PLAN.md` for the roadmap.
 
 ---
 
@@ -32,6 +33,8 @@ activation/down, and the final logits). You can:
 - **step** through execution and watch the event log
 - **set breakpoints** on layer, tensor name, token position, or a numeric condition
 - **check parity** of your logits against llama.cpp's f32 computation
+- **render** the 3D scene off-screen — layer planes of colored spheres, a
+  residual-stream column, a token strip, and attention arcs — to PNG frames
 
 The tool is *intentionally slow*: it is built for seeing and understanding,
 not for generation throughput.
@@ -276,6 +279,45 @@ tolerance ("close-flip") — a flip of a decisive winner is a real failure.
 
 To see the cleanest possible agreement, run `parity` on a Q8_0 or F16 GGUF
 with a tight tolerance (e.g. `--tolerance 0.1`).
+
+### 5.7 `tensortrace render MODEL --prompt TEXT`
+
+Runs the prompt through the stepper into the 3D scene graph and writes
+off-screen PNG frames — no display required.
+
+```bash
+tensortrace render models/Qwen3-0.6B-Q4_K_M.gguf \
+    --prompt "The meaning of life is" --tokenizer llamacpp \
+    --every 100 --max-tokens 1 --out frames
+```
+
+```
+frame    1: event   100 [tok 0] layer= 7 op=ATTN_SOFTMAX   -> frame_0001.png
+frame    2: event   200 [tok 0] layer=15 op=ATTN_SOFTMAX   -> frame_0002.png
+...
+7 frames written to frames/
+```
+
+Each frame shows the scene described in the spec (README section 2.3):
+
+- one horizontal plane of spheres per layer, stacked vertically in execution order
+- sphere **color** encodes the activation value (blue = negative/cool,
+  red = positive/warm), sphere **radius** encodes magnitude
+- three rows per layer: residual-stream channels (middle), one sphere per
+  attention head (above, encoding how much each head reaches back to earlier
+  tokens), and FFN activations (below)
+- a translucent **residual-stream column** tracking the active token
+- a **token strip** below the stack (one sphere per processed token)
+- **attention arcs** in the current layer plane from attended earlier tokens
+  to the query token — width/opacity by weight, color by head, fading with age
+
+Options: `--every N` (frame every N events), `--max-tokens N`, `--max-per-row N`
+(cap channel-row spheres), `--size WxH`, `--tokenizer`, `--out DIR`.
+Large channel rows are subsampled to `--max-per-row` spheres; every sphere
+still maps back to its exact source `(tensor, index)` for the inspector.
+
+In a desktop session, `SceneRenderer(graph, off_screen=False).show()` opens
+an interactive window with the same scene.
 
 ---
 

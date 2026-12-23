@@ -211,10 +211,12 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** the spheres, arcs, and picking from spec §2.3–2.5.
 
-- [ ] `scene/scene_graph.py`: per-layer `PolyData`; sphere color = activation magnitude (diverging colormap), size = L2 norm of slice; attention heads as sub-rows; translucent residual-stream column; token strip
-- [ ] `scene/render.py`: one actor per layer; **in-place scalar updates** (`point_data[...] = ...`) instead of full rebuilds; rebuild arc geometry only on attention steps; arcs colored by head, width/opacity by weight, fading with age; camera auto-frames the active region
-- [ ] `scene/picking.py`: `enable_point_picking` → sphere → `(tensor, index)` event routed to the inspector
-- [ ] Off-screen smoke tests (`pyvista.OFF_SCREEN`): step → assert scalar arrays changed
+> **Status (2026-12-22): done** — pure-NumPy `SceneGraph` (layer planes with residual/head/FFN rows, token strip, fading attention arcs, per-sphere glyph math, pick lookup) + `SceneRenderer` (one PyVista actor per row, in-place point/RGBA writes, arc actor rebuilt only when dirty, auto-framing camera) + `SpherePicker`. Verified off-screen against the real Qwen3-0.6B: frames show the stacked planes, residual column, token strip, and arcs (`tensortrace render`). Interactive window available via `SceneRenderer(...).show()`; the inspector that consumes `SphereHit` is phase 7.
+
+- [x] `scene/scene_graph.py`: per-layer `PolyData`; sphere color = activation magnitude (diverging colormap), size = L2 norm of slice; attention heads as sub-rows; translucent residual-stream column; token strip
+- [x] `scene/render.py`: one actor per layer; **in-place scalar updates** (`point_data[...] = ...`) instead of full rebuilds; rebuild arc geometry only on attention steps; arcs colored by head, width/opacity by weight, fading with age; camera auto-frames the active region
+- [x] `scene/picking.py`: `enable_point_picking` → sphere → `(tensor, index)` event routed to the inspector
+- [x] Off-screen smoke tests (`pyvista.OFF_SCREEN`): step → assert scalar arrays changed
 
 **Exit (manual):** load the 0.5B model, step a token, watch colors/sizes update, click a sphere, see attention arcs persist and fade.
 
