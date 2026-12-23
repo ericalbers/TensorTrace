@@ -319,6 +319,44 @@ still maps back to its exact source `(tensor, index)` for the inspector.
 In a desktop session, `SceneRenderer(graph, off_screen=False).show()` opens
 an interactive window with the same scene.
 
+### 5.8 Interactive window and fly controls
+
+On a desktop, open the scene interactively:
+
+```python
+from tensortrace.gguf import GGUFFile
+from tensortrace.exec import LlamaCppTokenizer, ExecutionStepper, ModelDesc
+from tensortrace.scene import SceneGraph, SceneRenderer
+
+with GGUFFile("models/Qwen3-0.6B-Q4_K_M.gguf") as gguf:
+    graph = SceneGraph(ModelDesc.from_gguf(gguf))
+    renderer = SceneRenderer(graph, off_screen=False)
+    renderer.enable_fly_controls()      # game-style camera flight
+    stepper = ExecutionStepper(gguf, LlamaCppTokenizer("models/Qwen3-0.6B-Q4_K_M.gguf"))
+    for ev in stepper.run("The meaning of life is"):
+        graph.on_event(ev)
+        renderer.update()
+    renderer.show()
+```
+
+Fly controls (first-person, like a game):
+
+| Key | Action |
+|---|---|
+| **W / S** | fly forward / back along the look direction |
+| **A / D** | strafe left / right |
+| **E / Q** | move up / down the layer stack (world z) |
+| **Shift** | 3x speed while held |
+| **-** / **+** (or **=**) | halve / double the fly speed |
+| Mouse left-drag | look around (PyVista's trackball rotation) |
+| Mouse right-drag / wheel | zoom |
+
+Motion runs on a 33 ms timer, so holding a key flies smoothly and
+frame-rate independently. The speed adapts to the model (it scales with the
+height of the layer stack), and the on-screen hint in the lower-left corner
+reminds you of the bindings. The same controls work if you call
+`renderer.enable_fly_controls()` before `renderer.show()`.
+
 ---
 
 ## 6. Understanding the Event Stream

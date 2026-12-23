@@ -11,10 +11,10 @@ imports the executor.
 """
 
 from .scene_graph import Arc, RowKind, SceneGraph, SphereHit, SphereRow
-from .render import SceneRenderer
+from .render import FlyControls, SceneRenderer, fly_move
 from .picking import SpherePicker
 
 __all__ = [
     "Arc", "RowKind", "SceneGraph", "SphereHit", "SphereRow",
-    "SceneRenderer", "SpherePicker",
+    "SceneRenderer", "SpherePicker", "FlyControls", "fly_move",
 ]

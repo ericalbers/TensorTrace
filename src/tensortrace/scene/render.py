@@ -10,11 +10,157 @@ frame-rate tricks (spec section 6).
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import numpy as np
 
 from .scene_graph import RowKind, SceneGraph, SphereRow
+
+#: Keys that move the camera (game-style fly controls).
+_FLY_KEYS = ("w", "a", "s", "d", "e", "q")
+
+
+def fly_move(
+    position: np.ndarray,
+    focal_point: np.ndarray,
+    up: np.ndarray,
+    pressed: set[str],
+    dt: float,
+    speed: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """One first-person flight step.
+
+    W/S move along the camera's look direction, A/D strafe along the view
+    plane, E/Q move up/down along the world `up` axis (the layer stack).
+    Returns the new `(position, focal_point)`; movement is scaled by
+    ``speed * dt``. Pure NumPy — unit-testable without a display.
+    """
+    position = np.asarray(position, dtype=np.float64)
+    focal_point = np.asarray(focal_point, dtype=np.float64)
+    up = np.asarray(up, dtype=np.float64)
+
+    forward = focal_point - position
+    norm = np.linalg.norm(forward)
+    if norm < 1e-9:
+        return position.copy(), focal_point.copy()
+    forward = forward / norm
+
+    right = np.cross(forward, up)
+    rnorm = np.linalg.norm(right)
+    if rnorm < 1e-9:
+        right = np.array([1.0, 0.0, 0.0])
+    else:
+        right = right / rnorm
+    world_up = up / (np.linalg.norm(up) or 1.0)
+
+    move = np.zeros(3)
+    if "w" in pressed:
+        move += forward
+    if "s" in pressed:
+        move -= forward
+    if "d" in pressed:
+        move += right
+    if "a" in pressed:
+        move -= right
+    if "e" in pressed:
+        move += world_up
+    if "q" in pressed:
+        move -= world_up
+
+    if not np.any(move):
+        return position.copy(), focal_point.copy()
+    move = move / np.linalg.norm(move) * speed * dt
+    return position + move, focal_point + move
+
+
+class FlyControls:
+    """Game-style WASD/EQ camera flight for an interactive plotter.
+
+    - **W / S** — fly forward / back along the look direction
+    - **A / D** — strafe left / right
+    - **E / Q** — move up / down the layer stack (world z)
+    - **Shift** — 3x speed while held
+    - **-** / **+** (or **=**) — halve / double the fly speed
+    - Mouse — left-drag to look around (PyVista's default trackball)
+
+    Motion is applied by a 33 ms timer, so holding a key flies smoothly and
+    frame-rate independently. Key releases are tracked through VTK's
+    ``KeyReleaseEvent``.
+    """
+
+    def __init__(self, renderer: "SceneRenderer", speed: float | None = None) -> None:
+        self.renderer = renderer
+        self.plotter = renderer.plotter
+        zmax = renderer.graph.model.n_layers * renderer.graph.layer_gap
+        self.speed = speed if speed is not None else max(1.0, 0.06 * zmax)
+        self.pressed: set[str] = set()
+        self._shift = False
+        self._last = time.monotonic()
+        self._wire()
+
+    # -------------------------------------------------------------- wiring
+
+    def _wire(self) -> None:
+        for key in _FLY_KEYS:
+            self.plotter.add_key_event(key, lambda k=key: self.pressed.add(k))
+        self.plotter.add_key_event("Shift_L", lambda: self._on_shift_down())
+        self.plotter.add_key_event("Shift_R", lambda: self._on_shift_down())
+        self.plotter.add_key_event("minus", lambda: self._scale_speed(0.5))
+        self.plotter.add_key_event("plus", lambda: self._scale_speed(2.0))
+        self.plotter.add_key_event("equal", lambda: self._scale_speed(2.0))
+        try:
+            self.plotter.iren.add_observer("KeyReleaseEvent", self._on_release)
+        except Exception:
+            pass  # off-screen/headless interactors may not support observers
+        self.plotter.add_timer_event(None, 33, lambda step: self._tick())
+
+    def _on_shift_down(self) -> None:
+        self._shift = True
+
+    def _scale_speed(self, factor: float) -> None:
+        self.speed = min(64.0, max(0.05, self.speed * factor))
+
+    def _on_release(self, obj, event) -> None:
+        sym = getattr(obj, "GetKeySym", lambda: "")()
+        if not sym:
+            return
+        key = sym.lower()
+        if key in _FLY_KEYS:
+            self.pressed.discard(key)
+        if key in ("shift_l", "shift_r"):
+            self._shift = False
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        dt = min(now - self._last, 0.1)
+        self._last = now
+        speed = self.speed * (3.0 if self._shift else 1.0)
+        cam = self.plotter.camera
+        position, focal = fly_move(
+            np.asarray(cam.position), np.asarray(cam.focal_point),
+            np.asarray(cam.up), self.pressed, dt, speed)
+        if np.array_equal(position, np.asarray(cam.position)):
+            return
+        cam.position = position
+        cam.focal_point = focal
+        self.plotter.reset_camera_clipping_range()
+        self.plotter.render()
+
+    # -------------------------------------------------------------- helpers
+
+    def step(self, dt: float) -> tuple[np.ndarray, np.ndarray] | None:
+        """One manual movement step (used by tests/headless callers)."""
+        speed = self.speed * (3.0 if self._shift else 1.0)
+        cam = self.plotter.camera
+        position, focal = fly_move(
+            np.asarray(cam.position), np.asarray(cam.focal_point),
+            np.asarray(cam.up), self.pressed, dt, speed)
+        if np.array_equal(position, np.asarray(cam.position)):
+            return None
+        cam.position = position
+        cam.focal_point = focal
+        return position, focal
 
 
 class SceneRenderer:
@@ -127,6 +273,15 @@ class SceneRenderer:
         self.plotter.off_screen = False
         self.update()
         self.plotter.show()
+
+    def enable_fly_controls(self, speed: float | None = None) -> "FlyControls":
+        """Enable game-style WASD/EQ camera flight (see :class:`FlyControls`)."""
+        self.fly_controls = FlyControls(self, speed=speed)
+        self.plotter.add_text(
+            "W A S D move · E up / Q down · Shift fast · - / + speed · "
+            "left-drag to look around",
+            position="lower_left", font_size=10, color="lightgray")
+        return self.fly_controls
 
     def close(self) -> None:
         self.plotter.close()

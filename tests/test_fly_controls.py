@@ -1,0 +1,111 @@
+"""Fly-control tests: movement math (numpy) + off-screen wiring smoke."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from tensortrace.scene import FlyControls, fly_move
+
+POS = np.array([0.0, -100.0, 28.0])
+FOCAL = np.array([0.0, 0.0, 28.0])
+UP = np.array([0.0, 0.0, 1.0])
+
+
+def test_no_keys_no_motion() -> None:
+    p, f = fly_move(POS, FOCAL, UP, set(), 0.1, 2.0)
+    np.testing.assert_array_equal(p, POS)
+    np.testing.assert_array_equal(f, FOCAL)
+
+
+def test_w_moves_toward_focal_point() -> None:
+    p, f = fly_move(POS, FOCAL, UP, {"w"}, 1.0, 2.0)
+    # movement is exactly speed * dt along the look direction (focal rides along)
+    expected = POS + np.array([0.0, 2.0, 0.0])
+    np.testing.assert_allclose(p, expected, atol=1e-9)
+    np.testing.assert_allclose(f, FOCAL + np.array([0.0, 2.0, 0.0]), atol=1e-9)
+
+
+def test_s_moves_back_along_look_direction() -> None:
+    p, f = fly_move(POS, FOCAL, UP, {"s"}, 1.0, 2.0)
+    # S translates the camera back along -forward (the focal point rides along)
+    np.testing.assert_allclose(p, POS - np.array([0.0, 2.0, 0.0]), atol=1e-9)
+    np.testing.assert_allclose(f, FOCAL - np.array([0.0, 2.0, 0.0]), atol=1e-9)
+
+
+def test_e_q_move_along_world_z() -> None:
+    p, f = fly_move(POS, FOCAL, UP, {"e"}, 1.0, 2.0)
+    np.testing.assert_allclose(p, POS + [0, 0, 2.0], atol=1e-9)
+    np.testing.assert_allclose(f, FOCAL + [0, 0, 2.0], atol=1e-9)
+
+    p, f = fly_move(POS, FOCAL, UP, {"q"}, 1.0, 2.0)
+    np.testing.assert_allclose(p, POS - [0, 0, 2.0], atol=1e-9)
+
+
+def test_a_d_strafe_perpendicular_to_view() -> None:
+    for key, sign in (("d", 1.0), ("a", -1.0)):
+        p, f = fly_move(POS, FOCAL, UP, {key}, 1.0, 2.0)
+        delta = p - POS
+        forward = FOCAL - POS
+        assert abs(np.dot(delta, forward)) < 1e-9
+        assert abs(np.linalg.norm(delta) - 2.0) < 1e-9
+        # camera moved right (positive x) for d, left for a
+        assert np.sign(delta[0]) == sign
+
+
+def test_combined_keys_move_diagonally_at_speed() -> None:
+    p, f = fly_move(POS, FOCAL, UP, {"w", "d"}, 0.5, 4.0)
+    delta = p - POS
+    assert abs(np.linalg.norm(delta) - 0.5 * 4.0) < 1e-9
+
+
+def test_degenerate_forward_is_safe() -> None:
+    p, f = fly_move(POS, POS.copy(), UP, {"w"}, 0.1, 2.0)
+    np.testing.assert_array_equal(p, POS)
+    np.testing.assert_array_equal(f, POS)
+
+
+@pytest.fixture()
+def offscreen_renderer(llama_model_path):
+    pv = pytest.importorskip("pyvista")
+    from tensortrace.exec import ModelDesc
+    from tensortrace.gguf import GGUFFile
+    from tensortrace.scene import SceneGraph, SceneRenderer
+
+    with GGUFFile(llama_model_path) as gguf:
+        graph = SceneGraph(ModelDesc.from_gguf(gguf), max_tokens=16)
+        renderer = SceneRenderer(graph, off_screen=True, window_size=(320, 240))
+        yield renderer
+        renderer.close()
+
+
+def test_fly_controls_wire_up_and_move_camera(offscreen_renderer) -> None:
+    renderer = offscreen_renderer
+    controls = FlyControls(renderer, speed=2.0)
+    cam = renderer.plotter.camera
+    before = np.asarray(cam.position).copy()
+
+    controls.pressed.add("e")
+    controls.step(0.25)
+    after = np.asarray(cam.position)
+    assert after[2] > before[2]
+    assert np.isclose(after[2] - before[2], 0.5, atol=1e-9)
+    assert np.allclose(np.asarray(cam.focal_point)[2] - before[2] + 28.0, 28.5, atol=1e-9)
+
+    # release handling removes the key
+    controls.pressed.discard("e")
+    again = np.asarray(cam.position).copy()
+    assert controls.step(0.25) is None
+    np.testing.assert_array_equal(cam.position, again)
+
+
+def test_speed_scale_keys(offscreen_renderer) -> None:
+    renderer = offscreen_renderer
+    controls = FlyControls(renderer, speed=2.0)
+    controls._scale_speed(2.0)
+    assert controls.speed == 4.0
+    controls._scale_speed(0.5)
+    assert controls.speed == 2.0
+    assert controls.speed <= 64.0
+    controls._scale_speed(100.0)
+    assert controls.speed == 64.0
