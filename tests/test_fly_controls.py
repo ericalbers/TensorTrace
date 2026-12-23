@@ -109,3 +109,19 @@ def test_speed_scale_keys(offscreen_renderer) -> None:
     assert controls.speed <= 64.0
     controls._scale_speed(100.0)
     assert controls.speed == 64.0
+
+
+def test_qt_key_name_mapping() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import Qt
+
+    from tensortrace.scene.render import _qt_key_name
+
+    assert _qt_key_name(Qt.Key.Key_W) == "w"
+    assert _qt_key_name(Qt.Key.Key_S) == "s"
+    assert _qt_key_name(Qt.Key.Key_E) == "e"
+    assert _qt_key_name(Qt.Key.Key_Q) == "q"
+    assert _qt_key_name(Qt.Key.Key_Minus) == "minus"
+    assert _qt_key_name(Qt.Key.Key_Equal) == "plus"
+    assert _qt_key_name(Qt.Key.Key_Shift) == "shift"
+    assert _qt_key_name(Qt.Key.Key_Space) == ""

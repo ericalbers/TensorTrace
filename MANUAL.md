@@ -382,8 +382,9 @@ tensortrace fly models/Qwen3-0.6B-Q4_K_M.gguf \
 
 The prompt's forward pass runs before the window opens, so the scene is
 already populated (spheres, attention arcs, token strip) when you start
-flying. The full shell (`tensortrace ui`) also has flight enabled by
-default, plus stepping, breakpoints, and editing.
+flying. Keys are captured by the viewport directly (click inside it once if
+another widget ever steals focus). The full shell (`tensortrace ui`) also
+has flight enabled by default, plus stepping, breakpoints, and editing.
 
 ### 5.9 The HUD overlay
 

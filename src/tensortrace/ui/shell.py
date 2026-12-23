@@ -524,6 +524,7 @@ class TensorTraceShell:
 
     def show(self) -> None:
         self._window.show()
+        self.viewport.setFocus()  # fly keys go to the viewport
 
     def close(self) -> None:
         self.thread.quit()
@@ -580,6 +581,7 @@ def run_fly(model_path: str, prompt: str = "", max_tokens: int = 0,
     renderer.update()
 
     window.show()
+    viewport.setFocus()  # fly keys go to the viewport
     code = app.exec()
     renderer.close()
     gguf.close()

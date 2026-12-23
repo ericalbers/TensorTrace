@@ -21,6 +21,34 @@ from .scene_graph import RowKind, SceneGraph, SphereRow
 _FLY_KEYS = ("w", "a", "s", "d", "e", "q")
 
 
+def _is_qt_plotter(plotter) -> bool:
+    """True for pyvistaqt.QtInteractor (a QWidget with a QTimer callback API)."""
+    return hasattr(plotter, "add_callback") and hasattr(plotter, "installEventFilter")
+
+
+def _qt_key_name(key) -> str:
+    """Map a Qt key code to the fly-control key name."""
+    from PySide6.QtCore import Qt
+
+    mapping = {
+        Qt.Key.Key_W: "w",
+        Qt.Key.Key_A: "a",
+        Qt.Key.Key_S: "s",
+        Qt.Key.Key_D: "d",
+        Qt.Key.Key_E: "e",
+        Qt.Key.Key_Q: "q",
+        Qt.Key.Key_Minus: "minus",
+        Qt.Key.Key_Plus: "plus",
+        Qt.Key.Key_Equal: "plus",
+    }
+    name = mapping.get(key)
+    if name is not None:
+        return name
+    if key in (Qt.Key.Key_Shift,):
+        return "shift"
+    return ""
+
+
 def fly_move(
     position: np.ndarray,
     focal_point: np.ndarray,
@@ -102,6 +130,13 @@ class FlyControls:
     # -------------------------------------------------------------- wiring
 
     def _wire(self) -> None:
+        # Qt interactors (pyvistaqt): drive keys through a Qt event filter on
+        # the widget itself and use the QTimer-based add_callback. The VTK
+        # KeyPressEvent path is unreliable under Qt (focus and adapter
+        # quirks), so we bypass it entirely there.
+        if _is_qt_plotter(self.plotter):
+            self._wire_qt()
+            return
         for key in _FLY_KEYS:
             self.plotter.add_key_event(key, lambda k=key: self.pressed.add(k))
         self.plotter.add_key_event("Shift_L", lambda: self._on_shift_down())
@@ -113,11 +148,39 @@ class FlyControls:
             self.plotter.iren.add_observer("KeyReleaseEvent", self._on_release)
         except Exception:
             pass  # off-screen/headless interactors may not support observers
-        # vtk timer for plain plotters; Qt interactors provide add_callback.
-        if hasattr(self.plotter, "add_timer_event"):
-            self.plotter.add_timer_event(None, 33, lambda step: self._tick())
-        elif hasattr(self.plotter, "add_callback"):
-            self.plotter.add_callback(lambda: self._tick(), interval=33)
+        self.plotter.add_timer_event(None, 33, lambda step: self._tick())
+
+    def _wire_qt(self) -> None:
+        from PySide6.QtCore import QEvent, QObject, Qt
+
+        class _KeyFilter(QObject):
+            def __init__(self, owner: "FlyControls") -> None:
+                super().__init__(owner.plotter)
+                self.owner = owner
+
+            def eventFilter(self, obj, event):  # noqa: N802
+                if event.type() == QEvent.Type.KeyPress:
+                    self.owner._qt_key(event, pressed=True)
+                elif event.type() == QEvent.Type.KeyRelease:
+                    self.owner._qt_key(event, pressed=False)
+                return False  # let Qt/VTK see the event too
+
+        self._qt_filter = _KeyFilter(self)
+        self.plotter.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.plotter.installEventFilter(self._qt_filter)
+        self.plotter.add_callback(lambda: self._tick(), interval=33)
+
+    def _qt_key(self, event, pressed: bool) -> None:
+        from PySide6.QtCore import Qt
+
+        name = _qt_key_name(event.key())
+        if name in _FLY_KEYS:
+            self.pressed.add(name) if pressed else self.pressed.discard(name)
+        elif name == "shift":
+            self._shift = pressed
+        elif name in ("minus", "plus"):
+            if pressed:
+                self._scale_speed(0.5 if name == "minus" else 2.0)
 
     def _on_shift_down(self) -> None:
         self._shift = True
