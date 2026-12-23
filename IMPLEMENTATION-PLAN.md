@@ -1,0 +1,323 @@
+# TensorTrace — Implementation Plan
+
+**Version:** 0.1
+**Status:** Design outline + build roadmap (living document)
+**Related docs:** [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md)
+
+---
+
+## 1. What We Are Building
+
+**TensorTrace** is a deliberately slow, Python-based, single-step debugger for transformer LLMs distributed as GGUF files. A token's forward pass is decomposed into primitive operations; every operation becomes a `StepEvent` that a 3D scene (PyVista spheres and attention arcs) renders before the next operation proceeds. The user steps through layers the way a developer steps through code, inspects any weight or activation by clicking it, and — in the edit layer — modifies values at a breakpoint and watches the change propagate.
+
+Two releases, mapped directly to the spec:
+
+- **v0.1 — the visualizer** (spec Part I, sections 1–8): load, step, inspect, breakpoint. Read-only.
+- **v0.2 — the edit layer** (spec Part II, sections 9–17): patch table, edit workflow, ledger/undo/branching, chain tamping, export, safety.
+
+**Non-goals for v0.1/v0.2:** throughput, production inference, training, autograd, safetensors/PyTorch checkpoint loading (spec §8). The execution engine must work headless; the 3D UI is one consumer of its event stream.
+
+---
+
+## 2. Design Outline
+
+### 2.1 Runtime Architecture
+
+```text
+                 ┌───────────────────────────── UI layer ─────────────────────────────┐
+                 │  trame shell (recommended) or Qt: 3D viewport, inspector, ledger,  │
+                 │  token strip, step controls, breakpoint panel, scope selector      │
+                 └───────────────▲───────────────────────────────────┬────────────────┘
+                                 │ StepEvents (render queue)         │ commands (queue)
+                 ┌───────────────┴───────────────────────────────────▼────────────────┐
+                 │                    Execution layer (worker thread)                 │
+                 │  ExecutionStepper (generator) ── yields StepEvent ── BreakpointMgr │
+                 │        │ read(tensor, index)   ← single choke point                │
+                 │        ▼                                                           │
+                 │  PatchTable.apply(dequantized_slice) ── EditRecord / Lifetime      │
+                 │        ▲                                                           │
+                 │  Dequantizer (block-aware, on-demand, float32)                     │
+                 └────────┼───────────────────────────────────────────────────────────┘
+                          │ read-only mmap
+                 ┌────────▼────────┐
+                 │  GGUF v3 file   │   (never written to)
+                 └─────────────────┘
+```
+
+The stepper is a **generator** pulled by a worker thread; the UI sends commands (step over/into/out, continue, edit) through one queue and receives `StepEvent`s through another. Because the stepper yields after every primitive operation, "intentionally slow" falls out of the design for free.
+
+### 2.2 Technology Choices
+
+| Area | Choice | Why | Alternative |
+|---|---|---|---|
+| Language / runtime | Python 3.12, NumPy (float32 compute) | Matches spec; readability over speed | — |
+| GGUF parsing | `gguf` (gguf-py) for header/metadata; custom lazy tensor reader | Battle-tested parser; we own lazy slice I/O | Hand-rolled parser |
+| Dequantization | In-house `gguf/dequant.py`, pure NumPy per block | Step-by-step decode at slice granularity is the core capability | Using `gguf.quants` directly |
+| Tokenizer | `llama-cpp-python` low-level tokenize API (v1) | Byte-exact parity with the ecosystem; never runs the model | Native GGUF tokenizer parser (later) |
+| 3D rendering | PyVista (VTK): one `PolyData` per layer, in-place scalar updates | Tens of thousands of spheres, point picking, arcs | vispy, three.js |
+| UI shell | trame (browser UI on PyVista) recommended; Qt fallback | Inspector/ledger widgets beside the viewport; spec lists trame as an option | PySide6, Tkinter |
+| Threading | Executor worker + two queues; generator pull model | Stepper must pause after every op; UI sets the pace | asyncio |
+| Testing | pytest; oracles = gguf-py + llama.cpp | Numeric parity is the project's biggest risk | — |
+
+### 2.3 Invariants (Carried from the Spec)
+
+1. **Single read choke point.** Every operation obtains tensor values through `ExecutionStepper.read()`, which dequantizes and then applies the patch table. No other path exists — this is what makes edits exact for quantized tensors (Part II §10.1).
+2. **All math in float32.** Rendered values are the computed values; no hidden fp16/bf16 arithmetic.
+3. **GGUF is opened read-only.** mmap only; zero write paths (Part II §16).
+4. **Edits are overlay records.** Quantized block bytes are never modified except by explicit "bake into block" mode.
+5. **The stepper yields after every primitive op.** The UI, not the executor, sets the pace.
+6. **`ExecPoint` (layer, op, token_pos, branch_id) addresses every event and edit** — it is the tool's equivalent of a program counter.
+
+### 2.4 Module Layout
+
+Full annotated tree and class signatures: [ARCHITECTURE.md Appendix A](ARCHITECTURE.md). Condensed, with the phase that builds each package:
+
+```text
+tensortrace/
+├── gguf/          # Phase 1–2: reader.py, dequant.py, tensors.py
+├── exec/          # Phase 3–5, 9: model.py, stepper.py, events.py, ops.py,
+│                  #             breakpoints.py, checkpoint.py
+├── edits/         # Phase 8–10: patch_table.py, records.py, lifetime.py,
+│                  #             apply.py, bake.py, ledger.py, script.py,
+│                  #             patch_export.py
+├── scene/         # Phase 6, 8: scene_graph.py, render.py, picking.py, diff.py
+├── ui/            # Phase 7: inspector.py, ledger_view.py, scope_selector.py
+├── analysis/      # Phase 10: intervention_log.py
+└── util/          # Phase 0, 10: finite.py, log.py
+```
+
+Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothing below it; `scene`/`ui` depend on everything below them and never the reverse.
+
+---
+
+## 3. Phases at a Glance
+
+| Phase | Name | Deliverable | Exit criterion |
+|---|---|---|---|
+| 0 | Scaffolding | Package, deps, test harness | `pytest` green on smoke tests |
+| 1 | GGUF reader | Lazy tensor index + metadata | `tensortrace inspect` prints a full index |
+| 2 | Dequantizers | Block decoders for every spec format | Parity vs gguf-py oracle, max err < 1e-6 |
+| 3 | Model description | Arch recipes (Llama, Qwen, MoE) | `tensortrace describe` resolves every tensor role |
+| 4 | Stepper (headless) | `StepEvent` stream for a forward pass | Coherent greedy text on a tiny model |
+| 5 | Parity + breakpoints | Logits match llama.cpp | Parity gate green; breakpoints pause correctly |
+| 6 | 3D scene | Spheres, arcs, picking | Interactive load + step on a 0.5B model |
+| 7 | Inspector + shell | Full Part I UI | **v0.1 demo** end-to-end |
+| 8 | Edit layer core | Patch table, ledger, inspector edits | Exact zero override on a Q4_K weight verified |
+| 9 | Advanced editing | Checkpoints, branches, tamping, rules | Part II §11–14 workflows run |
+| 10 | Export + safety | Scripts, sidecar patch, logs, guards | **v0.2 demo** end-to-end |
+
+---
+
+## 4. Phase Details
+
+### Phase 0 — Scaffolding
+
+**Goal:** a runnable, testable package skeleton before any model code.
+
+- [ ] `pyproject.toml` (uv or hatchling), `src/tensortrace` layout, Python 3.12
+- [ ] Pinned deps: `numpy`, `gguf`, `llama-cpp-python`, `pyvista`, `trame` (optional), `pyyaml`, `pytest`, `ruff`
+- [ ] Empty module skeletons exactly matching ARCHITECTURE.md Appendix A.1
+- [ ] `tensortrace --version` / `--help` CLI shell (argparse or typer)
+- [ ] CI (GitHub Actions) running `pytest` + `ruff` on push — optional but cheap now
+- [ ] Test model kit: download tiny real models (Qwen2.5-0.5B-Instruct Q4_K_M, Llama-3.2-1B Q4_K_M) + a script that writes a **synthetic tiny GGUF** (1 layer, 128 dims) with gguf-py's writer for fast CI fixtures
+
+**Exit:** `pytest` green; CLI skeleton runs; both real test models and the synthetic fixture available.
+
+### Phase 1 — GGUF Reader
+
+**Goal:** open a GGUF v3 file read-only and expose every tensor lazily.
+
+- [ ] `gguf/reader.py`: parse magic, version, tensor count, KV metadata (use `gguf` package as the parser; keep a thin `GGUFFile` wrapper we own)
+- [ ] Tensor infos: name, dimensions, ggml type, byte offset; `np.memmap` views for F16/F32/BF16
+- [ ] `gguf/tensors.py`: `QuantizedTensor` with a `dequantize(index) -> np.float32` method — stubbed to zeros in this phase, filled in Phase 2
+- [ ] CLI: `tensortrace inspect model.gguf` prints metadata + per-tensor name/shape/type/bytes
+- [ ] Fixture test: write a synthetic GGUF with gguf-py, read it back, assert index equality
+
+**Exit:** full tensor index printed for both real models; the file is opened with read-only flags only; no code path can write.
+
+### Phase 2 — Dequantizers
+
+**Goal:** decode every format in the README §2.1 table, at slice granularity, with proven parity. This is the project's correctness foundation.
+
+- [ ] `gguf/dequant.py`, pure NumPy, vectorized per block:
+
+| Format | Block size (values) | Bytes/block | Layout to decode |
+|---|---|---|---|
+| Q4_0 | 32 | 18 | f16 scale + 32 nibbles |
+| Q8_0 | 32 | 34 | f32 scale + 32 int8 |
+| Q4_K | 256 | 144 | d + dmin + 6-bit scales + 4-bit quants |
+| Q5_K | 256 | 176 | d + dmin + scales + quants + high bits |
+| Q6_K | 256 | 210 | ql + qh + scales + d |
+| Q8_K (activations) | 256 | 292 | f32 scale + int8 quants + bsums |
+| F16 / F32 / BF16 | — | full precision | direct read (bf16 via `ml_dtypes` or manual bit conversion) |
+
+- [ ] Slice-granular decode: only blocks intersecting the requested index are touched
+- [ ] Small LRU cache of decoded blocks (weights are re-read every token)
+- [ ] **Oracle test suite:** random blocks vs `gguf.quants.dequantize`, plus llama.cpp spot checks; max error < 1e-6; exact round-trip cases (zeros, representable values)
+- [ ] CLI: `tensortrace dequant --check model.gguf` runs the whole parity suite against a file
+
+**Exit:** every listed format decodes at parity; the Q4_K super-block path (the fiddly one) is covered by targeted tests before anything visual depends on it.
+
+### Phase 3 — Model Description
+
+**Goal:** turn tensor names into architecture roles so the stepper and scene know what everything means.
+
+- [ ] `exec/model.py`: `ModelDesc` dataclass — n_layers, n_heads, n_kv_heads, head_dim, vocab, rope theta/base, norm eps, gated vs non-gated FFN, MoE flag (n_experts, top_k), tie-embeddings, residual layout
+- [ ] Recipe modules for **Llama** and **Qwen** families mapping name patterns → roles: `attn_q/k/v/o`, `ffn_gate/up/down`, `attn_norm`, `ffn_norm`, `output_norm`, `token_embd`, `output`, MoE `router`/expert tensors
+- [ ] Generic fallback: declaration-order display, unrecognized tensors listed explicitly (spec §5)
+- [ ] Hybrid layer detection (Qwen3.5/3.8 Gated DeltaNet): recognize and display, execution marked deferred for v0.1/v0.2 (consistent with spec §5 and §17)
+- [ ] CLI: `tensortrace describe model.gguf` prints the resolved architecture
+
+**Exit:** describe resolves every tensor of both target models to a role; unknowns are explicit, never silent.
+
+### Phase 4 — Execution Stepper (Headless)
+
+**Goal:** the coroutine that turns a prompt into a stream of `StepEvent`s.
+
+- [ ] `exec/events.py`: `OpType`, `ExecPoint`, `StepEvent` per ARCHITECTURE.md A.2/A.4
+- [ ] `exec/ops.py`: float32 NumPy primitives — RMSNorm, RoPE (with per-arch interleaving/base), Q/K/V projection, attention scores, causal-masked softmax, value aggregation, output projection, residual add, gated FFN, MoE router + aggregate expert contribution, final norm, logits
+- [ ] KV cache per layer (numpy arrays) so multi-token sequences replay attention correctly
+- [ ] `exec/stepper.py`: `run(prompt)` generator yielding one `StepEvent` per primitive op; `step_over` / `step_into` (block- or element-level sub-events for matmuls) / `step_out`
+- [ ] **Implement `read()` now**, with a passthrough `PatchTable` stub — the choke point must exist from day one so Phase 8 is wiring, not refactoring
+- [ ] CLI: `tensortrace step --max-tokens 1` prints the event log
+
+**Exit:** a headless forward pass on the synthetic model produces a coherent event trace; greedy decode on the 0.5B model produces plausible text (sanity, not yet parity).
+
+### Phase 5 — Parity and Breakpoints
+
+**Goal:** prove the math is right before a single sphere is drawn.
+
+- [ ] Parity harness: same GGUF + 10 prompts → compare full logits vs `llama_cpp` (f32 compute); tolerance ~1e-3, documented
+- [ ] Debug in this order (most likely culprits first): embedding tie → norm epsilon → RoPE interleaving/base → GQA head repeat → attention mask → FFN gating → MoE routing
+- [ ] `exec/breakpoints.py`: `BreakpointManager` evaluating layer / tensor name pattern / token position / numeric condition (e.g., `attention_weight > 0.3`); `continue_until`
+- [ ] Golden `StepEvent` traces for a fixed prompt committed as regression fixtures
+
+**Exit:** parity suite green (top-1 logit matches on all prompts); breakpoints pause at exactly the right event, deterministically.
+
+### Phase 6 — 3D Scene
+
+**Goal:** the spheres, arcs, and picking from spec §2.3–2.5.
+
+- [ ] `scene/scene_graph.py`: per-layer `PolyData`; sphere color = activation magnitude (diverging colormap), size = L2 norm of slice; attention heads as sub-rows; translucent residual-stream column; token strip
+- [ ] `scene/render.py`: one actor per layer; **in-place scalar updates** (`point_data[...] = ...`) instead of full rebuilds; rebuild arc geometry only on attention steps; arcs colored by head, width/opacity by weight, fading with age; camera auto-frames the active region
+- [ ] `scene/picking.py`: `enable_point_picking` → sphere → `(tensor, index)` event routed to the inspector
+- [ ] Off-screen smoke tests (`pyvista.OFF_SCREEN`): step → assert scalar arrays changed
+
+**Exit (manual):** load the 0.5B model, step a token, watch colors/sizes update, click a sphere, see attention arcs persist and fade.
+
+### Phase 7 — Inspector and Shell UI
+
+**Goal:** the full Part I interaction loop.
+
+- [ ] Shell decision: **trame** (browser panels beside the PyVista viewport) recommended; Qt fallback if trame fights us
+- [ ] Command queue + render queue; executor runs in a worker thread, UI pulls events at user pace
+- [ ] `ui/inspector.py`: tensor name/shape, quantization badge + block layout, dequantized values, raw block bytes expander, residual-stream contribution, arc details (query/key/head/weight)
+- [ ] Step controls (over/into/out/continue), breakpoint panel, token strip
+
+**Exit:** **v0.1 complete.** Demo script: load → enter text → step over/into/out → set a breakpoint → continue → click-to-inspect, entirely per Part I.
+
+### Phase 8 — Edit Layer Core
+
+**Goal:** the overlay machinery from Part II §9–10, exactly as specified.
+
+- [ ] `edits/records.py`, `patch_table.py`, `lifetime.py`, `apply.py` per ARCHITECTURE.md A.2/A.3 (no shortcuts on the contracts)
+- [ ] Lifetime expiry: STEP edits die after their producing op; TOKEN edits at token advance; SESSION until reverted (§10.2)
+- [ ] Wire `read()`: dequantize → `patch_table.apply()`. **First test written:** set one Q4_K weight to 0.0 → the matmul input is exactly 0.0, not the nearest representable value
+- [ ] Inspector edit operations (set/zero/scale/clamp/add/mask/freeze) + scope selector in the toolbar
+- [ ] `edits/ledger.py`: undo/redo (Ctrl+Z), revert-all; ledger entries show tensor/index/op/value/scope/created_at
+- [ ] Visual feedback: pin badge, colored ring (blue=scale, red=zero, amber=clamp, green=set), original-value ghost, layer tint, edit count badge
+- [ ] "Bake into block" stub: badged as lossy, original block bytes retained for exact revert (full impl in Phase 10)
+
+**Exit:** exact override verified on a quantized weight; undo restores pristine values; every active edit is visible in the scene.
+
+### Phase 9 — Advanced Editing
+
+**Goal:** the Part II §11–14 workflows.
+
+- [ ] `exec/checkpoint.py`: snapshot (residual stream, KV cache, token position, RNG state) and `replay()` from a checkpoint
+- [ ] Branching: fork execution at a breakpoint; branch comparison overlay + diff view (`scene/diff.py`)
+- [ ] Chain tamping: Mark tool, chain tray; uniform ops dispatched by scope (weights → SESSION, activations → TOKEN); replay from the pre-chain checkpoint; iterate without rebuilding the tray
+- [ ] Conditional tamp rules: per-`StepEvent` rule engine with side-effect edits ("whenever blk.7.attn_q.weight fires above 0.5, scale it by 0.1")
+
+**Exit:** a complete tamp-a-chain-and-compare session runs end-to-end on a small model, including the "what changed?" diff view.
+
+### Phase 10 — Export, Safety, and Polish
+
+**Goal:** Part II §15–17, then v0.2.
+
+- [ ] `edits/script.py`: YAML/JSON edit-script import/export (edits + breakpoint conditions); batch sweeps (e.g., scale factor over a range)
+- [ ] `edits/patch_export.py`: GGUF-compatible sidecar patch (original value + override + quantization metadata) consumable by llama.cpp-style tools
+- [ ] `edits/bake.py`: in-memory block re-quantization with original bytes retained for exact revert
+- [ ] `util/finite.py`: NaN/Inf halt with offending sphere highlighted; residual-norm divergence threshold + warning
+- [ ] `analysis/intervention_log.py`: JSONL trace of breakpoint hits, edits, downstream deltas
+- [ ] Read-only enforcement: assert-level guarantee that no code path opens the GGUF for writing
+- [ ] Performance pass: document dense-edit cost; add a block-level fast path if measurements justify it
+
+**Exit:** **v0.2 complete.** Demo script: disable neuron 1342 → watch propagation → export edit script + sidecar patch → reload script in a fresh session and the patch in llama.cpp; safety guards fire on demand.
+
+---
+
+## 5. Testing Strategy
+
+- **Unit tests** per module, pytest, from Phase 0 onward
+- **Oracle parity tests (the big one):** dequantizers vs `gguf.quants` (Phase 2) and full logits vs llama.cpp f32 (Phase 5), with documented tolerances
+- **Synthetic tiny GGUF fixtures** (1 layer, 128 dims, all quant formats) generated by gguf-py — fast CI, no 400 MB downloads
+- **Golden `StepEvent` traces** for a fixed prompt as regression fixtures
+- **Patch-table property tests:** random edit sets vs brute-force expected values (covers slice/overlap/expiry logic)
+- **Off-screen PyVista smoke tests** for scene updates and diff highlighting
+- **Manual QA checklist** per milestone — the spec is explicitly about *seeing* the computation, so some acceptance is human
+
+---
+
+## 6. Risks and Mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Dequant parity bugs (esp. Q4_K super-blocks) | High — every visual is wrong | Oracle tests per format before any UI work (Phase 2 gate) |
+| RoPE/GQA/norm/FFN mismatches → logits diverge | High — hidden wrongness | Parity gate vs llama.cpp before the scene exists (Phase 5 gate) |
+| PyVista performance with full redraws | Medium — sluggish UX | Per-layer actors, in-place scalar updates, arc-only rebuilds; LOD when zoomed out |
+| MoE scale (40 layers × 256 experts) | Medium — memory/latency | Lazy expert tensor loads; aggregate expert view in v1/v2 (spec §17) |
+| Hybrid layers (Gated DeltaNet in Qwen3.5/3.8) | Medium — unknown ops | Detect + display + defer execution; document explicitly (spec §5) |
+| Tokenizer drift from ecosystem | Medium — confusing mismatches | llama-cpp tokenizer in v1; native GGUF tokenizer parser later |
+| Dense edits slowing every read | Low-medium | Patch-table `overlaps()` fast path; per-read cost documented (spec §17) |
+| UI/executor race conditions | Medium — corrupted state | Two queues, single writer per queue, synchronous inspector updates (spec §6) |
+| VTK/trame packaging pain across platforms | Medium — setup friction | Pin versions; Qt fallback shell; CI smoke on Linux first |
+
+---
+
+## 7. Milestones and Rough Effort
+
+| Milestone | Phases | Deliverable | Rough effort |
+|---|---|---|---|
+| **M0 — data path** | 0–2 | File → tensor index → verified dequantization | 3–5 person-days |
+| **M1 — headless correctness** | 3–5 | Correct step events + logits parity + breakpoints | 8–12 person-days |
+| **M2 — v0.1 visualizer** | 6–7 | The full Part I interactive tool | 6–10 person-days |
+| **M3 — v0.2 edit layer** | 8–10 | The full Part II experimental tool | 10–16 person-days |
+| **Total** | 0–10 | | ~4–7 weeks solo |
+
+Estimates are rough and exclude rabbit holes. Ordering rationale: the **parity gate (M1) precedes all UI work (M2)** so the scene renders truth; the **read() choke point is built in Phase 4** so the edit layer (M3) is wiring rather than an executor refactor.
+
+---
+
+## 8. Definition of Done
+
+**v0.1 (spec Part I):** loads Qwen2.5-0.5B Q4_K_M and Llama-3.2-1B; step over/into/out/continue; breakpoints on layer/tensor/token/condition; click-to-inspect with raw block bytes; attention trails that persist and fade; token strip; documented, deliberate slowness.
+
+**v0.2 (spec Part II):** exact overrides on quantized tensors (zero is exactly zero); STEP/TOKEN/SESSION lifetimes; ledger with undo/redo/revert-all; checkpoint + replay; tamp workflow with chain tray; branches with comparison/diff views; YAML/JSON edit scripts + GGUF sidecar patch; NaN/Inf halt and divergence warning; the GGUF provably read-only.
+
+---
+
+## Appendix — First Session Checklist
+
+```bash
+# Day one, in order:
+git clone <repo> && cd TensorTrace
+uv sync --dev                          # or pip install -e ".[dev]"
+pytest                                 # Phase 0 exit criterion
+tensortrace inspect  Qwen2.5-0.5B-Instruct-Q4_K_M.gguf    # Phase 1
+tensortrace dequant --check Qwen2.5-0.5B-Instruct-Q4_K_M.gguf   # Phase 2
+tensortrace describe Qwen2.5-0.5B-Instruct-Q4_K_M.gguf    # Phase 3
+tensortrace step --max-tokens 1                            # Phase 4
+tensortrace parity --prompts fixtures/prompts.txt          # Phase 5
+tensortrace ui                                             # Phase 6+
+```
