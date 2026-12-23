@@ -125,3 +125,46 @@ def test_qt_key_name_mapping() -> None:
     assert _qt_key_name(Qt.Key.Key_Equal) == "plus"
     assert _qt_key_name(Qt.Key.Key_Shift) == "shift"
     assert _qt_key_name(Qt.Key.Key_Space) == ""
+
+
+def test_qt_key_filter_sees_child_widget_events() -> None:
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from tensortrace.scene.render import _QtKeyFilter
+
+    class FakeOwner:
+        def __init__(self) -> None:
+            self.events: list = []
+
+        def _qt_key(self, event, pressed: bool) -> None:
+            self.events.append((event.key(), pressed))
+
+    app = QApplication.instance() or QApplication([])
+    viewport = QWidget()
+    child = QWidget(viewport)   # the interactor's inner native widget
+    owner = FakeOwner()
+    filt = _QtKeyFilter(owner, viewport)
+    app.installEventFilter(filt)
+    try:
+        QApplication.sendEvent(child, QKeyEvent(QEvent.Type.KeyPress,
+                                                Qt.Key.Key_W,
+                                                Qt.KeyboardModifier.NoModifier))
+        QApplication.sendEvent(child, QKeyEvent(QEvent.Type.KeyRelease,
+                                                Qt.Key.Key_W,
+                                                Qt.KeyboardModifier.NoModifier))
+        # (events can be delivered twice - child and parent - which is fine
+        # because FlyControls tracks keys in a set)
+        assert (Qt.Key.Key_W, True) in owner.events
+        assert (Qt.Key.Key_W, False) in owner.events
+        before = len(owner.events)
+        # events to unrelated widgets are ignored
+        other = QWidget()
+        QApplication.sendEvent(other, QKeyEvent(QEvent.Type.KeyPress,
+                                                Qt.Key.Key_E,
+                                                Qt.KeyboardModifier.NoModifier))
+        assert len(owner.events) == before
+    finally:
+        app.removeEventFilter(filt)

@@ -49,6 +49,48 @@ def _qt_key_name(key) -> str:
     return ""
 
 
+try:
+    from PySide6.QtCore import QObject as _QObject
+except ImportError:  # pragma: no cover - Qt optional
+    _QObject = None
+
+
+class _QtKeyFilter(_QObject if _QObject is not None else object):
+    """Application-level key filter for the fly controls.
+
+    A Qt event filter only sees events sent to the exact object it is
+    installed on. Under pyvistaqt, keyboard events actually go to the
+    QtInteractor's *inner* native OpenGL child widget, so the filter is
+    installed on the QApplication and matched by widget ancestry instead.
+    """
+
+    def __init__(self, owner, viewport) -> None:
+        super().__init__()
+        self.owner = owner
+        self.viewport = viewport
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        from PySide6.QtCore import QEvent
+
+        etype = event.type()
+        if etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            if obj is self.viewport or self.viewport.isAncestorOf(obj):
+                self.owner._qt_key(event, pressed=etype == QEvent.Type.KeyPress)
+        return False  # let Qt/VTK see the event too
+
+
+def focus_qt_viewport(viewport) -> None:
+    """Give the fly keys a target: focus the viewport and its inner GL child."""
+    viewport.setFocus()
+    try:
+        from PySide6.QtWidgets import QOpenGLWidget
+        for child in viewport.findChildren(QOpenGLWidget):
+            child.setFocus()
+            break
+    except Exception:
+        pass
+
+
 def fly_move(
     position: np.ndarray,
     focal_point: np.ndarray,
@@ -151,23 +193,18 @@ class FlyControls:
         self.plotter.add_timer_event(None, 33, lambda step: self._tick())
 
     def _wire_qt(self) -> None:
-        from PySide6.QtCore import QEvent, QObject, Qt
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
 
-        class _KeyFilter(QObject):
-            def __init__(self, owner: "FlyControls") -> None:
-                super().__init__(owner.plotter)
-                self.owner = owner
-
-            def eventFilter(self, obj, event):  # noqa: N802
-                if event.type() == QEvent.Type.KeyPress:
-                    self.owner._qt_key(event, pressed=True)
-                elif event.type() == QEvent.Type.KeyRelease:
-                    self.owner._qt_key(event, pressed=False)
-                return False  # let Qt/VTK see the event too
-
-        self._qt_filter = _KeyFilter(self)
+        self._qt_filter = _QtKeyFilter(self, self.plotter)
+        app = QApplication.instance()
+        if app is not None:
+            # Application level: the key events go to the interactor's inner
+            # native OpenGL child, which a per-widget filter never sees.
+            app.installEventFilter(self._qt_filter)
+        else:  # pragma: no cover - defensive
+            self.plotter.installEventFilter(self._qt_filter)
         self.plotter.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.plotter.installEventFilter(self._qt_filter)
         self.plotter.add_callback(lambda: self._tick(), interval=33)
 
     def _qt_key(self, event, pressed: bool) -> None:
