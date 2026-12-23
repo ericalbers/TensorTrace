@@ -135,10 +135,31 @@ class ExecutionStepper:
         tensors), then — if a patch table is attached — applies edit overrides
         via ``patch_table.apply(tensor, values, index)``. Every operation in
         this class obtains its inputs through here.
+
+        The index handed to ``apply`` is padded with trailing full slices to
+        the *values* rank: edit records are addressed in full tensor
+        coordinates, while reads such as ``(row,)`` return a 2-D array.
         """
         values = self.gguf.tensor(tensor).dequantize(index)
         if self.patch_table is not None:
-            values = self.patch_table.apply(tensor, values, index)
+            if not isinstance(index, tuple):
+                full: tuple = (index,) if index is not None else ()
+            else:
+                full = index
+            if len(full) < values.ndim:
+                full = full + (slice(None),) * (values.ndim - len(full))
+            values = self.patch_table.apply(tensor, values, full)
+        return values
+
+    def write(self, tensor: str, values: Float32Array) -> Float32Array:
+        """The single activation-write choke point.
+
+        FREEZE records are consumed here: a pinned channel keeps its pinned
+        value instead of the newly computed one (Part II section 9.1). All
+        other edits flow through :meth:`read`.
+        """
+        if self.patch_table is not None:
+            return self.patch_table.apply_freeze(tensor, values)
         return values
 
     def _matvec(self, weight_name: str, x: Float32Array) -> Float32Array:
@@ -196,6 +217,15 @@ class ExecutionStepper:
                 f"token id {max(ids)} out of range for vocab size {self.model.vocab_size}"
             )
 
+        for ev in self._run_stream(ids, max_new_tokens):
+            yield ev
+            # Expiry AFTER the yield: an edit created while paused at P stays
+            # alive through the next operation (yielded at Q) and dies once
+            # execution moves past Q (Part II section 10.2).
+            if self.patch_table is not None:
+                self.patch_table.expire(ev.point)
+
+    def _run_stream(self, ids: list[int], max_new_tokens: int) -> Iterator[StepEvent]:
         self._reset_kv()
         for token_idx, token_id in enumerate(ids):
             yield from self._forward_token(token_id, position=token_idx, token_idx=token_idx)
@@ -349,7 +379,7 @@ class ExecutionStepper:
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_OUT_PROJ, token_idx),
                             lr.attn_o, values=attn_out.copy())
 
-            x = (x + attn_out).astype(np.float32)
+            x = self.write("residual", (x + attn_out).astype(np.float32))
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.attn_o, values=x.copy())
 
@@ -359,7 +389,7 @@ class ExecutionStepper:
                             lr.ffn_norm, values=h.copy())
 
             ffn_out = yield from self._forward_ffn(lr, h, token_idx)
-            x = (x + ffn_out).astype(np.float32)
+            x = self.write("residual", (x + ffn_out).astype(np.float32))
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.ffn_norm, values=x.copy())
 

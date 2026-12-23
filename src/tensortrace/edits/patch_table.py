@@ -1,6 +1,298 @@
-"""PatchTable — sparse (tensor, index) -> EditRecord map (phase 8).
+"""Sparse (tensor, index) -> EditRecord map (ARCHITECTURE.md Appendix A.3).
 
-Contract in ARCHITECTURE.md Appendix A.3: lookup happens after dequantization
-and before the consuming operation; ``apply()`` substitutes overrides in a
-dequantized slice without touching quantized bytes. Not implemented yet.
+The executor consults the patch table at the point of read — after
+dequantization, before the multiply-accumulate (Part II section 10.1).
+Lookup supports exact element hits and slice coverage, so one record can
+govern an entire slice, and a slice query (e.g. a matmul reading a whole
+weight row) finds every record whose index overlaps the requested range.
+
+``PatchTable.apply`` is pure: it takes a dequantized slice and returns the
+slice the consuming operation should see. It never writes to tensors and
+never touches the GGUF file. All mutation methods take a lock because the
+table is shared between the UI thread (ledger) and the executor thread.
 """
+
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING, Iterator
+
+import numpy as np
+from numpy.typing import NDArray
+
+from .apply import apply_many
+from .lifetime import should_expire
+from .records import EditRecord
+
+if TYPE_CHECKING:
+    from tensortrace.exec.events import ExecPoint
+
+IndexEntry = int | slice
+Index = tuple[IndexEntry, ...]
+
+
+def _is_exact(index: Index) -> bool:
+    return all(isinstance(entry, int) for entry in index)
+
+
+def _specificity(record: EditRecord) -> tuple[int, float]:
+    """Sort key: exact element hits first, then more-int-dims, then smaller span."""
+    n_ints = sum(1 for entry in record.index if isinstance(entry, int))
+    span = 1.0
+    for entry in record.index:
+        if isinstance(entry, slice):
+            lo = entry.start if entry.start is not None else 0
+            hi = entry.stop if entry.stop is not None else 1e12
+            span *= max(0.0, float(hi) - float(lo))
+    return (-n_ints, span)
+
+
+class PatchTable:
+    """Sparse (tensor, index) -> EditRecord map."""
+
+    def __init__(self) -> None:
+        self._exact: dict[tuple[str, Index], EditRecord] = {}
+        self._slices: dict[str, list[EditRecord]] = {}
+        self._order: list[EditRecord] = []  # insertion order for apply_many
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------ mutation
+
+    def put(self, record: EditRecord) -> None:
+        """Insert (or replace) an edit. The edit ledger is the caller's job."""
+        with self._lock:
+            if _is_exact(record.index):
+                key = (record.tensor, record.index)
+                if key in self._exact:
+                    self._order.remove(self._exact[key])
+                self._exact[key] = record
+            else:
+                bucket = self._slices.setdefault(record.tensor, [])
+                bucket[:] = [r for r in bucket
+                             if not _same_footprint(r, record)]
+                bucket.append(record)
+            self._order.append(record)
+
+    def remove(self, tensor: str, index: Index) -> EditRecord | None:
+        """Remove the most specific record at the address; return it for undo."""
+        with self._lock:
+            record = self.find(tensor, index)
+            if record is None:
+                return None
+            if _is_exact(record.index):
+                self._exact.pop((record.tensor, record.index), None)
+            else:
+                self._slices.get(record.tensor, []).remove(record)
+            self._order.remove(record)
+            return record
+
+    def revert_all(self) -> None:
+        """Restore the pristine model state in one action (Part II section 12)."""
+        with self._lock:
+            self._exact.clear()
+            self._slices.clear()
+            self._order.clear()
+
+    def expire(self, point: "ExecPoint") -> None:
+        """Drop STEP-scoped edits once execution moves past their producing
+        operation, and TOKEN-scoped edits at token advance (Part II 10.2)."""
+        with self._lock:
+            gone = [r for r in self._order if should_expire(r, point)]
+            for record in gone:
+                if _is_exact(record.index):
+                    self._exact.pop((record.tensor, record.index), None)
+                else:
+                    bucket = self._slices.get(record.tensor, [])
+                    if record in bucket:
+                        bucket.remove(record)
+                self._order.remove(record)
+
+    # ------------------------------------------------------------ queries
+
+    def get(self, tensor: str, index: tuple[int, ...]) -> EditRecord | None:
+        """Exact element hit, or None."""
+        with self._lock:
+            return self._exact.get((tensor, index))
+
+    def find(self, tensor: str, index: Index) -> EditRecord | None:
+        """Most specific hit: exact element first, then smallest covering slice."""
+        with self._lock:
+            if _is_exact(index):
+                hit = self._exact.get((tensor, index))
+                if hit is not None:
+                    return hit
+            covering = [r for r in self._slices.get(tensor, [])
+                        if _slice_covers(r.index, index)]
+            return min(covering, key=_specificity) if covering else None
+
+    def overlaps(self, tensor: str, index: Index) -> list[EditRecord]:
+        """All records whose index overlaps the requested slice (dense reads)."""
+        with self._lock:
+            found: list[EditRecord] = []
+            for record in self._order:
+                if record.tensor != tensor:
+                    continue
+                if _is_exact(record.index) and not _is_exact(index):
+                    if _element_in_slice(record.index, index):
+                        found.append(record)
+                elif _is_exact(index) and not _is_exact(record.index):
+                    if _slice_covers(record.index, index):
+                        found.append(record)
+                elif _is_exact(index) and _is_exact(record.index):
+                    if record.index == index:
+                        found.append(record)
+                elif _slices_overlap(record.index, index):
+                    found.append(record)
+            return found
+
+    def covers(self, tensor: str, index: Index) -> bool:
+        """True if at least one record overlaps the requested slice."""
+        return bool(self.overlaps(tensor, index))
+
+    def active(self, point: "ExecPoint") -> Iterator[EditRecord]:
+        """Records still in effect at the given execution point (for the ledger)."""
+        with self._lock:
+            for record in list(self._order):
+                if not should_expire(record, point):
+                    yield record
+
+    def is_clean(self) -> bool:
+        return len(self._order) == 0
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    # ------------------------------------------------------------ apply
+
+    def apply(
+        self,
+        tensor: str,
+        values: NDArray[np.float32],
+        index: tuple[slice, ...],
+    ) -> NDArray[np.float32]:
+        """Return ``values`` with every covering edit substituted.
+
+        This is the override-after-dequantize step. SET/ZERO replace the
+        dequantized value exactly; SCALE/ADD/CLAMP derive the override from
+        the dequantized value; MASK and FREEZE are consumed by the executor
+        at the attention-mask and write paths respectively, not here.
+        Quantized block bytes are never modified by this method.
+        """
+        with self._lock:
+            # Defensive rank padding: records are full-rank tensor
+            # coordinates; partial-rank read slices (e.g. a row chunk) get
+            # trailing full slices so the two coordinate frames line up.
+            if len(index) < values.ndim:
+                index = index + (slice(None),) * (values.ndim - len(index))
+            # Concrete-ify open slice ends against the values shape so the
+            # coordinate mapping never has to reason about infinities.
+            index = tuple(
+                slice(s.start or 0, s.stop if s.stop is not None else values.shape[i])
+                if isinstance(s, slice) else s
+                for i, s in enumerate(index)
+            )
+            records = self.overlaps(tensor, index)
+        if not records:
+            return values
+        return apply_many(records, values, index)
+
+    def apply_freeze(self, tensor: str, values: NDArray[np.float32]) -> NDArray[np.float32]:
+        """Write-path application for FREEZE records on 1-D activation streams.
+
+        A frozen channel keeps its pinned value instead of the newly computed
+        one. Used by the executor's write choke point.
+        """
+        with self._lock:
+            records = [r for r in self._order
+                       if r.tensor == tensor and r.op.name == "FREEZE"]
+        if not records:
+            return values
+        result = values
+        if not result.flags.writeable:
+            result = result.copy()
+        for record in records:
+            for entry in record.index:
+                if isinstance(entry, int) and 0 <= entry < result.shape[0]:
+                    result[entry] = np.float32(record.value[0]
+                                               if isinstance(record.value, tuple)
+                                               else record.value)
+        return result
+
+
+# ------------------------------------------------------------ index helpers
+
+def _same_footprint(a: EditRecord, b: EditRecord) -> bool:
+    return a.index == b.index
+
+
+def _element_in_slice(element: Index, region: Index) -> bool:
+    if len(element) != len(region):
+        return False
+    for e, r in zip(element, region):
+        if isinstance(r, int):
+            if e != r:
+                return False
+        else:
+            lo = r.start if r.start is not None else -np.inf
+            hi = r.stop if r.stop is not None else np.inf
+            if not (lo <= e < hi):
+                return False
+    return True
+
+
+def _slice_covers(record_index: Index, index: Index) -> bool:
+    if len(record_index) != len(index):
+        return False
+    for rec, q in zip(record_index, index):
+        if isinstance(q, int):
+            if not isinstance(rec, slice):
+                if rec != q:
+                    return False
+                continue
+            lo = rec.start if rec.start is not None else -np.inf
+            hi = rec.stop if rec.stop is not None else np.inf
+            if not (lo <= q < hi):
+                return False
+        else:
+            if isinstance(rec, int):
+                qlo = q.start if q.start is not None else -np.inf
+                qhi = q.stop if q.stop is not None else np.inf
+                if not (qlo <= rec < qhi):
+                    return False
+            else:
+                lo = max(rec.start if rec.start is not None else -np.inf,
+                         q.start if q.start is not None else -np.inf)
+                hi = min(rec.stop if rec.stop is not None else np.inf,
+                         q.stop if q.stop is not None else np.inf)
+                if lo >= hi:
+                    return False
+    return True
+
+
+def _slices_overlap(a: Index, b: Index) -> bool:
+    """Overlap test for possibly mixed int/slice index tuples."""
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if isinstance(x, int) and isinstance(y, int):
+            if x != y:
+                return False
+        elif isinstance(x, int):
+            lo, hi = _open_bounds(y)
+            if not (lo <= x < hi):
+                return False
+        elif isinstance(y, int):
+            lo, hi = _open_bounds(x)
+            if not (lo <= y < hi):
+                return False
+        else:
+            xlo, xhi = _open_bounds(x)
+            ylo, yhi = _open_bounds(y)
+            if max(xlo, ylo) >= min(xhi, yhi):
+                return False
+    return True
+
+
+def _open_bounds(s: slice) -> tuple[float, float]:
+    return (s.start if s.start is not None else -np.inf,
+            s.stop if s.stop is not None else np.inf)

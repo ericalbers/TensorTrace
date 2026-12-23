@@ -203,6 +203,8 @@ class SceneRenderer:
         self._column_mesh = pv.PolyData(np.zeros((2, 3), dtype=np.float32))
         self.plotter.add_mesh(self._column_mesh, color="white", opacity=0.2,
                               line_width=2, lighting=False)
+        self._ghost_meshes: dict[tuple[RowKind, int], object] = {}
+        self._tint_meshes: dict[int, object] = {}
         self.hud = None
 
         self._set_camera()
@@ -217,6 +219,34 @@ class SceneRenderer:
         actor = self.plotter.add_mesh(mesh, scalars="RGBA", rgba=True, lighting=False)
         self._meshes[(kind, layer)] = mesh
         self._actor_rows[id(actor)] = (kind, layer)
+
+    def _ensure_ghost_mesh(self, key: tuple[RowKind, int], n_points: int) -> object:
+        mesh = self._ghost_meshes.get(key)
+        if mesh is None:
+            mesh = self.pv.PolyData(np.zeros((n_points, 3), dtype=np.float32))
+            mesh.point_data["RGBA"] = np.zeros((n_points, 4), dtype=np.uint8)
+            mesh.set_active_scalars("RGBA")
+            self.plotter.add_mesh(mesh, scalars="RGBA", rgba=True,
+                                  lighting=False, opacity=0.55)
+            self._ghost_meshes[key] = mesh
+        return mesh
+
+    def _sync_tint_planes(self) -> None:
+        want = self.graph.tinted_layers
+        have = set(self._tint_meshes)
+        for layer in have - want:
+            self.plotter.remove_actor(self._tint_meshes.pop(layer))
+        if want - have:
+            zmax = self.graph.model.n_layers * self.graph.layer_gap
+            span = max(1.0, len(self.graph.rows[(RowKind.RESIDUAL, 0)].centers)
+                       * self.graph.sphere_spacing) * 0.6
+            for layer in want - have:
+                z = layer * self.graph.layer_gap
+                plane = self.pv.Plane(center=(0.0, 0.0, z), direction=(0, 0, 1),
+                                      i_size=span, j_size=span)
+                actor = self.plotter.add_mesh(plane, color="#3a8bdc",
+                                              opacity=0.07, lighting=False)
+                self._tint_meshes[layer] = actor
 
     def _set_camera(self) -> None:
         zmax = self.graph.model.n_layers * self.graph.layer_gap
@@ -235,6 +265,26 @@ class SceneRenderer:
             mesh = self._meshes[(kind, layer)]
             mesh.points = self.graph.glyph_points(row)
             mesh.point_data["RGBA"][:] = self.graph.glyph_colors(row)
+
+            ghost_radii = self.graph.ghost_radii(row)
+            key = (kind, layer)
+            if ghost_radii.any() or key in self._ghost_meshes:
+                n_points = len(row.centers) * self.graph.template_size
+                ghost = self._ensure_ghost_mesh(key, n_points)
+                ghost.points = (row.centers[:, None, :]
+                                + ghost_radii[:, None, None]
+                                * self.graph.unit_sphere[None, :, :]).reshape(-1, 3)
+                alpha = np.where(
+                    np.repeat(ghost_radii > 0, self.graph.template_size),
+                    120, 0).astype(np.uint8)
+                ghost.point_data["RGBA"][:] = np.column_stack([
+                    np.full(n_points, 235, dtype=np.uint8),
+                    np.full(n_points, 235, dtype=np.uint8),
+                    np.full(n_points, 235, dtype=np.uint8),
+                    alpha,
+                ])
+
+        self._sync_tint_planes()
 
         if self.graph.arcs_dirty:
             self._rebuild_arcs()

@@ -35,6 +35,8 @@ from numpy.typing import NDArray
 from tensortrace.exec.events import OpType, StepEvent
 from tensortrace.exec.model import ModelDesc
 
+from tensortrace.edits import EditOp, EditRecord
+
 Float32Array = NDArray[np.float32]
 Colormap = Callable[[NDArray[np.float32]], NDArray[np.float32]]
 
@@ -123,6 +125,19 @@ def _default_cmap() -> Colormap:
         return fallback
 
 
+# Edit-op badge colors (Part II section 12 visual feedback): scale blue,
+# zero red, clamp amber, set green, mask purple, freeze cyan, add orange.
+EDIT_OP_COLORS: dict[EditOp, tuple[int, int, int]] = {
+    EditOp.SET: (46, 160, 67),
+    EditOp.ZERO: (240, 81, 74),
+    EditOp.SCALE: (58, 139, 220),
+    EditOp.ADD: (212, 117, 44),
+    EditOp.CLAMP: (212, 167, 44),
+    EditOp.MASK: (130, 80, 223),
+    EditOp.FREEZE: (57, 197, 207),
+}
+
+
 class SceneGraph:
     """NumPy-side state of the 3D scene; consumes StepEvents."""
 
@@ -162,6 +177,11 @@ class SceneGraph:
         self.active_token = -1
         self.column_x = 0.0
         self.column_dirty = True
+
+        self.edit_flags: dict[tuple[RowKind, int], NDArray[np.int8]] = {}
+        self.edit_originals: dict[tuple[RowKind, int], Float32Array] = {}
+        self.tinted_layers: set[int] = set()
+        self.edit_count = 0
 
         self._build_rows()
 
@@ -227,6 +247,83 @@ class SceneGraph:
         row.colors[:, 3] = 255
         mag = np.abs(row.values) / max(row.vmax, 1e-6)
         row.radii = (0.05 + 0.20 * mag).astype(np.float32)
+
+    # ------------------------------------------------------------- edits
+
+    def set_edits(self, records: list[EditRecord],
+                  shapes: dict[str, tuple[int, ...]] | None = None) -> None:
+        """Map active edit records onto the sphere rows.
+
+        Edited spheres get an op-color badge, their original magnitude is
+        kept for the ghost glyph, and the layers they touch are tinted
+        (Part II section 12 visual feedback). ``shapes`` maps tensor names
+        to shapes (from the GGUF index) so flat sphere indices can be
+        unraveled into record coordinates.
+        """
+        for flags in self.edit_flags.values():
+            flags[:] = 0
+        for originals in self.edit_originals.values():
+            originals[:] = 0.0
+        self.tinted_layers.clear()
+        self.edit_count = len(records)
+        shapes = shapes or {}
+
+        for record in records:
+            self._tint_layer(record)
+            for (kind, layer), row in self.rows.items():
+                if row.tensor != record.tensor:
+                    continue
+                shape = shapes.get(row.tensor)
+                if shape is None or len(shape) != len(record.index):
+                    continue  # cannot map coordinates without the shape
+                covered = self._covered_flat(record, row.source_indices, shape)
+                if not covered.any():
+                    continue
+                key = (kind, layer)
+                if key not in self.edit_flags:
+                    self.edit_flags[key] = np.zeros(len(row.centers), dtype=np.int8)
+                    self.edit_originals[key] = np.zeros(len(row.centers), dtype=np.float32)
+                self.edit_flags[key][covered] = record.op.value
+                if record.original_value is not None:
+                    self.edit_originals[key][covered] = np.float32(record.original_value)
+
+    def _covered_flat(self, record: EditRecord, source: NDArray[np.int64],
+                      shape: tuple[int, ...]) -> NDArray[np.bool_]:
+        """Flat source indices covered by a record's (full-rank) index."""
+        if all(isinstance(entry, int) for entry in record.index):
+            flat = int(np.ravel_multi_index(
+                tuple(int(e) for e in record.index), shape))
+            return source == flat
+        coords = np.unravel_index(source, shape)
+        covered = np.ones(len(source), dtype=bool)
+        for dim, entry in enumerate(record.index):
+            if isinstance(entry, int):
+                covered &= coords[dim] == entry
+            else:
+                lo = entry.start if entry.start is not None else 0
+                hi = entry.stop if entry.stop is not None else shape[dim]
+                covered &= (coords[dim] >= lo) & (coords[dim] < hi)
+        return covered
+
+    def _tint_layer(self, record: EditRecord) -> None:
+        import re
+        match = re.search(r"blk\.(\d+)\.", record.tensor)
+        if match:
+            self.tinted_layers.add(int(match.group(1)))
+        elif record.created_at.layer >= 0:
+            self.tinted_layers.add(record.created_at.layer)
+
+    def ghost_radii(self, row: SphereRow) -> Float32Array:
+        """Radii of the original-value ghosts (0 for unedited spheres)."""
+        originals = self.edit_originals.get((row.kind, row.layer))
+        if originals is None:
+            return np.zeros(len(row.centers), dtype=np.float32)
+        edited = np.abs(originals) > 0
+        out = np.zeros(len(row.centers), dtype=np.float32)
+        if edited.any():
+            mag = np.abs(originals) / max(row.vmax, 1e-6)
+            out[edited] = (0.05 + 0.20 * mag[edited]).astype(np.float32)
+        return out
 
     def on_event(self, ev: StepEvent) -> None:
         """Fold one StepEvent into the scene (the UI pulls at its own pace)."""
@@ -304,7 +401,15 @@ class SceneGraph:
                 + row.radii[:, None, None] * self.unit_sphere[None, :, :]).reshape(-1, 3)
 
     def glyph_colors(self, row: SphereRow) -> NDArray[np.uint8]:
-        return np.repeat(row.colors, self.template_size, axis=0)
+        out = np.repeat(row.colors, self.template_size, axis=0)
+        flags = self.edit_flags.get((row.kind, row.layer))
+        if flags is not None and flags.any():
+            for op in EditOp:
+                color = EDIT_OP_COLORS[op]
+                mask = np.repeat(flags == op.value, self.template_size)
+                out[mask, :3] = color
+                out[mask, 3] = 255
+        return out
 
     def arc_polylines(self) -> list[tuple[Float32Array, float, tuple[int, int, int]]]:
         """Arc geometry: (points (P,3), alpha, rgb color) per arc segment."""

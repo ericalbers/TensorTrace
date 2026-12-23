@@ -165,6 +165,12 @@ def test_patch_table_hook_overrides_embedding(llama_model_path: Path) -> None:
                 return np.zeros_like(values)
             return values
 
+        def expire(self, point) -> None:  # part of the phase-8 patch contract
+            pass
+
+        def apply_freeze(self, tensor, values):
+            return values
+
     clean_events, _ = _run_stepper(llama_model_path, "a")
     patch = FakePatch()
     patched_events, _ = _run_stepper(llama_model_path, "a", patch_table=patch)

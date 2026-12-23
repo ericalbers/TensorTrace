@@ -236,15 +236,15 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** the overlay machinery from Part II §9–10, exactly as specified.
 
-- [ ] `edits/records.py`, `patch_table.py`, `lifetime.py`, `apply.py` per ARCHITECTURE.md A.2/A.3 (no shortcuts on the contracts)
-- [ ] Lifetime expiry: STEP edits die after their producing op; TOKEN edits at token advance; SESSION until reverted (§10.2)
-- [ ] Wire `read()`: dequantize → `patch_table.apply()`. **First test written:** set one Q4_K weight to 0.0 → the matmul input is exactly 0.0, not the nearest representable value
-- [ ] Inspector edit operations (set/zero/scale/clamp/add/mask/freeze) + scope selector in the toolbar
-- [ ] `edits/ledger.py`: undo/redo (Ctrl+Z), revert-all; ledger entries show tensor/index/op/value/scope/created_at
-- [ ] Visual feedback: pin badge, colored ring (blue=scale, red=zero, amber=clamp, green=set), original-value ghost, layer tint, edit count badge
-- [ ] "Bake into block" stub: badged as lossy, original block bytes retained for exact revert (full impl in Phase 10)
+- [x] `edits/records.py`, `patch_table.py`, `lifetime.py`, `apply.py` per ARCHITECTURE.md A.2/A.3 (no shortcuts on the contracts); thread-safe table shared by UI + executor
+- [x] Lifetime expiry: STEP edits die after their producing op; TOKEN edits at token advance; SESSION until reverted (§10.2); expiry runs in `run()` right after each yield
+- [x] Wire `read()`: dequantize → `patch_table.apply()` with rank padding + concrete slice mapping. **First test written:** set one Q4_K weight to 0.0 → the matmul input is exactly 0.0, not the nearest representable value (verified on the real Qwen3 Q4_K model too)
+- [x] Inspector edit operations (set/zero/scale/clamp/add/mask/freeze) + lifetime scope selector (`ui/scope_selector.py`); FREEZE consumed at the new `write()` choke point (residual stream); MASK registered/displayed, execution deferred to phase 9
+- [x] `edits/ledger.py`: undo/redo (Ctrl+Z/Ctrl+Y), revert-all; ledger entries show tensor/index/op/value/scope/lifetime/created_at
+- [x] Visual feedback: op-color sphere badges (blue=scale, red=zero, amber=clamp, green=set, purple=mask, cyan=freeze, orange=add), original-value ghost glyphs, layer tint planes, edit count in the HUD
+- [x] "Bake into block" stub: badged as lossy/unsupported, original block bytes retained on quantized single-element edits for exact revert (full impl in Phase 10)
 
-**Exit:** exact override verified on a quantized weight; undo restores pristine values; every active edit is visible in the scene.
+**Exit:** exact override verified on a quantized weight (synthetic + real Qwen3); undo restores pristine values; every active edit is visible in the scene.
 
 ### Phase 9 — Advanced Editing
 

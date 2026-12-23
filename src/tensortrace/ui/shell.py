@@ -24,11 +24,12 @@ from tensortrace.exec import (
     ExecutionStepper,
     LlamaCppTokenizer,
 )
-from tensortrace.exec.events import StepEvent
+from tensortrace.exec.events import ExecPoint, OpType, StepEvent
+from tensortrace.edits import EditLedger, PatchTable
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import SceneGraph, SceneRenderer, SpherePicker
 
-from .inspector import InspectorPanel
+from .inspector import InspectorPanel, build_edit
 
 try:
     from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
@@ -54,9 +55,10 @@ class ExecutionController(QObject):
     error = Signal(str)
     command = Signal(str, object)
 
-    def __init__(self, gguf: GGUFFile, tokenizer) -> None:
+    def __init__(self, gguf: GGUFFile, tokenizer,
+                 patch_table: PatchTable | None = None) -> None:
         super().__init__()
-        self.stepper = ExecutionStepper(gguf, tokenizer)
+        self.stepper = ExecutionStepper(gguf, tokenizer, patch_table=patch_table)
         self.breakpoints = BreakpointManager()
         self.command.connect(self._dispatch)
 
@@ -130,11 +132,22 @@ class TensorTraceShell:
         self.picker.enable()
         self._window.setCentralWidget(self.viewport)
 
+        # -- edit layer (Part II): patch table + ledger ----------------------
+        self.patch_table = PatchTable()
+        self.ledger = EditLedger(self.patch_table)
+        self.shapes = {name: info.shape
+                       for name, info in self.gguf.tensor_infos.items()}
+        self.last_point = ExecPoint(-1, OpType.EMBED_LOOKUP, 0)
+
         # -- tokenizer ---------------------------------------------------------
         self.tokenizer = self._make_tokenizer(model_path, tokenizer_choice)
 
         # -- inspector dock -----------------------------------------------------
         self.inspector = InspectorPanel(self.gguf)
+        self.inspector.on_apply = self._apply_edit
+        self.inspector.on_undo = self._undo_edit
+        self.inspector.on_redo = self._redo_edit
+        self.inspector.on_revert = self._revert_edits
         inspector_dock = QDockWidget("Inspector", self._window)
         inspector_dock.setWidget(self.inspector.widget)
         inspector_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable |
@@ -200,7 +213,8 @@ class TensorTraceShell:
 
         # -- worker thread --------------------------------------------------------
         self.thread = QThread()
-        self.controller = ExecutionController(self.gguf, self.tokenizer)
+        self.controller = ExecutionController(self.gguf, self.tokenizer,
+                                              patch_table=self.patch_table)
         self.controller.moveToThread(self.thread)
         self.controller.event_ready.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
         self.controller.stream_finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
@@ -241,6 +255,8 @@ class TensorTraceShell:
         QShortcut(QKeySequence("F11"), self._window, activated=self._step_into)
         QShortcut(QKeySequence("Shift+F11"), self._window, activated=self._step_out)
         QShortcut(QKeySequence("F5"), self._window, activated=self._continue)
+        QShortcut(QKeySequence("Ctrl+Z"), self._window, activated=self._undo_edit)
+        QShortcut(QKeySequence("Ctrl+Y"), self._window, activated=self._redo_edit)
 
     # ------------------------------------------------------------ actions
 
@@ -293,6 +309,37 @@ class TensorTraceShell:
         self.bp_list.clear()
         self._send("clear_breakpoints")
 
+    # ------------------------------------------------------------ edits
+
+    def _apply_edit(self, hit, op, value, lifetime) -> None:
+        record = build_edit(self.gguf, hit, op, value, lifetime, self.last_point,
+                            label=f"{op.name} {hit.tensor}[{hit.index[0]}]")
+        self.ledger.commit(record)
+        self._refresh_edits()
+        self._status(f"edit applied: {record.label} ({lifetime.name})")
+
+    def _undo_edit(self) -> None:
+        record = self.ledger.undo()
+        self._refresh_edits()
+        if record is not None:
+            self._status(f"undid: {record.label}")
+
+    def _redo_edit(self) -> None:
+        record = self.ledger.redo()
+        self._refresh_edits()
+        if record is not None:
+            self._status(f"redid: {record.label}")
+
+    def _revert_edits(self) -> None:
+        n = len(self.ledger)
+        self.ledger.revert_all()
+        self._refresh_edits()
+        self._status(f"reverted {n} edit(s) — pristine model state")
+
+    def _refresh_edits(self) -> None:
+        self.graph.set_edits(self.ledger.active(), shapes=self.shapes)
+        self.renderer.update()
+
     # ------------------------------------------------------------ events
 
     def _on_pick(self, hit) -> None:
@@ -301,6 +348,7 @@ class TensorTraceShell:
     def _on_event(self, ev: StepEvent) -> None:
         self.step_count += 1
         self.token_count = max(self.token_count, ev.point.token_pos + 1)
+        self.last_point = ev.point
         self.graph.on_event(ev)
         self.renderer.hud.on_event(ev)
         self.renderer.update()

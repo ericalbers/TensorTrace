@@ -1,20 +1,27 @@
-"""Edit layer package (implementation phases 8-10).
+"""Edit layer (Part II): records, patch table, lifetimes, ledger, bake.
 
-Modules planned in ARCHITECTURE.md Appendix A.1:
-  patch_table.py   PatchTable — sparse (tensor, index) -> EditRecord map
-  records.py       EditRecord, EditOp, EditScope, Lifetime  (implemented)
-  lifetime.py      STEP / TOKEN / SESSION expiry policy
-  apply.py         set / zero / scale / add / clamp application to a slice
-  bake.py          "bake into block" re-quantization
-  ledger.py        edit ledger, undo/redo, branching
-  script.py        YAML/JSON edit-script import/export
-  patch_export.py  GGUF-compatible sidecar patch writer
-
-The single choke point these plug into — ``ExecutionStepper.read()`` — is
-implemented with the stepper in phase 4; the patch table contract is in
-ARCHITECTURE.md Appendix A.3.
+The package depends on nothing below it in the package graph; ``ExecPoint``
+is referenced only as a string annotation so ``edits`` never imports
+``exec`` at runtime (see records.py).
 """
 
-from . import records
+from .bake import BakeResult, bake_record
+from .ledger import EditLedger, describe
+from .lifetime import exec_order, expire_records, should_expire
+from .patch_table import PatchTable
+from .records import EditOp, EditRecord, EditScope, Lifetime
 
-__all__ = ["records"]
+__all__ = [
+    "EditOp",
+    "EditScope",
+    "Lifetime",
+    "EditRecord",
+    "PatchTable",
+    "EditLedger",
+    "describe",
+    "should_expire",
+    "expire_records",
+    "exec_order",
+    "BakeResult",
+    "bake_record",
+]

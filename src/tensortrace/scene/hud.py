@@ -233,11 +233,11 @@ class Hud:
         # -- stats (bottom-right) ------------------------------------------
         stats_cols = 34
         x_right = self._right_x(stats_cols)
-        y = 1.0 - m - self._line_h * (1.4 + 6)
+        y = 1.0 - m - self._line_h * (1.4 + 7)
         self._add_row("stats_header", x_right, y, "» STATUS", color=HEADER_FG, bold=True)
         y += self._line_h
         for key in ("stats_step", "stats_token", "stats_scene",
-                    "stats_kv", "stats_fps", "stats_pad"):
+                    "stats_kv", "stats_edits", "stats_fps", "stats_pad"):
             self._add_row(key, x_right, y, " " * (stats_cols - 2))
             y += self._line_h
 
@@ -337,6 +337,9 @@ class Hud:
         spheres = sum(len(r.centers) for r in self.graph.rows.values())
         self._set("stats_scene", f" spheres  {spheres:>7d} · arcs {arcs}")
         self._set("stats_kv", f" active   tok {self.graph.active_token}")
+        edits = getattr(self.graph, "edit_count", 0)
+        edits_color = POS_FG if edits else KEY_FG
+        self._set("stats_edits", f" edits    {edits:>7d}", edits_color)
         fps_color = OK_FG if self._fps > 20 else (POS_FG if self._fps > 8 else DIM_FG)
         self._set("stats_fps", f" fps      {self._fps:6.1f}", fps_color)
         self._set("stats_pad", " ", KEY_FG)

@@ -417,6 +417,8 @@ Layout and controls:
   row around the picked element (with the element marked `>`), the raw
   quantized block bytes in hex, and — for residual channels — the
   contribution to the residual stream (|value|, stream L2 norm, share).
+  Below the report is the **edit bar** (section 5.11): pick an operation,
+  a value, and a lifetime, then Apply; Undo/Redo/Revert-all sit next to it.
 - **Controls dock (bottom)** — prompt box + Start; **Step Over**,
   **Step Into**, **Step Out**, **Continue**; a breakpoint editor
   (layer / tensor regex / token / condition, e.g. `values.max() > 0.3`) with
@@ -430,6 +432,34 @@ The stepper lives in a worker thread: the UI sends one command at a time and
 receives one `StepEvent` back, so stepping is always at *your* pace — this is
 the UI-pulls-executor contract from spec section 6. The same loop works
 headless in tests via `ExecutionController`.
+
+### 5.11 Editing weights and activations (Part II)
+
+The edit layer overlays the read path without touching the model file.
+Every tensor read goes through `ExecutionStepper.read()`: dequantize, then
+apply any `PatchTable` override (ARCHITECTURE.md A.3). Because the override
+happens *after* dequantization, edits are **exact** — setting a Q4_K weight
+to 0.0 produces exactly 0.0, not the nearest representable value — and the
+GGUF bytes are never modified.
+
+**To edit from the shell:** click a sphere, choose the operation in the
+inspector edit bar (Set, Zero, Scale, Add, Clamp, Mask, Freeze), enter the
+value (`lo,hi` for Clamp), pick a lifetime, and Apply:
+
+- **Step** — active through the next operation, then reverts automatically
+- **Token** — active for the rest of the current token's forward pass
+- **Session** — persists until Undo (Ctrl+Z) or Revert all
+
+**Visual feedback** (Part II §12): edited spheres get an op-color badge
+(green set, red zero, blue scale, amber clamp, purple mask, cyan freeze,
+orange add), a translucent white *ghost* marks the original magnitude, the
+edited layer gets a faint blue tint plane, and the HUD status panel shows
+the active edit count.
+
+**Bake into block** is a stub in v0.1 (`edits/bake.py`): it reports
+`lossy=True, supported=False` and never writes. Single-element quantized
+edits retain `original_block` bytes for the exact-revert path planned in
+phase 10.
 
 ---
 
