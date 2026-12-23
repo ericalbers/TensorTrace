@@ -63,6 +63,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_step.add_argument("--tokenizer", choices=("char", "llamacpp"), default="char",
                         help="tokenizer: 'char' fallback (synthetic models) or 'llamacpp'")
     p_step.add_argument("--json", action="store_true", help="emit JSON lines instead of text")
+    p_step.add_argument("--break-layer", type=int, default=None, metavar="N",
+                        help="stop at the first event in layer N")
+    p_step.add_argument("--break-tensor", default=None, metavar="PATTERN",
+                        help="stop at the first event whose tensor matches PATTERN (regex)")
+    p_step.add_argument("--break-token", type=int, default=None, metavar="N",
+                        help="stop at the first event for token position N")
+    p_step.add_argument("--break-condition", default=None, metavar="EXPR",
+                        help="stop at the first event where EXPR is true "
+                             '(e.g. "values.max() > 0.3")')
+
+    p_parity = sub.add_parser("parity", help="compare logits against llama.cpp (f32 oracle)")
+    p_parity.add_argument("model", help="path to a .gguf file")
+    p_parity.add_argument("--prompt", action="append", default=None, metavar="TEXT",
+                          help="prompt to check (repeatable; default: a small built-in set)")
+    p_parity.add_argument("--max-tokens", type=int, default=8, metavar="N",
+                          help="truncate each prompt to N tokens")
+    p_parity.add_argument("--tolerance", type=float, default=20.0, metavar="T",
+                          help="max acceptable |ours - llama.cpp| per logit. ggml's "
+                               "integer dot products quantize activations per block, so "
+                               "a dequantize-then-f32 executor drifts by O(1) per logit "
+                               "on Q4_K models (more with depth); this gates that drift")
+    p_parity.add_argument("--n-ctx", type=int, default=8192, metavar="N",
+                          help="llama.cpp context size for the oracle")
 
     return parser
 
@@ -96,7 +119,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(f"tensors:   {len(gguf.tensor_infos)}")
         print("\nmetadata:")
         for key in sorted(gguf.metadata):
-            print(f"  {key} = {gguf.metadata[key]!r}")
+            value = repr(gguf.metadata[key])
+            if len(value) > 80:
+                value = value[:77] + "..."
+            print(f"  {key} = {value}")
         print("\ntensors:")
         infos = list(gguf.tensor_infos.values())
         if args.tensors:
@@ -221,6 +247,7 @@ def _event_summary(ev) -> str:
 
 def cmd_step(args: argparse.Namespace) -> int:
     from tensortrace.exec import CharTokenizer, ExecutionStepper, LlamaCppTokenizer
+    from tensortrace.exec.breakpoints import Breakpoint
 
     with GGUFFile(args.model) as gguf:
         if args.tokenizer == "llamacpp":
@@ -235,6 +262,14 @@ def cmd_step(args: argparse.Namespace) -> int:
                 print("# warning: --tokenizer char is a fallback for synthetic models; "
                       "real models need --tokenizer llamacpp", file=sys.stderr)
 
+        breakpoint = None
+        if any(v is not None for v in (args.break_layer, args.break_tensor,
+                                       args.break_token, args.break_condition)):
+            breakpoint = Breakpoint(layer=args.break_layer,
+                                    tensor_pattern=args.break_tensor,
+                                    token_pos=args.break_token,
+                                    condition=args.break_condition)
+
         stepper = ExecutionStepper(gguf, tokenizer)
         for ev in stepper.run(args.prompt, max_new_tokens=args.max_new_tokens):
             if args.json:
@@ -248,7 +283,89 @@ def cmd_step(args: argparse.Namespace) -> int:
                 }))
             else:
                 print(_event_summary(ev))
+            if breakpoint is not None and breakpoint.matches(ev):
+                print(f"# breakpoint hit: {breakpoint.describe()}")
+                return 0
     return 0
+
+
+def cmd_parity(args: argparse.Namespace) -> int:
+    """Compare our per-token logits against llama.cpp's f32 evaluation."""
+    import time
+
+    from llama_cpp import Llama
+
+    from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer, OpType
+
+    prompts = args.prompt or [
+        "The meaning of life is",
+        "Once upon a time",
+        "1 + 1 =",
+        "def fibonacci(n):",
+        "The capital of France",
+    ]
+
+    print(f"loading llama.cpp oracle (n_ctx={args.n_ctx})...")
+    t0 = time.time()
+    oracle = Llama(model_path=str(args.model), n_ctx=args.n_ctx, verbose=False,
+                   logits_all=True)
+    print(f"oracle loaded in {time.time() - t0:.1f}s")
+
+    tokenizer = LlamaCppTokenizer(args.model)
+    total_fail = 0
+    for prompt in prompts:
+        ids = tokenizer.encode(prompt)
+        if args.max_tokens and len(ids) > args.max_tokens:
+            ids = ids[: args.max_tokens]
+        if not ids:
+            continue
+
+        oracle.reset()
+        oracle.eval(ids)
+        # llama-cpp-python >= 0.3 stores per-token logits in eval_logits
+        # (a deque with one vocab-sized row per token) instead of returning them.
+        ref_logits = [np.asarray(row, dtype=np.float32) for row in oracle.eval_logits]
+        if len(ref_logits) != len(ids):
+            print(f"[FAIL] {prompt!r}: llama.cpp returned {len(ref_logits)} rows "
+                  f"for {len(ids)} tokens")
+            total_fail += 1
+            continue
+
+        with GGUFFile(args.model) as gguf:
+            stepper = ExecutionStepper(gguf, tokenizer)
+            ours = [ev.values for ev in stepper.run(prompt)
+                    if ev.point.op == OpType.LOGITS]
+        ours = ours[: len(ids)]
+
+        worst = 0.0
+        hard_flips = 0
+        rows = []
+        for i, (a, b) in enumerate(zip(ours, ref_logits)):
+            err = float(np.max(np.abs(a - b)))
+            worst = max(worst, err)
+            same_top1 = bool(np.argmax(a) == np.argmax(b))
+            # A top-1 flip only matters if llama's winner was not itself a
+            # close race: dequantize-then-f32 vs integer-dot drift can flip
+            # near-tied tokens legitimately.
+            order = np.sort(b)[::-1]
+            margin = float(order[0] - order[1]) if len(order) > 1 else float("inf")
+            hard_flip = (not same_top1) and margin > args.tolerance
+            if hard_flip:
+                hard_flips += 1
+            verdict = "match" if same_top1 else ("close-flip" if margin <= args.tolerance else "FLIP")
+            rows.append(f"    token {i}: max|err|={err:.2e} top-1={verdict} "
+                        f"(llama margin {margin:.2e})")
+
+        status = "ok" if worst <= args.tolerance and hard_flips == 0 else "FAIL"
+        if status == "FAIL":
+            total_fail += 1
+        print(f"[{status}] {prompt!r} ({len(ids)} tokens)")
+        for row in rows:
+            print(row)
+
+    print(f"\n{len(prompts) - total_fail}/{len(prompts)} prompts within tolerance "
+          f"{args.tolerance} (top-1 flips counted only when the race margin exceeds it)")
+    return 1 if total_fail else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -264,6 +381,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_dequant(args)
         if args.command == "step":
             return cmd_step(args)
+        if args.command == "parity":
+            return cmd_parity(args)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2

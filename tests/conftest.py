@@ -101,6 +101,8 @@ def _write_transformer_model(
     vocab: int = 64,
     inter: int = 48,
     context: int = 64,
+    head_dim: int | None = None,  # None -> hidden // heads (Qwen3 sets its own)
+    qk_norm: bool = False,        # Qwen3-style per-head Q/K RMSNorm tensors
     moe: str = "none",       # "none" | "qwen" (shared _exps) | "llama" (per-expert)
     experts: int = 4,
     seed: int = 123,
@@ -111,7 +113,7 @@ def _write_transformer_model(
     reference implementation without dequantization concerns.
     """
     rng = np.random.default_rng(seed)
-    head_dim = hidden // heads
+    head_dim = head_dim if head_dim is not None else hidden // heads
     w = GGUFWriter(path, arch=arch)
     w.add_name(f"synthetic-{arch}")
     w.add_context_length(context)
@@ -142,6 +144,9 @@ def _write_transformer_model(
                      rng.standard_normal((kv_heads * head_dim, hidden), dtype=np.float32) * scale)
         w.add_tensor(f"{p}.attn_output.weight",
                      rng.standard_normal((hidden, heads * head_dim), dtype=np.float32) * scale)
+        if qk_norm:
+            w.add_tensor(f"{p}.attn_q_norm.weight", np.ones(head_dim, dtype=np.float32))
+            w.add_tensor(f"{p}.attn_k_norm.weight", np.ones(head_dim, dtype=np.float32))
         w.add_tensor(f"{p}.ffn_norm.weight", np.ones(hidden, dtype=np.float32))
         if moe == "none":
             w.add_tensor(f"{p}.ffn_gate.weight",
@@ -196,3 +201,11 @@ def qwen2_moe_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def llama_moe_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _write_transformer_model(tmp_path_factory.mktemp("gguf") / "llama-moe.gguf",
                                     arch="llama", moe="llama", experts=3, n_layers=1)
+
+
+@pytest.fixture(scope="session")
+def qwen3_style_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Qwen3-like geometry: head_dim decoupled from hidden // heads + Q/K norms."""
+    return _write_transformer_model(tmp_path_factory.mktemp("gguf") / "qwen3-style.gguf",
+                                    arch="qwen3", n_layers=1, hidden=32, heads=4, kv_heads=2,
+                                    head_dim=16, vocab=64, inter=48, qk_norm=True)

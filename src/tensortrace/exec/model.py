@@ -40,6 +40,8 @@ class Role(Enum):
     ATTN_K = auto()
     ATTN_V = auto()
     ATTN_O = auto()
+    ATTN_Q_NORM = auto()      # per-head Q RMSNorm (Qwen3)
+    ATTN_K_NORM = auto()      # per-head K RMSNorm (Qwen3)
     FFN_NORM = auto()
     FFN_GATE = auto()
     FFN_UP = auto()
@@ -68,6 +70,8 @@ class LayerRoles:
     attn_k: str | None = None
     attn_v: str | None = None
     attn_o: str | None = None
+    attn_q_norm: str | None = None
+    attn_k_norm: str | None = None
     ffn_norm: str | None = None
     ffn_gate: str | None = None
     ffn_up: str | None = None
@@ -127,6 +131,8 @@ _NAME_PATTERNS: list[tuple[Role, re.Pattern[str]]] = [
     (Role.ATTN_K, re.compile(r"^(?:blk\.(\d+)\.attn_k|model\.layers\.(\d+)\.self_attn\.k_proj)\.weight$")),
     (Role.ATTN_V, re.compile(r"^(?:blk\.(\d+)\.attn_v|model\.layers\.(\d+)\.self_attn\.v_proj)\.weight$")),
     (Role.ATTN_O, re.compile(r"^(?:blk\.(\d+)\.attn_output|model\.layers\.(\d+)\.self_attn\.o_proj)\.weight$")),
+    (Role.ATTN_Q_NORM, re.compile(r"^(?:blk\.(\d+)\.attn_q_norm|model\.layers\.(\d+)\.self_attn\.q_norm)\.weight$")),
+    (Role.ATTN_K_NORM, re.compile(r"^(?:blk\.(\d+)\.attn_k_norm|model\.layers\.(\d+)\.self_attn\.k_norm)\.weight$")),
     (Role.FFN_NORM, re.compile(r"^(?:blk\.(\d+)\.ffn_norm|model\.layers\.(\d+)\.post_attention_layernorm)\.weight$")),
     (Role.FFN_GATE, re.compile(r"^(?:blk\.(\d+)\.ffn_gate|model\.layers\.(\d+)\.mlp\.gate_proj)\.weight$")),
     (Role.FFN_UP, re.compile(r"^(?:blk\.(\d+)\.ffn_up|model\.layers\.(\d+)\.mlp\.up_proj)\.weight$")),
@@ -275,7 +281,16 @@ class ModelDesc:
                          or 0)
         n_heads = int(_lookup(gguf, "attention.head_count", arch, 0) or 0)
         n_kv_heads = int(_lookup(gguf, "attention.head_count_kv", arch, n_heads))
-        head_dim = hidden_dim // n_heads if n_heads else 0
+        # Qwen3-style architectures decouple head_dim from hidden/n_heads (e.g.
+        # 1024 hidden, 16 heads, head_dim 128): read it from metadata first,
+        # falling back to hidden // n_heads only for older layouts.
+        head_dim = int(_lookup(gguf, "attention.key_length", arch, 0)
+                       or _lookup(gguf, "rope.dimension_count", arch, 0)
+                       or (hidden_dim // n_heads if n_heads else 0))
+        if n_heads == 0 and head_dim and layers and layers[0].attn_q:
+            n_heads = gguf.tensor_infos[layers[0].attn_q].shape[0] // head_dim
+        if n_kv_heads == 0 and head_dim and layers and layers[0].attn_k:
+            n_kv_heads = gguf.tensor_infos[layers[0].attn_k].shape[0] // head_dim
         intermediate = int(_lookup(gguf, "feed_forward_length", arch, 0) or 0)
         if intermediate == 0 and layers:
             for src in (layers[0].ffn_up, layers[0].ffn_up_exps):
@@ -355,7 +370,9 @@ class ModelDesc:
             lines.append(f"blk.{lr.index}: " + ", ".join(
                 f"{k}={v}" for k, v in (
                     ("attn_norm", lr.attn_norm), ("q", lr.attn_q), ("k", lr.attn_k),
-                    ("v", lr.attn_v), ("o", lr.attn_o), ("ffn_norm", lr.ffn_norm),
+                    ("v", lr.attn_v), ("o", lr.attn_o),
+                    ("q_norm", lr.attn_q_norm), ("k_norm", lr.attn_k_norm),
+                    ("ffn_norm", lr.ffn_norm),
                     ("gate", lr.ffn_gate), ("up", lr.ffn_up), ("down", lr.ffn_down),
                     ("router", lr.router), ("gate_exps", lr.ffn_gate_exps),
                     ("up_exps", lr.ffn_up_exps), ("down_exps", lr.ffn_down_exps),
@@ -383,6 +400,10 @@ def _assign(lr: LayerRoles, role: Role, name: str) -> None:
         lr.attn_v = name
     elif role == Role.ATTN_O:
         lr.attn_o = name
+    elif role == Role.ATTN_Q_NORM:
+        lr.attn_q_norm = name
+    elif role == Role.ATTN_K_NORM:
+        lr.attn_k_norm = name
     elif role == Role.FFN_NORM:
         lr.ffn_norm = name
     elif role == Role.FFN_GATE:

@@ -1,0 +1,430 @@
+# TensorTrace — User Manual
+
+**A deliberately slow, single-step neural activity visualizer for open-weight LLMs (GGUF)**
+
+This manual covers everything you need to install, run, and use TensorTrace today.
+The project is under active development; the current release implements the
+**data path and headless execution engine** (implementation phases 0–5):
+
+| Phase | Status | What it gives you |
+|---|---|---|
+| 0–2 | Done | GGUF reading + block-aware dequantization |
+| 3 | Done | Architecture recognition (`describe`) |
+| 4 | Done | Headless single-step execution (`step`) |
+| 5 | Done | llama.cpp parity gate (`parity`) + breakpoints |
+
+The interactive 3D scene (phase 6+) and the edit layer (phases 8–10) are not
+implemented yet — see `IMPLEMENTATION-PLAN.md` for the roadmap.
+
+---
+
+## 1. What TensorTrace Does
+
+TensorTrace loads a GGUF model file and executes a token's forward pass **one
+primitive operation at a time**, yielding a `StepEvent` for every operation
+(embedding lookup, each layer norm, Q/K/V projection, attention scores,
+softmax, value aggregation, output projection, residual add, FFN gate/up/
+activation/down, and the final logits). You can:
+
+- **inspect** a GGUF file's metadata and tensor index
+- **describe** the resolved architecture (Llama/Qwen, GQA, MoE)
+- **verify dequantization** bit-for-bit against gguf-py
+- **step** through execution and watch the event log
+- **set breakpoints** on layer, tensor name, token position, or a numeric condition
+- **check parity** of your logits against llama.cpp's f32 computation
+
+The tool is *intentionally slow*: it is built for seeing and understanding,
+not for generation throughput.
+
+---
+
+## 2. Requirements
+
+- Linux (developed on Ubuntu; macOS should work, Windows untested)
+- Python **3.12+**
+- ~2 GB RAM for a 0.6B model (quantized weights are decoded on demand)
+- Disk: the model file (~430 MB for Qwen3-0.6B Q4_K_M) plus dependencies
+- Internet access once, to download the model
+
+Supported quantization formats: `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`,
+`Q8_K`, `F16`, `F32`, `BF16`. (IQ formats and Q2_K/Q3_K are not supported yet.)
+
+---
+
+## 3. Installation
+
+```bash
+git clone <this repo> && cd TensorTrace
+
+python3 -m venv .venv
+source .venv/bin/activate
+
+# core: numpy + gguf-py
+pip install -e .
+
+# development + real-model tokenizer/parity (recommended)
+pip install -e ".[dev,tokenizer]"
+
+# verify
+tensortrace version
+pytest
+```
+
+`llama-cpp-python` (the `tokenizer` extra) is only needed for real models —
+it provides the byte-exact tokenizer and the parity oracle. It is never used
+to run the model for TensorTrace itself.
+
+---
+
+## 4. Getting a Model
+
+### 4.1 The checked-in `models--Qwen--Qwen3-0.6B` directory
+
+That directory is a Hugging Face cache layout. It contains the model's
+`config.json`, tokenizer files, and **git-lfs pointers** for the weights — the
+actual multi-hundred-MB weight blobs are not stored in git. To make it usable,
+download the GGUF quant of the same model:
+
+```bash
+mkdir -p models
+python -c "
+from huggingface_hub import hf_hub_download
+print(hf_hub_download(
+    repo_id='unsloth/Qwen3-0.6B-GGUF',
+    filename='Qwen3-0.6B-Q4_K_M.gguf',
+    local_dir='models'))
+"
+```
+
+This produces `models/Qwen3-0.6B-Q4_K_M.gguf` (~430 MB; gitignored by default).
+
+### 4.2 Any other model
+
+Any llama.cpp-converted GGUF of a Llama- or Qwen-family model works. Use
+quantizations from the supported list above (e.g. Q4_K_M, Q6_K, Q8_0).
+
+---
+
+## 5. Command Reference
+
+All commands are run with the venv active. `MODEL` below means a path to a
+`.gguf` file, e.g. `models/Qwen3-0.6B-Q4_K_M.gguf`.
+
+### 5.1 `tensortrace version`
+
+```bash
+tensortrace version
+# tensortrace 0.1.0.dev0
+```
+
+### 5.2 `tensortrace inspect MODEL`
+
+Prints GGUF metadata and the full tensor index.
+
+```bash
+tensortrace inspect models/Qwen3-0.6B-Q4_K_M.gguf | head -20
+```
+
+```
+file:      models/Qwen3-0.6B-Q4_K_M.gguf
+name:      Qwen3-0.6B
+arch:      qwen3
+tensors:   85
+metadata:
+  general.architecture = 'qwen3'
+  qwen3.context_length = 40960
+  qwen3.embedding_length = 1024
+  ...
+tensors:
+  token_embd.weight   shape=(151936, 1024)  type=Q6_K ...
+  blk.0.attn_q.weight shape=(2048, 1024)    type=Q4_K ...
+```
+
+Use `--tensors N` to show only the first N tensors.
+
+### 5.3 `tensortrace describe MODEL`
+
+Resolves the architecture and maps every tensor to a role.
+
+```bash
+tensortrace describe models/Qwen3-0.6B-Q4_K_M.gguf
+```
+
+```
+architecture:   qwen3
+layers:         28
+heads:          16 (kv: 8, head_dim: 128)
+hidden:         1024
+ffn:            3072 (gated)
+vocab:          151936
+context:        40960
+rope theta:     1000000.0
+norm eps:       1e-06
+tie embeddings: yes
+blk.0: attn_norm=..., q=..., k=..., v=..., o=..., ffn_norm=..., gate=..., up=..., down=...
+...
+```
+
+Anything TensorTrace cannot classify is listed under `unrecognized:`; hybrid
+(DeltaNet-style) tensors are listed under `deferred:`.
+
+### 5.4 `tensortrace dequant MODEL`
+
+Verifies every tensor's dequantization against the gguf-py reference decoder
+(bit-exact). This is the correctness gate for the data path.
+
+```bash
+tensortrace dequant models/Qwen3-0.6B-Q4_K_M.gguf
+```
+
+```
+parity check against gguf-py oracle (Qwen3-0.6B-Q4_K_M.gguf, 85 tensors)
+  [ok] token_embd.weight   Q6_K  max|err| = 0.000e+00
+  [ok] blk.0.attn_q.weight Q4_K  max|err| = 0.000e+00
+  ...
+checked 85 tensors, 0 failures
+```
+
+**Probe a value** with `--tensor` and `--index` (model path must come before
+`--index`, since the latter accepts multiple values):
+
+```bash
+tensortrace dequant --tensor blk.0.attn_q.weight \
+    models/Qwen3-0.6B-Q4_K_M.gguf --index 0 0:8
+```
+
+Index entries are ints or `start:stop` slices, one per dimension.
+
+### 5.5 `tensortrace step MODEL --prompt TEXT`
+
+Runs the prompt through the stepper and prints one line per primitive
+operation. **For real models use `--tokenizer llamacpp`** (the `char`
+fallback is only for synthetic/test models).
+
+```bash
+tensortrace step models/Qwen3-0.6B-Q4_K_M.gguf \
+    --prompt "The meaning of life is" --tokenizer llamacpp | head -12
+```
+
+```
+[tok 0] layer=-1 op=EMBED_LOOKUP     tensor=token_embd.weight        values=(1024,)
+[tok 0] layer= 0 op=LAYERNORM        tensor=blk.0.attn_norm.weight   values=(1024,)
+[tok 0] layer= 0 op=ATTN_QKV_PROJ    tensor=blk.0.attn_q.weight      values=(2048,)
+[tok 0] layer= 0 op=ATTN_SCORES      tensor=blk.0.attn_q.weight      values=(16, 1) attn=(16, 1)
+[tok 0] layer= 0 op=ATTN_SOFTMAX     tensor=blk.0.attn_q.weight      values=no-values attn=(16, 1)
+[tok 0] layer= 0 op=ATTN_VALUE_AGG   tensor=blk.0.attn_v.weight      values=(16, 128)
+[tok 0] layer= 0 op=ATTN_OUT_PROJ    tensor=blk.0.attn_output.weight values=(1024,)
+[tok 0] layer= 0 op=RESIDUAL_ADD     tensor=blk.0.attn_output.weight values=(1024,)
+...
+[tok 0] layer=28 op=LOGITS           tensor=token_embd.weight        values=(151936,)
+```
+
+Options:
+
+| Flag | Meaning |
+|---|---|
+| `--max-new-tokens N` | After the prompt, greedily generate up to N more tokens |
+| `--json` | Emit JSON lines instead of text (good for scripting) |
+| `--tokenizer char` | Character fallback (synthetic models only) |
+| `--break-layer N` | Stop at the first event in layer N |
+| `--break-tensor PATTERN` | Stop at the first event whose tensor matches the regex |
+| `--break-token N` | Stop at the first event for token position N |
+| `--break-condition EXPR` | Stop at the first event where EXPR is true |
+
+Breakpoints (see section 7):
+
+```bash
+tensortrace step MODEL --prompt "hello" --tokenizer llamacpp \
+    --break-layer 7 --break-tensor "ffn_down"
+tensortrace step MODEL --prompt "hello" --tokenizer llamacpp \
+    --break-condition "values is not None and values.max() > 0.5"
+```
+
+The log ends with `# breakpoint hit: ...` when one fires.
+
+### 5.6 `tensortrace parity MODEL`
+
+The phase-5 gate: compares TensorTrace's per-token logits against llama.cpp's
+f32 evaluation of the same GGUF.
+
+```bash
+tensortrace parity models/Qwen3-0.6B-Q4_K_M.gguf
+```
+
+```
+loading llama.cpp oracle (n_ctx=8192)...
+oracle loaded in 1.2s
+[ok] 'The meaning of life is' (6 tokens)
+    token 0: max|err|=1.47e+00 top-1=close-flip (llama margin 3.65e-01)
+    token 1: max|err|=7.22e+00 top-1=match (llama margin 2.90e+00)
+    ...
+5/5 prompts within tolerance 20.0 (top-1 flips counted only when the race margin exceeds it)
+```
+
+Options: `--prompt` (repeatable), `--max-tokens N` (truncate prompts),
+`--tolerance T` (default 20), `--n-ctx N` (oracle context size).
+
+**Why the tolerance is so generous:** llama.cpp multiplies quantized weights
+with integer dot products — it quantizes the *activations* per block (Q8_K)
+before the dot. TensorTrace dequantizes the weights and multiplies in float32
+(which is slightly *more* accurate, but different). Over 28 layers that
+per-block quantization error compounds to a few units per logit, and can flip
+top-1 tokens when llama.cpp's own top two logits are nearly tied. The gate
+therefore checks (a) that the max per-logit error stays under `--tolerance`,
+and (b) that top-1 only flips when the winner's margin was below that
+tolerance ("close-flip") — a flip of a decisive winner is a real failure.
+
+To see the cleanest possible agreement, run `parity` on a Q8_0 or F16 GGUF
+with a tight tolerance (e.g. `--tolerance 0.1`).
+
+---
+
+## 6. Understanding the Event Stream
+
+Every `StepEvent` is addressed by an **ExecPoint** — `(layer, op, token_pos,
+branch_id)` — the tool's equivalent of a program counter.
+
+- `layer = -1` is the embedding lookup; `layer = n_layers` is the output norm/logits.
+- `values` is the float32 tensor slice produced or consumed by the operation.
+- `attention_weights` carries the (heads, positions) attention matrix for
+  score/softmax events.
+- MoE models add a `ROUTER` event with `router_logits` and `selected_experts`.
+
+Per token, a dense layer produces 13 events (2 norms, 5 attention ops,
+1 residual add, 4 FFN ops, 1 residual add) plus the global embed/logits
+events — a 28-layer model yields ~370 events per token. That is the
+"deliberately slow" promise, made visible.
+
+---
+
+## 7. Breakpoints
+
+Four kinds, combinable (all set fields must match):
+
+| Kind | Example | Use |
+|---|---|---|
+| Layer | `--break-layer 7` | "What happens in layer 7?" |
+| Tensor | `--break-tensor "ffn_down"` | "Pause when this weight fires" |
+| Token | `--break-token 3` | "Pause at the 4th token" |
+| Condition | `--break-condition "values.max() > 0.3"` | Data breakpoint |
+
+Condition expressions can reference:
+
+- `values` — the event's value array (or None)
+- `attention_weights`, `router_logits`, `selected_experts`
+- `np` (numpy), `abs`, `min`, `max`, `sum`, `any`, `all`
+
+Examples:
+
+```
+values is not None and values.max() > 0.5
+attention_weights is not None and attention_weights[0].max() > 0.3
+np.abs(values).sum() > 100
+```
+
+Expressions are evaluated per event; ones that raise an error simply do not
+match. (They are trusted local input — this is a debugger, not a sandbox.)
+
+---
+
+## 8. Python API
+
+Everything the CLI does is available as a library:
+
+```python
+import numpy as np
+from tensortrace.gguf import GGUFFile
+from tensortrace.exec import (
+    CharTokenizer, ExecutionStepper, LlamaCppTokenizer, Breakpoint, OpType,
+)
+
+# ---- reading tensors ----
+gguf = GGUFFile("models/Qwen3-0.6B-Q4_K_M.gguf")
+print(gguf.tensor_infos["blk.0.attn_q.weight"])       # name, shape, qtype, bytes
+w = gguf.tensor("blk.0.attn_q.weight")
+row0 = w.dequantize((0, slice(0, 16)))                # decode only what you ask for
+gguf.close()
+
+# ---- stepping ----
+with GGUFFile("models/Qwen3-0.6B-Q4_K_M.gguf") as gguf:
+    stepper = ExecutionStepper(gguf, LlamaCppTokenizer("models/Qwen3-0.6B-Q4_K_M.gguf"))
+
+    # stream everything
+    for ev in stepper.run("The meaning of life is"):
+        print(ev.point.layer, ev.point.op.name, ev.tensor)
+
+    # or interact, like a debugger
+    stepper.start("hello")
+    ev = stepper.step_over()                # execute one primitive op
+    sub = stepper.step_into()               # expand a matmul into row-chunk events
+    ev = stepper.step_out()                 # skip to the next layer
+    ev = stepper.continue_until(Breakpoint(layer=7))
+    ev = stepper.continue_until(
+        Breakpoint(condition="values is not None and values.max() > 0.5"))
+
+    print(stepper.residual)   # residual stream after the last completed token
+    print(stepper.logits)     # logits of the last token
+    print(stepper.kv_length)  # how many positions are in the KV cache
+```
+
+Key objects:
+
+- `GGUFFile` — read-only, lazy GGUF access (`tensor_infos`, `tensor(name)`, `read_tensor_bytes`).
+- `Tensor.dequantize(index)` — decode a whole tensor, a slice, or a single element; only covering blocks are read.
+- `ExecutionStepper` — generator over `StepEvent`s; `read()` is the single
+  choke point through which the future edit layer will apply overrides.
+- `Breakpoint` / `BreakpointManager` — halt conditions; `continue_until` runs to the first hit.
+- `Tokenizer` protocol — `LlamaCppTokenizer` for real models, `CharTokenizer` for tests.
+
+---
+
+## 9. Performance Expectations
+
+This tool is **intentionally slow** (spec section 6). Rough figures on a
+0.6B Q4_K_M model:
+
+- `inspect` / `describe`: instant (metadata only)
+- `dequant` (full parity sweep): tens of seconds (it decodes every tensor)
+- `step` per token: seconds to tens of seconds (each weight matmul is
+  dequantized on demand in chunks, and ~370 events are produced per token)
+- `parity` per prompt: dominated by the same per-token stepping
+
+Memory stays bounded: the KV cache is capped at 8192 positions by default
+(`ExecutionStepper(max_kv=...)`), and large matrices are read in chunks.
+
+---
+
+## 10. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `ImportError: llama-cpp-python is required...` | Install the tokenizer extra: `pip install -e ".[tokenizer]"` |
+| `warning: --tokenizer char is a fallback...` | You used `step` on a real model without `--tokenizer llamacpp` |
+| `token id N out of range for vocab size ...` | Tokenizer/model mismatch; use `--tokenizer llamacpp` with the model's own tokenizer |
+| `no tensor named ...` | Typo, or the GGUF uses a naming scheme this architecture doesn't recognize — run `describe` and check `unrecognized:` |
+| `cannot execute architecture ...: head_dim unresolved` | The GGUF lacks attention metadata TensorTrace needs |
+| Non-finite values in a step | Weights or activations went NaN/Inf; the safety checks of phase 10 are not implemented yet, so inspect the event values manually |
+| Very high memory use | Lower `max_kv` (default 8192) when constructing `ExecutionStepper` |
+| `Entry Not Found` when downloading | The HF filename is wrong; list the repo files first (`HfApi().list_repo_files(...)`) |
+| Q8_K tensors are "checked structurally" | gguf-py has no Q8_K oracle; TensorTrace verifies them against ggml's layout instead |
+
+---
+
+## 11. Development
+
+```bash
+pip install -e ".[dev]"
+pytest                 # all tests (data path, model resolution, stepper parity)
+pytest -q tests/test_dequant.py   # dequantization parity vs gguf-py
+pytest -q tests/test_stepper.py   # stepper vs independent reference implementation
+```
+
+Layout (`src/tensortrace/`): `gguf/` (reader + dequantizers), `exec/`
+(architecture, ops, stepper, tokenizer, breakpoints), `edits/`, `scene/`,
+`ui/`, `analysis/`, `util/` (edit layer and scene stubs for later phases).
+See `ARCHITECTURE.md` Appendix A for the module plan and `IMPLEMENTATION-PLAN.md`
+for phase-by-phase status.
+
+Test fixtures build synthetic GGUF models with gguf-py's writer
+(`tests/conftest.py`), so the suite runs with no model downloads.
+`.gguf` files are gitignored — large binaries should not be committed.

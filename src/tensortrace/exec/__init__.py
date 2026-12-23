@@ -10,14 +10,16 @@ Modules planned in ARCHITECTURE.md Appendix A.1:
   checkpoint.py   Checkpoint snapshots for replay (Part II section 12)         (phase 9)
 """
 
-from . import events, model, ops, stepper, tokenizer
+from . import breakpoints, events, model, ops, stepper, tokenizer
+from .breakpoints import Breakpoint, BreakpointManager
 from .events import ExecPoint, OpType, StepEvent
 from .model import LayerRoles, ModelDesc, Role
 from .stepper import ExecutionStepper
 from .tokenizer import CharTokenizer, LlamaCppTokenizer, Tokenizer
 
 __all__ = [
-    "events", "model", "ops", "stepper", "tokenizer",
+    "breakpoints", "events", "model", "ops", "stepper", "tokenizer",
+    "Breakpoint", "BreakpointManager",
     "ExecPoint", "OpType", "StepEvent",
     "LayerRoles", "ModelDesc", "Role",
     "ExecutionStepper",

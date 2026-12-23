@@ -14,6 +14,7 @@ The specification is split across three documents:
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — the technical architecture, plus Appendix A: a proposed Python module layout and class signatures for the patch table and stepper.
 - **[PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md)** — Part II: the edit layer — editing, persistence, the workflow, the edit ledger, chain tamping, visualization, export, safety, and limitations.
 - **[IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)** — the build plan: design outline, phased steps, testing strategy, risks, and milestones.
+- **[MANUAL.md](MANUAL.md)** — the user manual: installation, model setup, command reference, Python API, and troubleshooting.
 
 ---
 
@@ -188,3 +189,4 @@ TensorTrace is the neural-network equivalent of a hardware single-step debugger:
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — component architecture, the execution/visualization separation, and Appendix A with the proposed Python module layout and class signatures for the patch table and stepper.
 - **[PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md)** — the edit layer: modifying values at a breakpoint, patch-table semantics, the editing workflow, chain tamping, and reproducibility.
 - **[IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)** — the design outline and step-by-step build plan for implementing TensorTrace in Python.
+- **[MANUAL.md](MANUAL.md)** — how to install, run, and use TensorTrace (commands, breakpoints, Python API, troubleshooting).

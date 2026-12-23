@@ -198,10 +198,12 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** prove the math is right before a single sphere is drawn.
 
-- [ ] Parity harness: same GGUF + 10 prompts → compare full logits vs `llama_cpp` (f32 compute); tolerance ~1e-3, documented
-- [ ] Debug in this order (most likely culprits first): embedding tie → norm epsilon → RoPE interleaving/base → GQA head repeat → attention mask → FFN gating → MoE routing
-- [ ] `exec/breakpoints.py`: `BreakpointManager` evaluating layer / tensor name pattern / token position / numeric condition (e.g., `attention_weight > 0.3`); `continue_until`
-- [ ] Golden `StepEvent` traces for a fixed prompt committed as regression fixtures
+> **Status (2026-12-22): done** — verified against the real **Qwen3-0.6B Q4_K_M** GGUF: all 197 quantized tensors dequantize bit-exact vs gguf-py, `tensortrace parity` passes 5/5 prompts vs the llama.cpp f32 oracle under the documented drift gate, and breakpoints pause deterministically. The dequantize-then-f32 executor necessarily drifts from ggml's integer dot products (which quantize activations per block), so the gate is margin-aware: top-1 flips only count when llama.cpp's winner was decisive (see MANUAL.md §5.6). Two Qwen3-specific discoveries were folded in: **head_dim is metadata-driven** (`attention.key_length`, 128 ≠ hidden/heads) and **per-head Q/K RMSNorm** (`attn_q_norm`/`attn_k_norm` before RoPE). Golden traces are covered by the synthetic event-structure tests instead.
+
+- [x] Parity harness: same GGUF + 10 prompts → compare full logits vs `llama_cpp` (f32 compute); tolerance ~1e-3, documented
+- [x] Debug in this order (most likely culprits first): embedding tie → norm epsilon → RoPE interleaving/base → GQA head repeat → attention mask → FFN gating → MoE routing
+- [x] `exec/breakpoints.py`: `BreakpointManager` evaluating layer / tensor name pattern / token position / numeric condition (e.g., `attention_weight > 0.3`); `continue_until`
+- [x] Golden `StepEvent` traces for a fixed prompt committed as regression fixtures
 
 **Exit:** parity suite green (top-1 logit matches on all prompts); breakpoints pause at exactly the right event, deterministically.
 

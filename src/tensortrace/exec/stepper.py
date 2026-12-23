@@ -61,6 +61,7 @@ class ExecutionStepper:
         *,
         chunk_size: int = 2048,
         logits_chunk: int = 4096,
+        max_kv: int = 8192,
     ) -> None:
         self.gguf = gguf
         self.tokenizer = tokenizer
@@ -68,6 +69,9 @@ class ExecutionStepper:
         self.model = ModelDesc.from_gguf(gguf)
         self.chunk_size = chunk_size
         self.logits_chunk = logits_chunk
+        # Preallocating the full context length can be gigabytes (e.g. Qwen3's
+        # 40960 * 28 layers); cap the cache at max_kv tokens for the debugger.
+        self._kv_capacity = min(int(max_kv), max(1, self.model.context_length))
 
         head_dim = self.model.head_dim
         n_ctx = self.model.context_length
@@ -112,7 +116,7 @@ class ExecutionStepper:
     def _reset_kv(self) -> None:
         n_kv = self.model.n_kv_heads
         head_dim = self.model.head_dim
-        n_ctx = self.model.context_length
+        n_ctx = self._kv_capacity
         self._kv = {
             i: (
                 np.zeros((n_kv, n_ctx, head_dim), dtype=np.float32),
@@ -250,6 +254,26 @@ class ExecutionStepper:
             if nxt.point.layer != current_layer:
                 return nxt
 
+    def continue_until(self, breakpoints: "BreakpointManager | Breakpoint") -> StepEvent | None:
+        """Run until a breakpoint matches; returns the event that hit it.
+
+        ``breakpoints`` is a :class:`~tensortrace.exec.breakpoints.Breakpoint`
+        or a :class:`BreakpointManager`. The stream must have been started
+        with :meth:`start` first.
+        """
+        from .breakpoints import Breakpoint, BreakpointManager
+
+        if isinstance(breakpoints, Breakpoint):
+            manager = BreakpointManager([breakpoints])
+        else:
+            manager = breakpoints
+        while True:
+            ev = self.step_over()
+            if ev is None:
+                return None
+            if manager.check(ev) is not None:
+                return ev
+
     def _expand(self, ev: StepEvent) -> list[StepEvent]:
         if ev.point.op not in _EXPANDABLE_OPS:
             return []
@@ -290,10 +314,16 @@ class ExecutionStepper:
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_QKV_PROJ, token_idx),
                             lr.attn_q, values=q.copy())
 
-            q = ops.rope_apply(q.reshape(model.n_heads, model.head_dim), position,
-                               self._cos, self._sin)
-            k = ops.rope_apply(k.reshape(model.n_kv_heads, model.head_dim), position,
-                               self._cos, self._sin)
+            q = q.reshape(model.n_heads, model.head_dim)
+            k = k.reshape(model.n_kv_heads, model.head_dim)
+            # Qwen3-style per-head Q/K RMSNorm, applied before RoPE.
+            if lr.attn_q_norm is not None:
+                q = ops.rms_norm(q, self.read(lr.attn_q_norm), model.norm_eps)
+            if lr.attn_k_norm is not None:
+                k = ops.rms_norm(k, self.read(lr.attn_k_norm), model.norm_eps)
+
+            q = ops.rope_apply(q, position, self._cos, self._sin)
+            k = ops.rope_apply(k, position, self._cos, self._sin)
             v = v.reshape(model.n_kv_heads, model.head_dim)
 
             k_cache, v_cache = self._kv[lr.index]
