@@ -62,10 +62,12 @@ class ExecutionStepper:
         chunk_size: int = 2048,
         logits_chunk: int = 4096,
         max_kv: int = 8192,
+        rule_engine: Any | None = None,
     ) -> None:
         self.gguf = gguf
         self.tokenizer = tokenizer
         self.patch_table = patch_table
+        self.rule_engine = rule_engine
         self.model = ModelDesc.from_gguf(gguf)
         self.chunk_size = chunk_size
         self.logits_chunk = logits_chunk
@@ -92,6 +94,7 @@ class ExecutionStepper:
         self._token_pos = 0
         self._residual: Float32Array | None = None
         self._logits: Float32Array | None = None
+        self.token_ids: list[int] = []
         # Per-op context for step_into: tensor name + input vector + output rows.
         self._proj_ctx: dict[OpType, tuple[str, Float32Array, int]] = {}
 
@@ -125,6 +128,41 @@ class ExecutionStepper:
             for i in range(self.model.n_layers)
         }
         self._kv_len = 0
+        self.token_ids = []
+
+    # ----------------------------------------------------- checkpoint / replay
+
+    def snapshot(self, created_at=None, note: str = ""):
+        """Capture the full executor state (see :mod:`.checkpoint`)."""
+        from .checkpoint import snapshot as _snapshot
+        return _snapshot(self, created_at=created_at, note=note)
+
+    def restore(self, checkpoint) -> None:
+        from .checkpoint import restore as _restore
+        _restore(self, checkpoint)
+
+    def resume(self, max_new_tokens: int = 1) -> Iterator[StepEvent]:
+        """Greedy generation from the current state, expiring and rule-hooked."""
+        from .checkpoint import resume_stream
+        for ev in resume_stream(self, max_new_tokens):
+            yield ev
+            self._after_event(ev)
+
+    def replay(self, checkpoint, max_new_tokens: int = 1) -> Iterator[StepEvent]:
+        """Restore a checkpoint and resume from it (branch replay)."""
+        from .checkpoint import replay as _replay
+        for ev in _replay(self, checkpoint, max_new_tokens):
+            yield ev
+            self._after_event(ev)
+
+    def _after_event(self, ev: StepEvent) -> None:
+        """Post-yield housekeeping: lifetime expiry, then conditional rules."""
+        if self.patch_table is not None:
+            self.patch_table.expire(ev.point)
+        if self.rule_engine is not None:
+            for record in self.rule_engine.check(ev):
+                if self.patch_table is not None:
+                    self.patch_table.put(record)
 
     # ------------------------------------------------------------ read path
 
@@ -151,15 +189,17 @@ class ExecutionStepper:
             values = self.patch_table.apply(tensor, values, full)
         return values
 
-    def write(self, tensor: str, values: Float32Array) -> Float32Array:
+    def write(self, tensor: str, values: Float32Array,
+              layer: int | None = None) -> Float32Array:
         """The single activation-write choke point.
 
-        FREEZE records are consumed here: a pinned channel keeps its pinned
-        value instead of the newly computed one (Part II section 9.1). All
-        other edits flow through :meth:`read`.
+        FREEZE records pin channels to their saved value; SET/ZERO/SCALE/
+        ADD/CLAMP records on the stream (phase 9 ablation projections,
+        tamped activations) are applied here. ``layer`` lets dynamic records
+        choose per-layer payloads. All weight edits flow through :meth:`read`.
         """
         if self.patch_table is not None:
-            return self.patch_table.apply_freeze(tensor, values)
+            return self.patch_table.apply_write(tensor, values, layer=layer)
         return values
 
     def _matvec(self, weight_name: str, x: Float32Array) -> Float32Array:
@@ -221,9 +261,9 @@ class ExecutionStepper:
             yield ev
             # Expiry AFTER the yield: an edit created while paused at P stays
             # alive through the next operation (yielded at Q) and dies once
-            # execution moves past Q (Part II section 10.2).
-            if self.patch_table is not None:
-                self.patch_table.expire(ev.point)
+            # execution moves past Q (Part II section 10.2). Conditional
+            # tamp rules fire here too (phase 9 side-effect edits).
+            self._after_event(ev)
 
     def _run_stream(self, ids: list[int], max_new_tokens: int) -> Iterator[StepEvent]:
         self._reset_kv()
@@ -327,6 +367,7 @@ class ExecutionStepper:
     def _forward_token(self, token_id: int, position: int, token_idx: int) -> Iterator[StepEvent]:
         model = self.model
         dim = model.hidden_dim
+        self.token_ids.append(token_id)
 
         x = self.read(model.token_embd, (token_id,)).reshape(-1)
         yield StepEvent(ExecPoint(-1, OpType.EMBED_LOOKUP, token_idx), model.token_embd,
@@ -379,7 +420,7 @@ class ExecutionStepper:
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_OUT_PROJ, token_idx),
                             lr.attn_o, values=attn_out.copy())
 
-            x = self.write("residual", (x + attn_out).astype(np.float32))
+            x = self.write("residual", (x + attn_out).astype(np.float32), layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.attn_o, values=x.copy())
 
@@ -389,7 +430,7 @@ class ExecutionStepper:
                             lr.ffn_norm, values=h.copy())
 
             ffn_out = yield from self._forward_ffn(lr, h, token_idx)
-            x = self.write("residual", (x + ffn_out).astype(np.float32))
+            x = self.write("residual", (x + ffn_out).astype(np.float32), layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.ffn_norm, values=x.copy())
 

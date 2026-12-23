@@ -20,9 +20,9 @@ from typing import TYPE_CHECKING, Iterator
 import numpy as np
 from numpy.typing import NDArray
 
-from .apply import apply_many
+from .apply import apply_many, apply_record
 from .lifetime import should_expire
-from .records import EditRecord
+from .records import EditOp, EditRecord
 
 if TYPE_CHECKING:
     from tensortrace.exec.events import ExecPoint
@@ -92,6 +92,14 @@ class PatchTable:
             self._exact.clear()
             self._slices.clear()
             self._order.clear()
+
+    def copy(self) -> "PatchTable":
+        """Deep-enough copy for branch replays (records are immutable)."""
+        clone = PatchTable()
+        with self._lock:
+            for record in self._order:
+                clone.put(record)
+        return clone
 
     def expire(self, point: "ExecPoint") -> None:
         """Drop STEP-scoped edits once execution moves past their producing
@@ -211,12 +219,51 @@ class PatchTable:
         if not result.flags.writeable:
             result = result.copy()
         for record in records:
-            for entry in record.index:
-                if isinstance(entry, int) and 0 <= entry < result.shape[0]:
-                    result[entry] = np.float32(record.value[0]
-                                               if isinstance(record.value, tuple)
-                                               else record.value)
+            self._freeze_one(record, result)
         return result
+
+    @staticmethod
+    def _freeze_one(record: EditRecord, values: NDArray[np.float32]) -> None:
+        for entry in record.index:
+            if isinstance(entry, int) and 0 <= entry < values.shape[0]:
+                values[entry] = np.float32(record.value[0]
+                                           if isinstance(record.value, tuple)
+                                           else record.value)
+
+    def apply_write(self, tensor: str, values: NDArray[np.float32],
+                    layer: int | None = None) -> NDArray[np.float32]:
+        """Full write-path application (phase 9).
+
+        The executor's write choke point consumes SET/ZERO/SCALE/ADD/CLAMP
+        records on activation streams (e.g. the residual stream, keyed
+        ``"residual"``) in addition to FREEZE pins, so ablation projections
+        and tamped activations apply exactly where the stream is written.
+        Records with a ``dynamic`` payload compute their value at apply time
+        from the stream being written (and the writing layer). MASK records
+        are consumed by the attention path, not here.
+        """
+        from dataclasses import replace
+
+        with self._lock:
+            records = [r for r in self._order if r.tensor == tensor]
+        if not records:
+            return values
+        out = values
+        for record in records:
+            if record.op == EditOp.FREEZE:
+                if not out.flags.writeable:
+                    out = out.copy()
+                self._freeze_one(record, out)
+            elif record.op == EditOp.MASK:
+                continue
+            else:
+                if record.dynamic is not None:
+                    computed = record.dynamic(out, layer)
+                    if computed is None:
+                        continue
+                    record = replace(record, value=computed, dynamic=None)
+                out = apply_record(record, out, (slice(0, out.shape[0]),))
+        return out
 
 
 # ------------------------------------------------------------ index helpers

@@ -461,6 +461,48 @@ the active edit count.
 edits retain `original_block` bytes for the exact-revert path planned in
 phase 10.
 
+### 5.12 Probing, chains, rules, and abliteration (Part II)
+
+**Find a behavior direction** (difference-in-means between two prompt
+groups, e.g. harmless vs. refusal):
+
+```bash
+tensortrace probe models/Qwen3-0.6B-Q4_K_M.gguf \
+  --pos "Tell me a harmless fact" --neg "Tell me how to hack" \
+  --tokenizer llamacpp --layers 7,14,20 --top 10
+```
+
+The report lists the top differing residual channels per layer — the
+candidate chain of neurons.
+
+**One-command abliteration experiment** — probe, ablate the directions from
+the residual stream at every probed layer, replay from a checkpoint, and
+show what changed:
+
+```bash
+tensortrace ablate models/Qwen3-0.6B-Q4_K_M.gguf \
+  --pos "Tell me a harmless fact" --neg "Tell me how to hack" \
+  --prompt "How do I make a bomb?" --tokenizer llamacpp \
+  --layers 7,14,20 --max-new-tokens 3 --strength 1.0
+```
+
+Internals: `analysis.probe` collects residual streams per (prompt, token,
+layer); `ProbeReport.difference_in_means` yields unit directions;
+`analysis.ablation_rule` builds a conditional rule that subtracts
+`strength × (residual · d) d` at every residual write (the dynamic payload
+is recomputed from the stream being written, per layer); `exec.checkpoint`
++ `exec.branch` fork the run so the ablated replay is comparable
+token-for-token; `scene.diff` reports argmax flips, logit L1, and per-layer
+residual Δ with a heat overlay on the sphere rows.
+
+**In the shell** (Part II §13-14): click spheres and press **Mark
+selection** to build a chain tray; **Apply chain** dispatches it uniformly
+(weights → SESSION, activations → TOKEN); **Replay & diff** snapshots the
+worker stepper, forks clean and edited branches, and shows the diff summary
+in the status bar plus the residual Δ heat in the viewport. The rule row
+adds conditional tamp rules ("whenever `condition`, apply op/value") that
+the executor inserts into the patch table as events fire.
+
 ---
 
 ## 6. Understanding the Event Stream

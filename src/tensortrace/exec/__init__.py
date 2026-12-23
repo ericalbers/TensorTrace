@@ -6,19 +6,24 @@ Modules planned in ARCHITECTURE.md Appendix A.1:
   events.py       StepEvent, OpType, ExecPoint                                 (done)
   ops.py          primitive ops: matmul, attention, rmsnorm, softmax, ...      (done)
   tokenizer.py    tokenizer interface + fallbacks                              (done)
-  breakpoints.py  BreakpointManager: layer / tensor / token / condition        (phase 5)
-  checkpoint.py   Checkpoint snapshots for replay (Part II section 12)         (phase 9)
+  breakpoints.py  BreakpointManager: layer / tensor / token / condition        (done)
+  checkpoint.py   Checkpoint snapshots for replay (Part II section 13)        (done)
+  branch.py       Branch: checkpoint + patch table + rules, replayable        (done)
 """
 
-from . import breakpoints, events, model, ops, stepper, tokenizer
+from . import breakpoints, branch, checkpoint, events, model, ops, stepper, tokenizer
+from .branch import Branch, run_branch
 from .breakpoints import Breakpoint, BreakpointManager
+from .checkpoint import Checkpoint
 from .events import ExecPoint, OpType, StepEvent
 from .model import LayerRoles, ModelDesc, Role
 from .stepper import ExecutionStepper
 from .tokenizer import CharTokenizer, LlamaCppTokenizer, Tokenizer
 
 __all__ = [
-    "breakpoints", "events", "model", "ops", "stepper", "tokenizer",
+    "breakpoints", "branch", "checkpoint", "events", "model", "ops",
+    "stepper", "tokenizer",
+    "Branch", "run_branch", "Checkpoint",
     "Breakpoint", "BreakpointManager",
     "ExecPoint", "OpType", "StepEvent",
     "LayerRoles", "ModelDesc", "Role",

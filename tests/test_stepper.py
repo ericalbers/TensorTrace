@@ -168,7 +168,7 @@ def test_patch_table_hook_overrides_embedding(llama_model_path: Path) -> None:
         def expire(self, point) -> None:  # part of the phase-8 patch contract
             pass
 
-        def apply_freeze(self, tensor, values):
+        def apply_write(self, tensor, values, layer=None):
             return values
 
     clean_events, _ = _run_stepper(llama_model_path, "a")

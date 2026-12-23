@@ -25,7 +25,17 @@ from tensortrace.exec import (
     LlamaCppTokenizer,
 )
 from tensortrace.exec.events import ExecPoint, OpType, StepEvent
-from tensortrace.edits import EditLedger, PatchTable
+from tensortrace.edits import (
+    Chain,
+    ChainLink,
+    EditLedger,
+    EditOp,
+    Lifetime,
+    PatchTable,
+    RuleEngine,
+    TampRule,
+    apply_chain,
+)
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import SceneGraph, SceneRenderer, SpherePicker
 
@@ -53,12 +63,15 @@ class ExecutionController(QObject):
     event_ready = Signal(object)
     stream_finished = Signal()
     error = Signal(str)
+    checkpoint_ready = Signal(object)
     command = Signal(str, object)
 
     def __init__(self, gguf: GGUFFile, tokenizer,
-                 patch_table: PatchTable | None = None) -> None:
+                 patch_table: PatchTable | None = None,
+                 rule_engine=None) -> None:
         super().__init__()
-        self.stepper = ExecutionStepper(gguf, tokenizer, patch_table=patch_table)
+        self.stepper = ExecutionStepper(gguf, tokenizer, patch_table=patch_table,
+                                        rule_engine=rule_engine)
         self.breakpoints = BreakpointManager()
         self.command.connect(self._dispatch)
 
@@ -95,6 +108,11 @@ class ExecutionController(QObject):
                 ))
             elif name == "clear_breakpoints":
                 self.breakpoints.clear()
+            elif name == "snapshot":
+                self.checkpoint_ready.emit(self.stepper.snapshot(
+                    created_at=self.stepper.current_event.point
+                    if self.stepper.current_event is not None else None,
+                    note="shell"))
             else:
                 self.error.emit(f"unknown command {name!r}")
         except Exception as exc:
@@ -138,6 +156,8 @@ class TensorTraceShell:
         self.shapes = {name: info.shape
                        for name, info in self.gguf.tensor_infos.items()}
         self.last_point = ExecPoint(-1, OpType.EMBED_LOOKUP, 0)
+        self.chain = Chain("tamp")
+        self.rule_engine = RuleEngine()
 
         # -- tokenizer ---------------------------------------------------------
         self.tokenizer = self._make_tokenizer(model_path, tokenizer_choice)
@@ -203,6 +223,47 @@ class TensorTraceShell:
         self.bp_list.setMaximumHeight(72)
         layout.addWidget(self.bp_list)
 
+        # chain tray (Part II §13): mark -> apply -> replay -> diff
+        chain_row = QHBoxLayout()
+        mark_button = QPushButton("Mark selection")
+        mark_button.clicked.connect(self._mark_chain)
+        chain_row.addWidget(mark_button)
+        apply_chain_button = QPushButton("Apply chain")
+        apply_chain_button.clicked.connect(self._apply_chain)
+        chain_row.addWidget(apply_chain_button)
+        clear_chain_button = QPushButton("Clear")
+        clear_chain_button.clicked.connect(self._clear_chain)
+        chain_row.addWidget(clear_chain_button)
+        replay_button = QPushButton("Replay & diff")
+        replay_button.clicked.connect(self._replay_diff)
+        chain_row.addWidget(replay_button)
+        layout.addLayout(chain_row)
+        self.chain_list = QListWidget()
+        self.chain_list.setMaximumHeight(56)
+        layout.addWidget(self.chain_list)
+
+        # conditional tamp rules (Part II §14)
+        rule_row = QHBoxLayout()
+        self.rule_condition = QLineEdit()
+        self.rule_condition.setPlaceholderText(
+            'condition, e.g. point.op.name == "ATTN_SCORES"')
+        self.rule_condition.setMaximumWidth(260)
+        self.rule_op = QComboBox()
+        for op in EditOp:
+            self.rule_op.addItem(op.name.title(), op)
+        self.rule_value = QLineEdit()
+        self.rule_value.setPlaceholderText("value")
+        self.rule_value.setMaximumWidth(80)
+        from .scope_selector import LifetimeSelector
+        self.rule_lifetime = LifetimeSelector(default=Lifetime.TOKEN)
+        add_rule = QPushButton("Add rule")
+        add_rule.clicked.connect(self._add_rule)
+        for widget in (self.rule_condition, self.rule_op, self.rule_value,
+                       self.rule_lifetime.widget):
+            rule_row.addWidget(widget)
+        rule_row.addWidget(add_rule)
+        layout.addLayout(rule_row)
+
         self.token_strip = QLabel("token strip: —")
         self.token_strip.setStyleSheet("font-family: monospace;")
         layout.addWidget(self.token_strip)
@@ -214,11 +275,13 @@ class TensorTraceShell:
         # -- worker thread --------------------------------------------------------
         self.thread = QThread()
         self.controller = ExecutionController(self.gguf, self.tokenizer,
-                                              patch_table=self.patch_table)
+                                              patch_table=self.patch_table,
+                                              rule_engine=self.rule_engine)
         self.controller.moveToThread(self.thread)
         self.controller.event_ready.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
         self.controller.stream_finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
         self.controller.error.connect(self._on_error, Qt.ConnectionType.QueuedConnection)
+        self.controller.checkpoint_ready.connect(self._on_checkpoint, Qt.ConnectionType.QueuedConnection)
         self.thread.start()
 
         self._window.setWindowTitle(f"TensorTrace — {self.gguf.name}")
@@ -339,6 +402,86 @@ class TensorTraceShell:
     def _refresh_edits(self) -> None:
         self.graph.set_edits(self.ledger.active(), shapes=self.shapes)
         self.renderer.update()
+
+    # --------------------------------------------------- chains, rules, diff
+
+    def _mark_chain(self) -> None:
+        hit = self.inspector.current_hit
+        if hit is None:
+            self._status("click a sphere first")
+            return
+        op = self.inspector.op_combo.currentData()
+        from .inspector import parse_edit_value
+        try:
+            value = parse_edit_value(self.inspector.value_edit.text(), op)
+        except ValueError:
+            self._status("enter a value for the link")
+            return
+        record = build_edit(self.gguf, hit, op, value, Lifetime.SESSION,
+                            self.last_point)
+        self.chain.add(ChainLink(tensor=record.tensor, index=record.index,
+                                 op=record.op, value=record.value,
+                                 scope=record.scope,
+                                 label=f"{op.name} {hit.tensor}[{hit.index[0]}]"))
+        self.chain_list.addItem(self.chain.links[-1].describe())
+
+    def _apply_chain(self) -> None:
+        records = apply_chain(self.chain, self.last_point)
+        for record in records:
+            self.ledger.commit(record)
+        self._refresh_edits()
+        self._status(f"chain applied: {len(records)} edit(s)")
+
+    def _clear_chain(self) -> None:
+        self.chain.clear()
+        self.chain_list.clear()
+
+    def _add_rule(self) -> None:
+        condition = self.rule_condition.text().strip()
+        if not condition:
+            self._status("rule needs a condition")
+            return
+        op = self.rule_op.currentData()
+        from .inspector import parse_edit_value
+        try:
+            value = parse_edit_value(self.rule_value.text(), op)
+        except ValueError:
+            value = 0.0
+        rule = TampRule(
+            condition=condition, tensor="residual", index=(slice(None),),
+            op=op, value=value, lifetime=self.rule_lifetime.lifetime,
+            label=f"rule: {condition}", max_fires=1 << 30)
+        self.rule_engine.add(rule)
+        self._status(f"rule added: {condition}")
+
+    def _replay_diff(self) -> None:
+        self._send("snapshot")
+
+    def _on_checkpoint(self, checkpoint) -> None:
+        from tensortrace.exec import Branch, run_branch
+        from tensortrace.scene import compute_diff
+
+        try:
+            self.rule_engine.reset()
+            clean = run_branch(self.gguf, self.tokenizer,
+                               Branch("clean", checkpoint), max_new_tokens=3)
+            edited = run_branch(
+                self.gguf, self.tokenizer,
+                Branch("edited", checkpoint,
+                       patch_table=self.patch_table.copy(),
+                       rules=self.rule_engine),
+                max_new_tokens=3)
+            diff = compute_diff(clean, edited, self.desc,
+                                decode=self.tokenizer.decode)
+            self.graph.set_diff(diff.residual_diffs)
+            self.renderer.update()
+            summary = diff.summarize().replace("\n", " | ")
+            self._status(summary[:600])
+            if diff.clean_text or diff.edited_text:
+                self.token_strip.setText(
+                    f"clean {diff.clean_text!r}  ->  edited {diff.edited_text!r}")
+        except Exception as exc:
+            self._on_error(str(exc))
 
     # ------------------------------------------------------------ events
 

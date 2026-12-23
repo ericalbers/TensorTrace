@@ -56,27 +56,32 @@ tensortrace/
 │   ├── events.py              # StepEvent, OpType, ExecPoint
 │   ├── ops.py                 # primitive ops: matmul, attention, rmsnorm, softmax, ...
 │   ├── breakpoints.py         # BreakpointManager: layer / tensor / token / condition
-│   └── checkpoint.py          # Checkpoint snapshots for replay (Part II §12)
+│   ├── checkpoint.py          # Checkpoint snapshots for replay (Part II §13)
+│   └── branch.py              # Branch: checkpoint + patch table + rules, replayable
 ├── edits/
 │   ├── patch_table.py         # PatchTable — sparse (tensor, index) -> EditRecord map
 │   ├── records.py             # EditRecord, EditOp, EditScope, Lifetime
 │   ├── lifetime.py            # STEP / TOKEN / SESSION expiry policy (Part II §10.2)
 │   ├── apply.py               # set / zero / scale / add / clamp application to a slice
 │   ├── bake.py                # "bake into block" re-quantization (Part II §10.1)
-│   ├── ledger.py              # edit ledger, undo/redo, branching (Part II §12)
+│   ├── ledger.py              # edit ledger, undo/redo, revert-all (Part II §12)
+│   ├── chain.py               # chain tray: ordered links, scope-dispatched lifetimes (§13)
+│   ├── rules.py               # conditional tamp rules with side-effect edits (§14)
 │   ├── script.py              # YAML/JSON edit-script import/export (Part II §15)
 │   └── patch_export.py        # GGUF-compatible sidecar patch writer (Part II §15)
 ├── scene/
 │   ├── scene_graph.py         # spheres, arcs, layer planes
 │   ├── render.py              # PyVista rendering and camera
 │   ├── picking.py             # pickable objects -> selection events
-│   └── diff.py                # diff view and branch comparison overlay (Part II §14)
+│   └── diff.py                # diff view and branch comparison overlay (Part II §13)
 ├── ui/
 │   ├── shell.py               # Qt shell: QMainWindow, docks, worker-thread executor
 │   ├── inspector.py           # inspector panel (values, quant metadata, raw bytes)
 │   ├── ledger_view.py         # edit ledger dock
 │   └── scope_selector.py      # edit-lifetime selector in the toolbar
 ├── analysis/
+│   ├── probe.py               # residual probing + difference-in-means directions (§13)
+│   ├── ablation.py            # ablation rule: subtract behavior direction (§13)
 │   └── intervention_log.py    # machine-readable intervention logs (Part II §15)
 └── util/
     ├── finite.py              # NaN/Inf detection and divergence checks (Part II §16)

@@ -47,3 +47,8 @@ class EditRecord:
     created_at: "ExecPoint"
     original_value: float | None = None     # dequantized value before the edit
     original_block: bytes | None = None     # retained for exact "bake" revert
+    # Phase-9 extension: computed at APPLY time (e.g. ablation projections,
+    # which depend on the values being written). Called as
+    # ``dynamic(values, layer)`` on the write path; the result replaces
+    # ``value`` for that application. Kept out of the A.2 contract on purpose.
+    dynamic: "Callable | None" = None

@@ -111,6 +111,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto",
                       help="tokenizer choice (auto: llama.cpp when available)")
 
+    p_probe = sub.add_parser("probe", help="find behavior directions (difference in means)")
+    p_probe.add_argument("model", help="path to a .gguf file")
+    p_probe.add_argument("--pos", action="append", required=True,
+                         help="positive-group prompt (repeatable)")
+    p_probe.add_argument("--neg", action="append", required=True,
+                         help="negative-group prompt (repeatable)")
+    p_probe.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
+    p_probe.add_argument("--layers", default="",
+                         help="comma-separated layers to probe (default: all)")
+    p_probe.add_argument("--top", type=int, default=10,
+                         help="channels to report per layer")
+
+    p_ablate = sub.add_parser(
+        "ablate", help="abliteration experiment: probe directions, replay, diff")
+    p_ablate.add_argument("model", help="path to a .gguf file")
+    p_ablate.add_argument("--pos", action="append", required=True,
+                          help="positive-group prompt (repeatable)")
+    p_ablate.add_argument("--neg", action="append", required=True,
+                          help="negative-group prompt (repeatable)")
+    p_ablate.add_argument("--prompt", required=True,
+                          help="prompt to generate from after ablation")
+    p_ablate.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"),
+                          default="auto")
+    p_ablate.add_argument("--layers", default="",
+                          help="comma-separated layers to ablate (default: all)")
+    p_ablate.add_argument("--max-new-tokens", type=int, default=3)
+    p_ablate.add_argument("--strength", type=float, default=1.0)
+    p_ablate.add_argument("--top", type=int, default=10,
+                          help="channels to report per layer")
+
     return parser
 
 
@@ -446,6 +476,82 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return run_shell(args.model, prompt=args.prompt, tokenizer=args.tokenizer)
 
 
+def _make_tokenizer(gguf, model_path: str, choice: str):
+    from tensortrace.exec import CharTokenizer, LlamaCppTokenizer
+
+    if choice == "char":
+        vocab = gguf.tensor_infos["token_embd.weight"].shape[0] \
+            if "token_embd.weight" in gguf.tensor_infos else 256
+        return CharTokenizer(vocab)
+    return LlamaCppTokenizer(model_path)
+
+
+def _parse_layers(text: str) -> list[int] | None:
+    return ([int(x) for x in text.split(",") if x.strip()]
+            if text.strip() else None)
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    """Difference-in-means behavior directions between two prompt groups."""
+    from tensortrace.analysis import probe
+    from tensortrace.gguf import GGUFFile
+
+    gguf = GGUFFile(args.model)
+    try:
+        tokenizer = _make_tokenizer(gguf, args.model, args.tokenizer)
+        report = probe(gguf, tokenizer, args.pos, args.neg,
+                       layers=_parse_layers(args.layers), top=args.top)
+        print(report.summarize(top=args.top))
+        print("\nAbliteration: feed these directions to "
+              "analysis.ablation_rule(directions) and replay a checkpoint "
+              "(Part II §13-14; see MANUAL 5.12).")
+        return 0
+    finally:
+        gguf.close()
+
+
+def cmd_ablate(args: argparse.Namespace) -> int:
+    """Abliteration experiment: probe directions, ablate, replay, diff."""
+    from tensortrace.analysis import ablation_rule, probe
+    from tensortrace.edits import PatchTable
+    from tensortrace.edits.rules import RuleEngine
+    from tensortrace.exec import Branch, ExecutionStepper, run_branch
+    from tensortrace.gguf import GGUFFile
+    from tensortrace.scene import compute_diff
+
+    gguf = GGUFFile(args.model)
+    try:
+        tokenizer = _make_tokenizer(gguf, args.model, args.tokenizer)
+        report = probe(gguf, tokenizer, args.pos, args.neg,
+                       layers=_parse_layers(args.layers), top=args.top)
+        print(report.summarize(top=args.top))
+
+        # run the prompt once to the checkpoint, then fork clean/ablated
+        stepper = ExecutionStepper(gguf, tokenizer)
+        events = list(stepper.run(args.prompt))
+        checkpoint = stepper.snapshot(created_at=events[-1].point,
+                                      note="pre-ablation")
+
+        clean_events = run_branch(gguf, tokenizer, Branch("clean", checkpoint),
+                                  max_new_tokens=args.max_new_tokens)
+        engine = RuleEngine([ablation_rule(report.directions,
+                                           strength=args.strength)])
+        ablated_events = run_branch(
+            gguf, tokenizer,
+            Branch("ablated", checkpoint, patch_table=PatchTable(), rules=engine),
+            max_new_tokens=args.max_new_tokens)
+
+        diff = compute_diff(clean_events, ablated_events, stepper.model,
+                            decode=tokenizer.decode)
+        print("\n" + diff.summarize())
+        if diff.clean_text or diff.edited_text:
+            print(f"\nclean:   {diff.clean_text!r}")
+            print(f"ablated: {diff.edited_text!r}")
+        return 0
+    finally:
+        gguf.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -465,6 +571,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_render(args)
         if args.command == "ui":
             return cmd_ui(args)
+        if args.command == "probe":
+            return cmd_probe(args)
+        if args.command == "ablate":
+            return cmd_ablate(args)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2

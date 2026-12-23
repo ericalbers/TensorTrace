@@ -182,6 +182,8 @@ class SceneGraph:
         self.edit_originals: dict[tuple[RowKind, int], Float32Array] = {}
         self.tinted_layers: set[int] = set()
         self.edit_count = 0
+        self.diff_values: dict[int, Float32Array] = {}
+        self.diff_mode = False
 
         self._build_rows()
 
@@ -400,8 +402,31 @@ class SceneGraph:
         return (row.centers[:, None, :]
                 + row.radii[:, None, None] * self.unit_sphere[None, :, :]).reshape(-1, 3)
 
+    def set_diff(self, residual_diffs: dict[int, Float32Array]) -> None:
+        """Diff heat overlay: residual rows colored by per-channel |Δ|."""
+        self.diff_values = {layer: np.asarray(d, dtype=np.float32).reshape(-1)
+                            for layer, d in residual_diffs.items() if d.any()}
+        self.diff_mode = bool(self.diff_values)
+
+    def clear_diff(self) -> None:
+        self.diff_values.clear()
+        self.diff_mode = False
+
     def glyph_colors(self, row: SphereRow) -> NDArray[np.uint8]:
         out = np.repeat(row.colors, self.template_size, axis=0)
+        if self.diff_mode and row.kind == RowKind.RESIDUAL:
+            diff = self.diff_values.get(row.layer)
+            if diff is not None:
+                n = len(row.centers)
+                heat = np.zeros(n, dtype=np.float32)
+                count = min(n, len(diff))
+                heat[:count] = diff[:count]
+                peak = max(float(heat.max()), 1e-12)
+                t = (heat / peak) ** 0.5
+                heat_rgb = np.column_stack([
+                    (20 + 235 * t), (30 + 110 * t), (20 + 20 * t),
+                ]).astype(np.uint8)
+                out[:, :3] = np.repeat(heat_rgb, self.template_size, axis=0)
         flags = self.edit_flags.get((row.kind, row.layer))
         if flags is not None and flags.any():
             for op in EditOp:

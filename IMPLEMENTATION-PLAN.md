@@ -250,10 +250,11 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** the Part II §11–14 workflows.
 
-- [ ] `exec/checkpoint.py`: snapshot (residual stream, KV cache, token position, RNG state) and `replay()` from a checkpoint
-- [ ] Branching: fork execution at a breakpoint; branch comparison overlay + diff view (`scene/diff.py`)
-- [ ] Chain tamping: Mark tool, chain tray; uniform ops dispatched by scope (weights → SESSION, activations → TOKEN); replay from the pre-chain checkpoint; iterate without rebuilding the tray
-- [ ] Conditional tamp rules: per-`StepEvent` rule engine with side-effect edits ("whenever blk.7.attn_q.weight fires above 0.5, scale it by 0.1")
+- [x] `exec/checkpoint.py`: snapshot (residual stream, KV cache, token position) and `replay()` from a checkpoint; `stepper.snapshot()/restore()/resume()/replay()`; deterministic-replay test
+- [x] Branching: `exec/branch.py` (checkpoint + patch table + rules); `scene/diff.py` compares clean vs tamped replays (argmax flips, logit L1, per-layer residual Δ) and `SceneGraph.set_diff()` renders the Δ heat overlay
+- [x] Chain tamping: Mark tool + chain tray in the shell; `edits/chain.py` dispatches uniformly by scope (weights → SESSION, activations → TOKEN); replay from the pre-chain checkpoint without rebuilding the tray
+- [x] Conditional tamp rules: `edits/rules.py` TampRule/RuleEngine with side-effect edits inserted into the patch table as events fire; dynamic apply-time payloads for ablation projections
+- [x] **Abliteration workflow**: `analysis/probe.py` (residual collection + difference-in-means directions, CLI `tensortrace probe`) + `analysis/ablation.py` (subtract `strength × (residual·d)d` per layer via the write choke point) + CLI `tensortrace ablate` — verified end-to-end on the real Qwen3-0.6B (clean vs ablated generation differs, diff propagates beyond ablated layers)
 
 **Exit:** a complete tamp-a-chain-and-compare session runs end-to-end on a small model, including the "what changed?" diff view.
 
