@@ -113,7 +113,11 @@ class FlyControls:
             self.plotter.iren.add_observer("KeyReleaseEvent", self._on_release)
         except Exception:
             pass  # off-screen/headless interactors may not support observers
-        self.plotter.add_timer_event(None, 33, lambda step: self._tick())
+        # vtk timer for plain plotters; Qt interactors provide add_callback.
+        if hasattr(self.plotter, "add_timer_event"):
+            self.plotter.add_timer_event(None, 33, lambda step: self._tick())
+        elif hasattr(self.plotter, "add_callback"):
+            self.plotter.add_callback(lambda: self._tick(), interval=33)
 
     def _on_shift_down(self) -> None:
         self._shift = True
@@ -170,6 +174,7 @@ class SceneRenderer:
         self,
         graph: SceneGraph,
         *,
+        plotter: object | None = None,
         off_screen: bool = True,
         window_size: tuple[int, int] = (1600, 1000),
         background: str = "black",
@@ -183,7 +188,10 @@ class SceneRenderer:
             ) from exc
         self.pv = pv
         self.graph = graph
-        self.plotter = pv.Plotter(off_screen=off_screen, window_size=window_size)
+        if plotter is not None:
+            self.plotter = plotter  # e.g. pyvistaqt.QtInteractor for the shell
+        else:
+            self.plotter = pv.Plotter(off_screen=off_screen, window_size=window_size)
         self.plotter.set_background(background)
 
         self._meshes: dict[tuple[RowKind, int], object] = {}

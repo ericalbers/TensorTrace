@@ -224,10 +224,11 @@ Dependency rule: `exec` depends on `gguf` and `edits`; `edits` depends on nothin
 
 **Goal:** the full Part I interaction loop.
 
-- [ ] Shell decision: **trame** (browser panels beside the PyVista viewport) recommended; Qt fallback if trame fights us
-- [ ] Command queue + render queue; executor runs in a worker thread, UI pulls events at user pace
-- [ ] `ui/inspector.py`: tensor name/shape, quantization badge + block layout, dequantized values, raw block bytes expander, residual-stream contribution, arc details (query/key/head/weight)
-- [ ] Step controls (over/into/out/continue), breakpoint panel, token strip
+- [x] Shell decision: **Qt via pyvistaqt + PySide6** (viewport embeds directly in a QMainWindow with docks; trame remains the browser/remote option)
+- [x] Command queue + render queue; executor (`ui/shell.py::ExecutionController`) runs in a worker QThread, UI pulls one event per command
+- [x] `ui/inspector.py`: tensor name/shape, quantization badge + block layout, dequantized values (weight-row neighborhood), raw block bytes, residual-stream contribution, head details
+- [x] Step controls (over/into/out/continue, F10/F11/Shift+F11/F5), breakpoint panel, token strip; `tensortrace ui MODEL`
+- [x] HUD overlay (phase 6.5): state/stats/selection panels with a design system, click-to-inspect wiring
 
 **Exit:** **v0.1 complete.** Demo script: load → enter text → step over/into/out → set a breakpoint → continue → click-to-inspect, entirely per Part I.
 

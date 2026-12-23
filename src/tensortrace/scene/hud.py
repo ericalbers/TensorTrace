@@ -70,6 +70,8 @@ _OP_COLORS = {
 @dataclass
 class _Row:
     actor: object
+    x: float                      # normalized from the left
+    y_top: float                  # normalized from the top
     text: str = ""
     color: tuple[float, float, float] = VALUE_FG
 
@@ -146,6 +148,8 @@ class Hud:
         self._elapsed = 0.0
 
         w, h = self.plotter.window_size
+        if h < 10:  # window not realized yet (e.g. Qt shell before show())
+            w, h = 1600, 1000
         self._line_h = (font_size + 4) / h
         self._char_w = (0.55 * font_size) / w
         self._rows: dict[str, _Row] = {}
@@ -159,17 +163,17 @@ class Hud:
         """Add one HUD text row.
 
         ``x`` is normalized from the left, ``y_top`` normalized from the top
-        of the window. Raw ``vtkTextActor``s with explicit display-pixel
-        positions are used because pyvista's ``add_text`` positions misrender
-        for the upper part of off-screen windows.
+        of the window. Raw ``vtkTextActor``s are used because pyvista's
+        ``add_text`` positions misrender for the upper part of off-screen
+        windows; pixel positions are recomputed on every refresh so the HUD
+        follows window resizes.
         """
         import vtk
 
-        w, h = self.plotter.window_size
         actor = vtk.vtkTextActor()
         actor.SetInput(text or " ")
         actor.GetPositionCoordinate().SetCoordinateSystemToDisplay()
-        actor.SetPosition(x * w, y_top * h)
+        actor.SetPosition(0, 0)
         prop = actor.GetTextProperty()
         prop.SetFontFamilyToCourier()
         prop.SetFontSize(size or self.font_size)
@@ -179,7 +183,7 @@ class Hud:
         if panel:
             _apply_panel_style(prop)
         self.plotter.add_actor(actor)
-        self._rows[key] = _Row(actor, text, color)
+        self._rows[key] = _Row(actor, x, y_top, text, color)
 
     def _right_x(self, n_chars: int) -> float:
         return max(0.40, 1.0 - self.margin - n_chars * self._char_w)
@@ -260,6 +264,11 @@ class Hud:
         self._last_refresh = now
         self._elapsed += dt
         self._fps = 0.85 * self._fps + 0.15 * (1.0 / dt)
+
+        w, h = self.plotter.window_size
+        if h >= 10:
+            for row in self._rows.values():
+                row.actor.SetPosition(row.x * w, row.y_top * h)
 
         self._refresh_state()
         self._refresh_selection()

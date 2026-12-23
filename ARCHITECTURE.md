@@ -72,7 +72,8 @@ tensortrace/
 │   ├── picking.py             # pickable objects -> selection events
 │   └── diff.py                # diff view and branch comparison overlay (Part II §14)
 ├── ui/
-│   ├── inspector.py           # inspector panel
+│   ├── shell.py               # Qt shell: QMainWindow, docks, worker-thread executor
+│   ├── inspector.py           # inspector panel (values, quant metadata, raw bytes)
 │   ├── ledger_view.py         # edit ledger dock
 │   └── scope_selector.py      # edit-lifetime selector in the toolbar
 ├── analysis/

@@ -105,6 +105,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--no-hud", action="store_true",
                           help="disable the HUD overlay (state/stats/selection panels)")
 
+    p_ui = sub.add_parser("ui", help="interactive shell (Qt window)")
+    p_ui.add_argument("model", help="path to a .gguf file")
+    p_ui.add_argument("--prompt", default="", help="initial prompt text")
+    p_ui.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto",
+                      help="tokenizer choice (auto: llama.cpp when available)")
+
     return parser
 
 
@@ -433,6 +439,13 @@ def cmd_render(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Launch the interactive Qt shell."""
+    from tensortrace.ui.shell import run_shell
+
+    return run_shell(args.model, prompt=args.prompt, tokenizer=args.tokenizer)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -450,6 +463,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_parity(args)
         if args.command == "render":
             return cmd_render(args)
+        if args.command == "ui":
+            return cmd_ui(args)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2

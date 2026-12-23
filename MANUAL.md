@@ -400,6 +400,37 @@ exact value — tinted blue for negative and red for positive. The HUD follows
 the design system described in section 5.7 (translucent panels, muted
 borders, monospace aligned columns, dim keys with bright values).
 
+### 5.10 The interactive shell (`tensortrace ui`)
+
+The full desktop shell puts the scene in a Qt window (requires
+`pip install 'tensortrace[viz]'` and a desktop session):
+
+```bash
+tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The meaning" --tokenizer llamacpp
+```
+
+Layout and controls:
+
+- **Central viewport** — the 3D scene with HUD and WASD/EQ flight (section 5.8).
+- **Inspector dock (right)** — a full report for the clicked sphere: object
+  kind, tensor name, quantization layout, shape, exact value, the weight
+  row around the picked element (with the element marked `>`), the raw
+  quantized block bytes in hex, and — for residual channels — the
+  contribution to the residual stream (|value|, stream L2 norm, share).
+- **Controls dock (bottom)** — prompt box + Start; **Step Over**,
+  **Step Into**, **Step Out**, **Continue**; a breakpoint editor
+  (layer / tensor regex / token / condition, e.g. `values.max() > 0.3`) with
+  an active-breakpoint list; and the token strip showing
+  `token N/M · layer L · OP · tensor`.
+
+Keyboard equivalents: **F10** step over, **F11** step into, **Shift+F11**
+step out, **F5** continue.
+
+The stepper lives in a worker thread: the UI sends one command at a time and
+receives one `StepEvent` back, so stepping is always at *your* pace — this is
+the UI-pulls-executor contract from spec section 6. The same loop works
+headless in tests via `ExecutionController`.
+
 ---
 
 ## 6. Understanding the Event Stream
