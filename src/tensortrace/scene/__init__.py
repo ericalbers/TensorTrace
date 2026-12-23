@@ -13,8 +13,9 @@ imports the executor.
 from .scene_graph import Arc, RowKind, SceneGraph, SphereHit, SphereRow
 from .render import FlyControls, SceneRenderer, fly_move
 from .picking import SpherePicker
+from .hud import Hud
 
 __all__ = [
     "Arc", "RowKind", "SceneGraph", "SphereHit", "SphereRow",
-    "SceneRenderer", "SpherePicker", "FlyControls", "fly_move",
+    "SceneRenderer", "SpherePicker", "FlyControls", "fly_move", "Hud",
 ]

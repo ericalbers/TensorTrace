@@ -102,6 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help="cap on spheres per channel row")
     p_render.add_argument("--size", default="1600x1000", metavar="WxH",
                           help="window size for off-screen frames")
+    p_render.add_argument("--no-hud", action="store_true",
+                          help="disable the HUD overlay (state/stats/selection panels)")
 
     return parser
 
@@ -410,11 +412,15 @@ def cmd_render(args: argparse.Namespace) -> int:
         renderer = SceneRenderer(
             graph, off_screen=True,
             window_size=(int(width), int(height)))
+        if not args.no_hud:
+            renderer.enable_hud(gguf)
         stepper = ExecutionStepper(gguf, tokenizer)
 
         frame = 0
         for i, ev in enumerate(stepper.run(args.prompt, max_new_tokens=args.max_tokens)):
             graph.on_event(ev)
+            if renderer.hud is not None:
+                renderer.hud.on_event(ev)
             if (i + 1) % args.every == 0 or ev.point.op.name == "LOGITS":
                 frame += 1
                 path = out_dir / f"frame_{frame:04d}.png"

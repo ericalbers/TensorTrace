@@ -312,9 +312,24 @@ Each frame shows the scene described in the spec (README section 2.3):
   to the query token — width/opacity by weight, color by head, fading with age
 
 Options: `--every N` (frame every N events), `--max-tokens N`, `--max-per-row N`
-(cap channel-row spheres), `--size WxH`, `--tokenizer`, `--out DIR`.
+(cap channel-row spheres), `--size WxH`, `--tokenizer`, `--out DIR`,
+`--no-hud` (disable the HUD overlay).
 Large channel rows are subsampled to `--max-per-row` spheres; every sphere
 still maps back to its exact source `(tensor, index)` for the inspector.
+
+The frames include a **HUD overlay** (disable with `--no-hud`):
+
+- top-left: the title, model name, and the live **execution state** — token,
+  layer with a progress bar, current operation (tinted by category:
+  attention cyan, FFN amber, norms gray, output green), and tensor
+- top-right: the **selection panel** — what you clicked: tensor, quantization
+  type, shape, index, and the exact value (tinted by sign); shows a hint
+  until you click something
+- bottom-left: the controls hint
+- bottom-right: **stats** — steps, tokens, sphere/arc counts, active token, fps
+
+Panels follow a consistent look: translucent dark backgrounds, thin muted
+borders, monospace aligned columns, dim keys with bright values.
 
 In a desktop session, `SceneRenderer(graph, off_screen=False).show()` opens
 an interactive window with the same scene.
@@ -356,6 +371,34 @@ frame-rate independently. The speed adapts to the model (it scales with the
 height of the layer stack), and the on-screen hint in the lower-left corner
 reminds you of the bindings. The same controls work if you call
 `renderer.enable_fly_controls()` before `renderer.show()`.
+
+### 5.9 The HUD overlay
+
+The viewport carries a heads-up display (see section 5.7 for the panel
+layout). Enable it with:
+
+```python
+renderer.enable_hud(gguf)          # state/stats/selection panels
+renderer.enable_fly_controls()     # fly controls (HUD shows the key hint)
+```
+
+The HUD updates on every renderer refresh: the execution state follows each
+`StepEvent` (feed them with `hud.on_event(ev)`), and the stats panel tracks
+steps, tokens, scene object counts, and FPS.
+
+**Click-to-inspect** is wired through the picker:
+
+```python
+from tensortrace.scene import SpherePicker
+picker = SpherePicker(renderer)    # on_pick defaults to the HUD selection panel
+picker.enable()
+```
+
+When you click a sphere, the selection panel shows the tensor name, its
+quantization type and block layout, its shape, the source index, and the
+exact value — tinted blue for negative and red for positive. The HUD follows
+the design system described in section 5.7 (translucent panels, muted
+borders, monospace aligned columns, dim keys with bright values).
 
 ---
 

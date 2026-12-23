@@ -195,6 +195,7 @@ class SceneRenderer:
         self._column_mesh = pv.PolyData(np.zeros((2, 3), dtype=np.float32))
         self.plotter.add_mesh(self._column_mesh, color="white", opacity=0.2,
                               line_width=2, lighting=False)
+        self.hud = None
 
         self._set_camera()
 
@@ -234,6 +235,9 @@ class SceneRenderer:
         if self.graph.column_dirty:
             self._column_mesh.points = self.graph.column_points()
             self.graph.column_dirty = False
+
+        if self.hud is not None:
+            self.hud.refresh()
 
         self.plotter.render()
 
@@ -277,11 +281,20 @@ class SceneRenderer:
     def enable_fly_controls(self, speed: float | None = None) -> "FlyControls":
         """Enable game-style WASD/EQ camera flight (see :class:`FlyControls`)."""
         self.fly_controls = FlyControls(self, speed=speed)
-        self.plotter.add_text(
-            "W A S D move · E up / Q down · Shift fast · - / + speed · "
-            "left-drag to look around",
-            position="lower_left", font_size=10, color="lightgray")
+        if self.hud is None:  # the HUD already shows the controls hint
+            self.plotter.add_text(
+                "W A S D move · E up / Q down · Shift fast · - / + speed · "
+                "left-drag to look around",
+                position="lower_left", font_size=10, color="lightgray")
         return self.fly_controls
+
+    def enable_hud(self, gguf=None) -> "Hud":
+        """Attach the heads-up display (state, stats, selection panels)."""
+        from .hud import Hud
+
+        self.hud = Hud(self, gguf=gguf)
+        self.update()
+        return self.hud
 
     def close(self) -> None:
         self.plotter.close()

@@ -20,6 +20,9 @@ class SpherePicker:
     def __init__(self, renderer, on_pick: Callable[[SphereHit], None] | None = None) -> None:
         self.renderer = renderer
         self.graph = renderer.graph
+        if on_pick is None and getattr(renderer, "hud", None) is not None:
+            hud = renderer.hud
+            on_pick = lambda hit: hud.set_picked(hit)
         self.on_pick = on_pick
         self.last_hit: SphereHit | None = None
 
