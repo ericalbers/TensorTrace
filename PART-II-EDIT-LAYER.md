@@ -1,9 +1,33 @@
 # TensorTrace — Part II: The Edit Layer
 
 **Version:** 0.2 (Edit Layer addendum)
-**Status:** Specification / Design Document
+**Status:** The original design. Most of it is built; the table below says what is not.
 
-> This document is part of the TensorTrace specification. The core visualizer is in [README.md](README.md); the technical architecture and Appendix A (proposed Python module layout and class signatures for the patch table and stepper) are in [ARCHITECTURE.md](ARCHITECTURE.md).
+> This document is part of the TensorTrace specification. The core visualizer is in [README.md](README.md); the technical architecture and Appendix A (module layout, patch table and stepper) are in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## What Is Built
+
+For how to use the edit layer, see [MANUAL.md, section 5.11](MANUAL.md#511-editing-weights-and-activations-part-ii).
+The sections below describe the design as planned. The code differs from it as follows.
+
+| Section | Planned | In the code |
+|---|---|---|
+| 9 | structural edits: force an expert, skip a layer | not built |
+| 9.2 | selecting several objects with Shift or Ctrl; addresses such as `[head=3]` | not built; mark spheres for a chain instead |
+| 10.1 | original and edited value side by side in the Inspector | not built; a ghost sphere shows the original size |
+| 10.1 | bake into block | Q4_0 and Q8_0, from Python only (`PatchTable.put_baked`) |
+| 10.2 | step-scoped edits | built, but some last longer than one step ([known gaps](docs/ONBOARDING.md#11-known-gaps)) |
+| 11 | preview an edit before stepping | not built |
+| 11, 14 | "what changed" pulse after each step | instead: color by change from the previous token, or compare recordings |
+| 12 | ledger as a list under the scene | not built; Undo, Redo and Revert all exist |
+| 12, 14 | branches side by side or overlaid | instead: a summary and a heat overlay, or compare recordings |
+| 13 | a separate factor for each link of a chain | not built; one operation for the whole chain |
+| 15 | export the ledger as an edit script | from Python (`edits.script.save_script`); the window has no button |
+| 15 | sidecar patches for llama.cpp-style tools | written as TensorTrace's own JSON; no other tool is known to read it |
+| 16 | divergence warning in the scene | from Python only (`divergence_threshold`) |
+
+Built since, and not in this design: attention masks from the window, matrix surgeries, saving an
+edited model as a new GGUF file ([MANUAL.md, section 5.14](MANUAL.md#514-tensor-surgeon)).
 
 ## Table of Contents
 

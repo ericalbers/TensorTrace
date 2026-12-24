@@ -1,11 +1,11 @@
-"""ExecutionStepper — coroutine-based executor (phase 4).
+"""ExecutionStepper — coroutine-based executor.
 
 The stepper is a generator that yields one
 :class:`~tensortrace.exec.events.StepEvent` per primitive operation of a
 token's forward pass. It is deliberately single-threaded and slow: every
 matrix-vector product reads its weights in row chunks, and every read goes
-through :meth:`ExecutionStepper.read` — the single choke point where, in phase
-8, the patch table will substitute edit overrides after dequantization.
+through :meth:`ExecutionStepper.read` — the single choke point where
+the patch table substitutes edit overrides after dequantization.
 
 Execution model (Llama/Qwen2-family, dense or MoE-aggregate):
 
@@ -52,8 +52,8 @@ class ExecutionStepper:
 
     See ARCHITECTURE.md Appendix A.4 for the contract. ``read()`` is the only
     path by which an operation obtains tensor values; it dequantizes and then
-    applies the (optional) patch table — the choke point that will make edits
-    exact and uniform in phase 8.
+    applies the (optional) patch table — the choke point that makes edits
+    exact and uniform.
     """
 
     def __init__(

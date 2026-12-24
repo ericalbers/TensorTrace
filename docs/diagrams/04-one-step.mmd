@@ -1,0 +1,27 @@
+%% What happens between pressing Step Over and seeing the result.
+sequenceDiagram
+    actor User
+    box UI thread
+        participant Shell as TensorTraceShell
+        participant Scene as SceneGraph + SceneRenderer
+    end
+    box Worker thread
+        participant Ctl as ExecutionController
+        participant Step as ExecutionStepper
+    end
+
+    User->>Shell: F10 (Step Over)
+    Shell->>Shell: _request: go to the live run, _pending += 1
+    Shell-)Ctl: command signal ("step_over", None)
+    Ctl->>Step: step_over()
+    Step->>Step: resume the generator for one operation
+    Step-->>Ctl: StepEvent
+    Ctl->>Ctl: check breakpoints, FlowTracer.trace(event)
+    Ctl-)Shell: event_ready(event)
+    Ctl-)Shell: idle(reason)
+    Shell->>Shell: live.append(event)
+    Shell->>Scene: graph.on_event(event)
+    Note over Shell: _on_idle: _pending -= 1, redraw now
+    Shell->>Scene: renderer.update()
+    Scene-->>User: new picture
+    Note over Shell,Ctl: Play asks for the next step only here, after drawing

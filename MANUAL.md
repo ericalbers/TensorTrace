@@ -2,21 +2,17 @@
 
 **A deliberately slow, single-step neural activity visualizer for open-weight LLMs (GGUF)**
 
-This manual covers everything you need to install, run, and use TensorTrace
-today. Version 0.2 implements the full plan — the data path, headless
-execution, the interactive shell, and the edit layer:
+This manual covers installing, running and using TensorTrace 0.2. To work on the code itself,
+read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 
-| Phase | Status | What it gives you |
-|---|---|---|
-| 0–2 | Done | GGUF reading + block-aware dequantization |
-| 3 | Done | Architecture recognition (`describe`) |
-| 4 | Done | Headless single-step execution (`step`) |
-| 5 | Done | llama.cpp parity gate (`parity`) + breakpoints |
-| 6 | Done | 3D scene (spheres, arcs, token strip) with off-screen `render` |
-| 7 | Done | Interactive Qt shell (`ui`), inspector, fly-around viewport (`fly`) |
-| 8 | Done | Edit layer: exact overrides, lifetimes, ledger, visual badges |
-| 9 | Done | Checkpoints, branching, chain tamping, rules, probing + abliteration |
-| 10 | Done | Export (scripts, sidecar patches, intervention logs), safety, bake |
+| To... | Go to |
+|---|---|
+| install it and get a model | sections [2](#2-requirements) to [4](#4-getting-a-model) |
+| use the window | [5.10](#510-the-interactive-shell-tensortrace-ui) |
+| change what the model computes | [5.11](#511-editing-weights-and-activations-part-ii) |
+| remove a behavior from the weights | [5.14](#514-tensor-surgeon) |
+| look up a command | [5](#5-command-reference) |
+| use it from Python | [8](#8-python-api) |
 
 ---
 
@@ -34,8 +30,12 @@ activation/down, and the final logits). You can:
 - **step** through execution and watch the event log
 - **set breakpoints** on layer, tensor name, token position, or a numeric condition
 - **check parity** of your logits against llama.cpp's f32 computation
-- **render** the 3D scene off-screen — layer planes of colored spheres, a
-  residual-stream column, a token strip, and attention arcs — to PNG frames
+- **explore** the run in a window: a 3D scene to fly through and click on, and
+  tabs for vectors, words by layer, attention and word similarity
+- **record, replay and compare** runs, and trace what produced a prediction
+- **edit** neurons, channels, heads and weights, and save an edited model as a
+  new file
+- **render** the 3D scene to PNG frames without a display
 
 The tool is *intentionally slow*: it is built for seeing and understanding,
 not for generation throughput.
@@ -47,7 +47,7 @@ not for generation throughput.
 - Linux (developed on Ubuntu; macOS should work, Windows untested)
 - Python **3.12+**
 - ~2 GB RAM for a 0.6B model (quantized weights are decoded on demand)
-- Disk: the model file (~430 MB for Qwen3-0.6B Q4_K_M) plus dependencies
+- Disk: the model file (~400 MB for Qwen3-0.6B Q4_K_M) plus dependencies
 - Internet access once, to download the model
 
 Supported quantization formats: `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`,
@@ -66,8 +66,11 @@ source .venv/bin/activate
 # core: numpy + gguf-py
 pip install -e .
 
-# development + real-model tokenizer/parity (recommended)
-pip install -e ".[dev,tokenizer]"
+# the window, real models, and the tests (recommended)
+pip install -e ".[dev,viz,tokenizer]"
+
+# only to read edit scripts written in YAML
+pip install pyyaml
 
 # verify
 tensortrace version
@@ -82,25 +85,18 @@ to run the model for TensorTrace itself.
 
 ## 4. Getting a Model
 
-### 4.1 The checked-in `models--Qwen--Qwen3-0.6B` directory
-
-That directory is a Hugging Face cache layout. It contains the model's
-`config.json`, tokenizer files, and **git-lfs pointers** for the weights — the
-actual multi-hundred-MB weight blobs are not stored in git. To make it usable,
-download the GGUF quant of the same model:
+### 4.1 Qwen3-0.6B, used throughout this manual
 
 ```bash
 mkdir -p models
-python -c "
-from huggingface_hub import hf_hub_download
-print(hf_hub_download(
-    repo_id='unsloth/Qwen3-0.6B-GGUF',
-    filename='Qwen3-0.6B-Q4_K_M.gguf',
-    local_dir='models'))
-"
+curl -L -o models/Qwen3-0.6B-Q4_K_M.gguf \
+  https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf
 ```
 
-This produces `models/Qwen3-0.6B-Q4_K_M.gguf` (~430 MB; gitignored by default).
+The file is about 400 MB, and git ignores it.
+
+The `models--Qwen--Qwen3-0.6B` directory in the repository holds only the original
+model's small text files. TensorTrace does not use it.
 
 ### 4.2 Any other model
 
@@ -118,7 +114,7 @@ All commands are run with the venv active. `MODEL` below means a path to a
 
 ```bash
 tensortrace version
-# tensortrace 0.1.0.dev0
+# tensortrace 0.2.0
 ```
 
 ### 5.2 `tensortrace inspect MODEL`
@@ -133,15 +129,18 @@ tensortrace inspect models/Qwen3-0.6B-Q4_K_M.gguf | head -20
 file:      models/Qwen3-0.6B-Q4_K_M.gguf
 name:      Qwen3-0.6B
 arch:      qwen3
-tensors:   85
+version:   3
+tensors:   310
+
 metadata:
   general.architecture = 'qwen3'
   qwen3.context_length = 40960
   qwen3.embedding_length = 1024
   ...
 tensors:
-  token_embd.weight   shape=(151936, 1024)  type=Q6_K ...
-  blk.0.attn_q.weight shape=(2048, 1024)    type=Q4_K ...
+  output_norm.weight    shape=(1024,)          type=F32  elems=1024 ...
+  token_embd.weight     shape=(151936, 1024)   type=Q6_K elems=155582464 ...
+  blk.0.attn_k.weight   shape=(1024, 1024)     type=Q4_K elems=1048576 ...
 ```
 
 Use `--tensors N` to show only the first N tensors.
@@ -163,9 +162,12 @@ ffn:            3072 (gated)
 vocab:          151936
 context:        40960
 rope theta:     1000000.0
-norm eps:       1e-06
+norm eps:       9.999999974752427e-07
 tie embeddings: yes
-blk.0: attn_norm=..., q=..., k=..., v=..., o=..., ffn_norm=..., gate=..., up=..., down=...
+token embd:     token_embd.weight
+output norm:    output_norm.weight
+output:         <tied to token embd>
+blk.0: attn_norm=..., q=..., k=..., v=..., o=..., q_norm=..., k_norm=..., ffn_norm=..., gate=..., up=..., down=...
 ...
 ```
 
@@ -182,12 +184,14 @@ tensortrace dequant models/Qwen3-0.6B-Q4_K_M.gguf
 ```
 
 ```
-parity check against gguf-py oracle (Qwen3-0.6B-Q4_K_M.gguf, 85 tensors)
+parity check against gguf-py oracle (Qwen3-0.6B-Q4_K_M.gguf, 310 tensors)
   [ok] token_embd.weight   Q6_K  max|err| = 0.000e+00
   [ok] blk.0.attn_q.weight Q4_K  max|err| = 0.000e+00
   ...
-checked 85 tensors, 0 failures
+checked 197 tensors, 0 failures, 0 Q8_K tensors checked structurally (no gguf-py oracle)
 ```
+
+The other 113 tensors are stored in full precision and need no decoding.
 
 **Probe a value** with `--tensor` and `--index` (model path must come before
 `--index`, since the latter accepts multiple values):
@@ -258,11 +262,11 @@ tensortrace parity models/Qwen3-0.6B-Q4_K_M.gguf
 ```
 loading llama.cpp oracle (n_ctx=8192)...
 oracle loaded in 1.2s
-[ok] 'The meaning of life is' (6 tokens)
+[ok] 'The meaning of life is' (5 tokens)
     token 0: max|err|=8.63e-01 top-1=close-flip (llama margin 3.65e-01)
     token 1: max|err|=1.24e+00 top-1=match (llama margin 2.90e+00)
     ...
-5/5 prompts within tolerance 3.0 (top-1 flips counted only when the race margin exceeds it)
+5/5 prompts within tolerance 3.5 (top-1 flips counted only when the race margin exceeds it)
 ```
 
 Options: `--prompt` (repeatable), `--max-tokens N` (truncate prompts),
@@ -296,11 +300,15 @@ tensortrace render models/Qwen3-0.6B-Q4_K_M.gguf \
 ```
 
 ```
-frame    1: event   100 [tok 0] layer= 7 op=ATTN_SOFTMAX   -> frame_0001.png
-frame    2: event   200 [tok 0] layer=15 op=ATTN_SOFTMAX   -> frame_0002.png
 ...
-7 frames written to frames/
+frame   27: event  2200 [tok 5] layer=27 op=RESIDUAL_ADD   -> frame_0027.png
+frame   28: event  2202 [tok 5] layer=28 op=LOGITS         -> frame_0028.png
+
+28 frames written to frames/
 ```
+
+`--max-tokens` counts tokens generated *after* the prompt. A frame is also written
+at the end of every token.
 
 Each frame shows the scene:
 
@@ -329,7 +337,7 @@ subtracts, and gray marks strong channels carried up from the layer below. They
 cover the six strongest outputs of each step and three inputs for each, not
 every connection. Mixture-of-experts layers show attention lines only.
 
-Options: `--every N` (frame every N events), `--max-tokens N`, `--max-per-row N`
+Options: `--every N` (frame every N events), `--max-tokens N` (default 2), `--max-per-row N`
 (cap channel-row spheres), `--size WxH`, `--tokenizer`, `--out DIR`,
 `--no-hud` (disable the HUD overlay).
 Large channel rows are subsampled to `--max-per-row` spheres; every sphere
@@ -429,8 +437,8 @@ picker.enable()
 ```
 
 A click selects a sphere only if it lands on one (within 3 pixels, for spheres
-too small to hit), or an attention arc within 5 pixels. A click on empty space clears the selection, and dragging
-never changes it.
+too small to hit), or an attention arc within 5 pixels. A click on empty space
+clears the selection, and dragging never changes it.
 
 When you click a sphere, the selection panel shows the tensor name, its
 quantization type and block layout, its shape, the source index, and the
@@ -656,7 +664,11 @@ takes effect. Edit scripts name these targets `act.blk.N.ffn`,
 `act.blk.N.residual` and `act.blk.N.head`. Scripts that name a weight tensor
 (such as `blk.7.ffn_gate.weight`) still change those single weights.
 
-- **Step** — active through the next operation, then reverts automatically
+Every edit has a lifetime:
+
+- **Step** — active through the next operation, then reverts automatically. Known
+  problem: an edit made while paused at a norm lasts until the end of the layer, and
+  one made at an activation lasts one operation too long
 - **Token** — active for the rest of the current token's forward pass
 - **Session** — persists until Undo (Ctrl+Z) or Revert all
 
@@ -665,11 +677,6 @@ takes effect. Edit scripts name these targets `act.blk.N.ffn`,
 orange add), a translucent white *ghost* marks the original magnitude, the
 edited layer gets a faint blue tint plane, and the HUD status panel shows
 the active edit count.
-
-**Bake into block** is a stub in v0.1 (`edits/bake.py`): it reports
-`lossy=True, supported=False` and never writes. Single-element quantized
-edits retain `original_block` bytes for the exact-revert path planned in
-phase 10.
 
 ### 5.12 Probing, chains, rules, and abliteration (Part II)
 
@@ -723,16 +730,22 @@ Reproduce an experiment, or sweep by hand-editing values:
 
 ```bash
 tensortrace script apply MODEL session.json --prompt "..." --tokenizer llamacpp
-tensortrace script sidecar MODEL session.json sidecar-patch.json
+tensortrace script sidecar MODEL session.json --out sidecar-patch.json
 ```
 
-`sidecar` exports session-scoped weight edits as a GGUF-compatible patch
-file (original value, override, quantization metadata, block bytes) that
-llama.cpp-style tools can apply at load time with the same
-override-after-dequantize semantics.
+`script apply` runs the prompt without the edits, then generates from its end with
+and without them and shows the difference. The prompt itself is not re-read with the
+edits. YAML scripts need PyYAML (`pip install pyyaml`). The window cannot save a
+script yet; from Python, use `edits.script.save_script`.
+
+`sidecar` exports session-scoped weight edits as a JSON patch file
+(original value, override, quantization metadata, block bytes). The format is
+TensorTrace's own: `llama.cpp` cannot load it. To use edited weights in other
+tools, save a new model with the Tensor Surgeon (section 5.14).
 
 **Intervention logs** — the shell records every edit, chain application,
-replay, and diff into `tensortrace-interventions.json` on close (also
+replay, and diff into `tensortrace-interventions.json`, in the directory it was started from, on
+close (also
 usable headless via `analysis.InterventionLog`), consumable by analysis
 scripts.
 
@@ -740,10 +753,11 @@ scripts.
 (offending channels named) if an edit produces NaN/Inf instead of silently
 propagating it; `divergence_threshold=` on the stepper records residual-norm
 divergence per layer (`stepper.diverged_layers` /
-`stepper.divergence_events`; `tensortrace step` prints warnings). The GGUF
-file is opened read-only — every code path keeps that guarantee.
+`stepper.divergence_events`). This is available from Python only. The model file
+is opened read-only; saving an edited model always writes a different file.
 
-**Bake-into-block** (`edits/bake.py`) is now real for Q4_0/Q8_0: the block
+**Bake-into-block** (`edits/bake.py`) works for Q4_0 and Q8_0, from Python only
+(`PatchTable.put_baked(gguf, record)`): the block
 is re-quantized **in memory** and substituted at read time, so the edit
 participates in the block's scale arithmetic (neighbors re-quantize when
 the block scale moves). It is lossy and badged as such; the original block
@@ -788,6 +802,27 @@ prompts that you did not use. Mixture-of-experts models are not supported here y
 From Python: `analysis.surgeon` (`study`, `find_writers`, `try_out`),
 `edits.remove_direction`, `edits.scale_parts`, `gguf.export.export_model`.
 
+### 5.15 `tensortrace record MODEL --prompt TEXT --out FILE`
+
+Runs a prompt and saves the whole run as a `.ttrec` file, which the window's
+Recordings tab can open.
+
+| Flag | Meaning |
+|---|---|
+| `--max-new-tokens N` | also generate up to N tokens |
+| `--trace` | trace what produced each prediction, and save it with the run |
+| `--tokenizer` | `auto` (default), `llamacpp` or `char` |
+
+### 5.16 `tensortrace compare A B`
+
+Prints where two recordings differ: predictions, layers, heads and neurons. Both must
+come from the same model. Section 5.10 has an example.
+
+### 5.17 Where the other commands are described
+
+`ui` 5.10, `fly` 5.8, `probe` and `ablate` 5.12, `script` 5.13. Every command prints its
+options with `--help`, for example `tensortrace probe --help`.
+
 ---
 
 ## 6. Understanding the Event Stream
@@ -803,7 +838,7 @@ branch_id)` — the tool's equivalent of a program counter.
 
 Per token, a dense layer produces 13 events (2 norms, 5 attention ops,
 1 residual add, 4 FFN ops, 1 residual add) plus the global embed/logits
-events — a 28-layer model yields ~370 events per token. That is the
+events — a 28-layer model yields 367 events per token. That is the
 "deliberately slow" promise, made visible.
 
 ---
@@ -891,14 +926,16 @@ Key objects:
 
 ## 9. Performance Expectations
 
-This tool is **intentionally slow** (spec section 6). Rough figures on a
+This tool is **intentionally slow** ([README, section 6](README.md#6-performance-characteristics)). Rough figures on a
 0.6B Q4_K_M model:
 
 - `inspect` / `describe`: instant (metadata only)
-- `dequant` (full parity sweep): tens of seconds (it decodes every tensor)
-- `step` per token: seconds to tens of seconds (each weight matmul is
-  dequantized on demand in chunks, and ~370 events are produced per token)
-- `parity` per prompt: dominated by the same per-token stepping
+- `dequant` (every tensor): several seconds
+- `step`, `parity`, `record`: one to a few seconds per token (367 operations)
+- the window: slower while playing, because each step is drawn
+
+On a machine with many cores, try `OPENBLAS_NUM_THREADS=4`; the matrices are small
+enough that more threads can slow things down.
 
 Memory stays bounded: the KV cache is capped at 8192 positions by default
 (`ExecutionStepper(max_kv=...)`), and large matrices are read in chunks.
@@ -916,25 +953,21 @@ Memory stays bounded: the KV cache is capped at 8192 positions by default
 | `cannot execute architecture ...: head_dim unresolved` | The GGUF lacks attention metadata TensorTrace needs |
 | Non-finite values in a step | Weights or activations went NaN/Inf; execution halts with `NonFiniteValuesError` naming the offending channels — revert the edit that caused it (Part II §16) |
 | Very high memory use | Lower `max_kv` (default 8192) when constructing `ExecutionStepper` |
-| `Entry Not Found` when downloading | The HF filename is wrong; list the repo files first (`HfApi().list_repo_files(...)`) |
+| `Entry Not Found` when downloading | The file name is wrong; check the list of files on the model's Hugging Face page |
 | Q8_K tensors are "checked structurally" | gguf-py has no Q8_K oracle; TensorTrace verifies them against ggml's layout instead |
 
 ---
 
 ## 11. Development
 
-```bash
-pip install -e ".[dev]"
-pytest                 # all tests (data path, model resolution, stepper parity)
-pytest -q tests/test_dequant.py   # dequantization parity vs gguf-py
-pytest -q tests/test_stepper.py   # stepper vs independent reference implementation
-```
+Start with [docs/ONBOARDING.md](docs/ONBOARDING.md): how the code is organized, with
+diagrams, and where to make common changes.
 
-Layout (`src/tensortrace/`): `gguf/` (reader + dequantizers), `exec/`
-(architecture, ops, stepper, tokenizer, breakpoints), `edits/`, `scene/`,
-`ui/`, `analysis/`, `util/` (edit layer and scene stubs for later phases).
-See `ARCHITECTURE.md` Appendix A for the module plan and `IMPLEMENTATION-PLAN.md`
-for phase-by-phase status.
+```bash
+pip install -e ".[dev,viz,tokenizer]" pyyaml
+QT_QPA_PLATFORM=offscreen pytest -q      # all tests, without opening windows
+ruff check .
+```
 
 Test fixtures build synthetic GGUF models with gguf-py's writer
 (`tests/conftest.py`), so the suite runs with no model downloads.

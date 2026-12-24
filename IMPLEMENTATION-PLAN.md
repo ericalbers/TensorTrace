@@ -1,8 +1,11 @@
 # TensorTrace — Implementation Plan
 
 **Version:** 0.1
-**Status:** Design outline + build roadmap (living document)
+**Status:** Historical. All phases are done, and this plan is no longer updated.
 **Related docs:** [README.md](README.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md)
+
+> Some choices below were changed while building. For the code as it is, see
+> [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/ONBOARDING.md](docs/ONBOARDING.md).
 
 ---
 

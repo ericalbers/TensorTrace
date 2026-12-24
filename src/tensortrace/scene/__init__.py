@@ -1,14 +1,7 @@
-"""3D scene package (implementation phases 6, 8, 9).
+"""The 3-D scene (ARCHITECTURE.md Appendix A.1).
 
-Modules planned in ARCHITECTURE.md Appendix A.1:
-  scene_graph.py   spheres, arcs, layer planes                              (done)
-  render.py        PyVista rendering and camera                             (done)
-  picking.py       pickable objects -> selection events                     (done)
-  diff.py          diff view and branch comparison overlay (Part II §13)    (done)
-  hud.py           viewport HUD panels                                      (done)
-
-The scene consumes :class:`~tensortrace.exec.events.StepEvent` and never
-imports the executor.
+The scene consumes :class:`~tensortrace.exec.events.StepEvent` and never runs
+the model. Only ``render`` needs PyVista.
 """
 
 from .diff import BranchDiff, TokenDiff, compute_diff

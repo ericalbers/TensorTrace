@@ -1,0 +1,16 @@
+%% The Tensor Surgeon, from two sets of prompts to an edited model file.
+flowchart TD
+    a["prompts A<br/>behavior to keep"] --> run
+    b["prompts B<br/>behavior to remove"] --> run
+    run["run_group, once per set<br/>(BatchRunner: all prompts together, no events)"]
+    run -->|"stream, neurons and heads<br/>at each prompt's last token"| study["compare_groups<br/>Study: direction and gap per layer,<br/>suggested layer"]
+    study --> writers["find_writers<br/>heads and neurons that write<br/>the difference"]
+    study -->|"Study.removable: without<br/>what A's prompts share"| remove["remove_direction"]
+    writers --> scale["scale_parts"]
+    remove --> surgery["Surgery<br/>added to the PatchTable"]
+    scale --> surgery
+    surgery --> test["try_out<br/>same prompts, original and<br/>edited weights"]
+    test -->|"not good enough"| undo["undo_surgery"]
+    undo --> study
+    test -->|"good"| save["export_model<br/>new GGUF file, read back and checked"]
+    surgery --> runs["every run started afterwards"]

@@ -1,0 +1,17 @@
+%% Who uses a StepEvent, live or replayed. Replaying runs no model code.
+flowchart LR
+    stepper["ExecutionStepper"] --> tracer["FlowTracer<br/>adds the flow lines"]
+    tracer --> record["Recording.append"]
+    record -->|"live, or rebuild(index)<br/>from the timeline"| show["shell._show_event"]
+    file[(".ttrec file")] <-->|"save, load"| record
+
+    show --> graph3d["SceneGraph<br/>3-D scene"]
+    show --> passes["PassRecorder<br/>feeds the Inspector's trace"]
+    show --> hud["Hud"]
+    show --> pred["PredictionPanel"]
+    show --> strip["TokenStrip"]
+
+    record -->|"passes(position)"| views["Vectors and Attention tabs"]
+    record --> words["Words by layer tab<br/>(read_as_words)"]
+    record --> explain["Explainer<br/>prediction chain"]
+    record -->|"two of them"| diff["RecordingDiff"]

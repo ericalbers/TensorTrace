@@ -1,27 +1,33 @@
 # TensorTrace — A Single-Step Neural Activity Visualizer for Open-Weight LLMs
 
-**Version:** 0.2 — implemented end to end (executor, 3D scene, interactive
-shell, edit layer, probing/abliteration, export)
-**Format target:** GGUF v3 (quantized and full-precision tensors)
+**Version:** 0.2
+**Model format:** GGUF v3 (quantized and full-precision tensors)
 
-![TensorTrace flying through Qwen3-0.6B](docs/screenshot.png)
+![The 3-D view of Qwen3-0.6B](docs/screenshot.png)
 
-The scene above is real: the residual/head/FFN sphere rows, attention arcs,
-token strip, and HUD of a Qwen3-0.6B forward pass, rendered by
-`tensortrace render` — and flyable in a live window with
-`tensortrace fly MODEL --prompt "..."`.
+TensorTrace runs a language model one operation at a time and draws what happens as a 3-D
+scene you can fly through, click on and change. The picture above is a real forward pass of
+Qwen3-0.6B.
+
+```bash
+pip install -e ".[viz,tokenizer]"
+tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --tokenizer llamacpp
+```
+
+[MANUAL.md](MANUAL.md) explains how to install it and get a model.
 
 ---
 
-## About This Repository
+## Documentation
 
-The specification is split across three documents:
-
-- **[README.md](README.md)** (this file) — the core visualizer: overview, capabilities, user experience, supported models, performance characteristics, target audience, and limitations.
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — the technical architecture, plus Appendix A: a proposed Python module layout and class signatures for the patch table and stepper.
-- **[PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md)** — Part II: the edit layer — editing, persistence, the workflow, the edit ledger, chain tamping, visualization, export, safety, and limitations.
-- **[IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)** — the build plan: design outline, phased steps, testing strategy, risks, and milestones.
-- **[MANUAL.md](MANUAL.md)** — the user manual: installation, model setup, command reference, Python API, and troubleshooting.
+| Read | For |
+|---|---|
+| [MANUAL.md](MANUAL.md) | installing and using TensorTrace: the window, every command, the Python API |
+| [docs/ONBOARDING.md](docs/ONBOARDING.md) | working on the code: a guided tour with diagrams. **New engineers start here** |
+| [docs/diagrams/](docs/diagrams/) | the same diagrams as Mermaid files |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | the rules the design depends on, and the main types |
+| [PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md) | the design of the edit layer, and which parts of it are built |
+| [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) | the original build plan, kept for history |
 
 ---
 
@@ -54,11 +60,16 @@ The specification is split across three documents:
 
 ## 1. Overview
 
-**TensorTrace** is a Python-based interactive debugger for transformer language models that renders the internal computation of a forward pass as a navigable 3D scene. Instead of treating inference as a black box, TensorTrace exposes every token, every layer, and every weight as inspectable objects, allowing the user to single-step through the model exactly as one would step through code in a traditional debugger.
+TensorTrace is an interactive debugger for transformer language models, written in Python. It
+steps through a model the way a debugger steps through code: every token, layer, head, neuron
+and weight can be inspected, and changed, while the model is paused.
 
-The tool is **intentionally slow**. It is not optimized for throughput; it is optimized for *seeing*. Each forward step is decomposed into individual operations, and the resulting activations are surfaced visually before the next operation is allowed to proceed. The target user is a researcher, educator, or engineer who wants to build mechanistic intuition by watching a token's "path of neural activity" propagate through the network, one layer at a time.
+It is **intentionally slow**. It is built for *seeing*, not for generating text quickly. It is
+meant for researchers, teachers and engineers who want to understand what a model does with a
+token.
 
-TensorTrace loads GGUF files directly, supporting both quantized tensors (Q4_K, Q5_K, Q6_K, Q8_0, and related block formats) and full-precision tensors (F16, F32, BF16), and dequantizes only the slices needed for the current visualization step, keeping memory pressure bounded even for large models.
+It reads GGUF files directly and decodes only the weights each step needs, so memory use stays
+low.
 
 ---
 
@@ -66,7 +77,9 @@ TensorTrace loads GGUF files directly, supporting both quantized tensors (Q4_K, 
 
 ### 2.1 GGUF-First Model Loading
 
-TensorTrace reads GGUF v3 files natively and exposes the full tensor index, metadata, and quantization type of every weight. Quantized weights are dequantized on demand using block-aware decoders that match ggml's arithmetic, so the values rendered on screen are the values the model actually computes with — not approximations.
+TensorTrace reads GGUF v3 files and shows every tensor's shape, quantization type and raw
+block bytes. Quantized weights are decoded on demand. The decoders are checked bit for bit
+against gguf-py.
 
 | Quantization family | Block size (values) | Bytes per block | Dequantization path |
 |---|---|---|---|
@@ -77,45 +90,58 @@ TensorTrace reads GGUF v3 files natively and exposes the full tensor index, meta
 | Q8_K (activations) | 256 | 292 | f32 scale + int8 quants + bsums |
 | F16 / F32 / BF16 | — | full precision | direct tensor read |
 
-The loader distinguishes between *weight tensors* (which may be quantized) and *activation tensors* (which are usually full precision), and it surfaces the quantization type in the inspector panel whenever a tensor is selected. For models that use mixed quantization — for example, Q4_K attention projections with Q6_K feed-forward weights — TensorTrace dequantizes each tensor according to its own type, so the visualization remains faithful to the model's actual numerical behavior.
+Models that mix formats work: each tensor is decoded according to its own type.
 
 ### 2.2 Token-Level Single-Step Execution
 
-The execution model is a **coroutine-based stepper**. Given an input prompt, TensorTrace tokenizes the text and constructs a sequence of computational steps: embedding lookup, per-layer attention (Q/K/V projection, attention score computation, value aggregation, output projection), feed-forward projection, activation function, residual addition, and final logit projection.
+The model runs as a Python generator that stops after every operation: embedding lookup,
+normalization, attention (projections, scores, softmax, values, output), feed-forward
+projections, activation, residual additions and the final scores. You can:
 
-At each step the user can:
-
-- **Step Over** — execute the operation and advance to the next one, updating the 3D view.
-- **Step Into** — for operations that themselves consist of sub-operations (e.g., a quantized matmul), decompose the operation into its block-level or element-level execution and visualize the intermediate values.
-- **Step Out** — skip the remainder of the current layer and advance to the next layer, preserving the residual stream state.
-- **Continue** — run until the next breakpoint (set on a layer, a tensor, a token position, or a condition such as "attention weight > 0.3").
-
-Because the stepper yields control after every primitive operation, the user can observe *when* a particular weight becomes active, *how strongly* it fires, and *what value* it contributes to the residual stream, without needing to predefine hooks for every possible operation.
+- **Step Over** — run one operation.
+- **Step Into** — run one operation and show a matrix product in chunks of rows.
+- **Next Layer / Next Token** — run ahead without skipping anything in the display.
+- **Continue** — run to a breakpoint on a layer, tensor, token or condition, such as
+  `values.max() > 0.3`.
+- **Play** — step automatically at a chosen speed.
 
 ### 2.3 3D Sphere-Based Layer Visualization
 
-Each layer is rendered as a horizontal plane of spheres. A sphere's **color** encodes its activation magnitude (a diverging colormap: cool for near-zero or negative, warm for high positive), and its **size** encodes the L2 norm of the corresponding tensor slice when that slice is too large to display element-by-element. Overlayed text labels show the exact dequantized value for the currently selected sphere, and a side panel shows the full tensor metadata: shape, quantization type, block count, and the numerical range of the slice.
+Each layer is a horizontal plane of spheres, with the embedding at the bottom and the output
+at the top. A plane has a row for the attention heads, one for the residual stream and one for
+the feed-forward neurons.
 
-The layer planes are stacked vertically in execution order, with the embedding layer at the bottom and the output projection at the top. Attention heads within a layer are arranged as sub-rows, so the user can see at a glance which heads are active for the current token and which are quiescent.
+**Color** shows the value: dark is near zero, blue to cyan negative, red to yellow positive.
+**Size** follows magnitude. A long row is drawn with fewer spheres than channels; each sphere
+then shows the strongest channel of its group.
 
-Rendering is handled by **PyVista**, which wraps VTK and can comfortably render tens of thousands of spheres with native point picking and per-object color mapping. Because the tool is deliberately slow, the rendering budget is spent on clarity rather than frame rate: each step triggers a full redraw of the scene graph, and the camera automatically frames the active region of the network.
+**Flow lines** show the largest contributions between spheres: orange adds, blue subtracts.
 
 ### 2.4 Attention Trails
 
-When a token attends to earlier tokens in the sequence, TensorTrace draws **arcs** between the query token's position and the key positions it attends to. The arc opacity is proportional to the attention weight, and the arc is colored by the head that produced it. Trails persist across steps, so the user can see the *accumulated* attention pattern build up as the token moves through the layers, rather than only viewing a static heatmap.
-
-This is the visual equivalent of watching a call stack: the token "reaches back" to previous tokens, and the arcs show which earlier representations are being read and how strongly. Because the arcs are rendered in the same 3D scene as the layer spheres, the user can rotate the camera and see the attention geometry in relation to the layer structure.
+When a token reads earlier tokens, **arcs** join them. The color tells which head is reading
+and the brightness how strongly. Arcs of different heads fan out, so each has its own curve,
+and older ones fade.
 
 ### 2.5 Click-to-Inspect State
 
-Every sphere, arc, and label is a **pickable object**. Clicking a sphere opens an inspector panel showing:
+Click a sphere to see its value, what feeds it, what it feeds and the tensors behind it. Click
+an arc to see which token reads which, in which layer and head, and with what share of
+attention. Press **F** to fly to the object and show only what is connected to it.
 
-- The full tensor name and shape.
-- The quantization type and block layout (for quantized tensors).
-- The dequantized values for the selected slice, with a button to expand the raw block bytes for verification.
-- The gradient (if available) or the contribution of that slice to the current residual stream.
+### 2.6 Recording, Replay and Comparison
 
-Clicking an attention arc shows the query token, key token, head index, layer index, and the exact attention weight. This is the closest analogue to examining a variable in a debugger: the user points at the thing that fired, and the tool shows what it contains and why it fired.
+Every run is recorded and can be replayed without computing it again. Two recordings can be
+compared, to see where two prompts, or one prompt with and without an edit, part ways. A
+**prediction chain** follows the predicted word back through the heads and neurons that
+contributed most.
+
+### 2.7 Editing
+
+Any neuron, channel, head or weight can be set, scaled, zeroed or clamped, and a head can be
+kept from reading a token. Edits live in memory and can be undone. The **Tensor Surgeon** finds
+what separates two sets of prompts, removes it from the weights, and can save the result as a
+*new* GGUF file. The original file is never changed.
 
 ---
 
@@ -123,78 +149,77 @@ Clicking an attention arc shows the query token, key token, head index, layer in
 
 ### 3.1 Workflow
 
-1. **Load a model.** `tensortrace load path/to/model.gguf` opens a file browser or accepts a path. The tensor index is displayed, and the user selects the layers or tensors to include in the visual scene (the full model can be loaded, but rendering all layers at once may be deferred until the user zooms in).
-2. **Enter text.** The prompt is tokenized, and the token sequence is displayed as a horizontal strip at the bottom of the scene. Each token is a clickable object.
-3. **Step through execution.** The user steps over operations, stepping into quantized matmuls or attention score computations when finer granularity is needed.
-4. **Inspect.** Clicking a sphere, arc, or token updates the inspector panel. The panel is docked to the right of the 3D view and stays synchronized with the current execution step.
-5. **Set breakpoints.** The user can set a breakpoint on a layer, a tensor name pattern, a token position, or a numerical condition. Execution pauses at the breakpoint and the scene updates to show the state at that moment.
+1. **Open a model** with `tensortrace ui MODEL.gguf`.
+2. **Enter text** and press Tokenize. Each token appears as a clickable chip.
+3. **Step or play** through the run.
+4. **Inspect** by clicking spheres, arcs and chips.
+5. **Look back** with the timeline, or compare with another run.
+6. **Edit** something and run again to see what changes.
 
-### 3.2 Visual Design
+### 3.2 The Tabs
 
-- **Layer planes** are separated by a configurable vertical gap. A translucent residual-stream "column" connects corresponding positions across layers, so the user can trace a token's representation as it moves upward.
-- **Active tokens** are highlighted in the token strip; the currently executing operation is highlighted in the layer plane.
-- **Quantization metadata** is always visible for the selected tensor: a small badge shows `Q4_K`, `Q6_K`, `F16`, etc., and hovering over the badge shows the block layout.
-- **Attention arcs** fade with age: arcs from the current step are bright, and arcs from earlier steps become progressively more transparent, so the scene does not become visually saturated over long sequences.
+| Tab | Shows |
+|---|---|
+| Model | the 3-D scene |
+| Vectors | each token's hidden state as a path through the layers, or as arrows |
+| Words by layer | what the model would predict if it stopped at each layer |
+| Attention | every head's attention map |
+| Latent space | how a list of words is grouped, and how close two words are |
+| Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
+
+Most of this also works without a window, through the [command line](MANUAL.md#5-command-reference)
+and the [Python API](MANUAL.md#8-python-api).
 
 ---
 
-*Section 4 (Technical Architecture) lives in [ARCHITECTURE.md](ARCHITECTURE.md).*
+*Section 4 (Technical Architecture) is in [ARCHITECTURE.md](ARCHITECTURE.md).*
 
 ---
 
 ## 5. Supported Models and Formats
 
-TensorTrace is **architecture-agnostic at the tensor level**: it does not require a model-specific implementation to load and visualize tensors, because GGUF provides a uniform tensor index and naming convention. It does, however, need a small amount of architecture-specific knowledge to know which tensors correspond to attention Q/K/V projections, feed-forward weights, and layer norms, so that the scene can arrange them meaningfully.
+**Llama-family** and **Qwen2 / Qwen3** models can be run, including grouped-query attention and
+Mixtral-style and Qwen3 mixture-of-experts layers. Results are checked against `llama.cpp` with
+`tensortrace parity`; most testing has been on Qwen3-0.6B.
 
-The initial release targets the **Qwen family** (including Qwen3, Qwen3.5, and Qwen4-style architectures) and **Llama-family** models, with a generic fallback that displays tensors in declaration order when the architecture is not recognized. Qwen-specific support includes:
+`inspect` lists the tensors of any GGUF file whose formats are supported. `describe` lists
+tensors it does not recognize. Layers of other kinds, such as the linear-attention layers of
+hybrid models, are listed but cannot be run.
 
-- Correct handling of grouped-query attention (GQA) and multi-head attention layouts.
-- Recognition of MoE router tensors and expert weight naming patterns.
-- Support for hybrid layers (e.g., Gated DeltaNet layers in Qwen3.5/3.8, which use linear-attention state tensors alongside standard attention).
-
-The tool does **not** require the model to be runnable by `llama.cpp` or `transformers`; it reads the GGUF directly and executes the mathematical operations defined by the tensor names and shapes. This means it can visualize models that are not yet supported by mainstream inference engines, provided the GGUF contains the necessary tensors.
+Supported formats are those in [section 2.1](#21-gguf-first-model-loading). IQ, Q2_K and Q3_K
+are not supported.
 
 ---
 
 ## 6. Performance Characteristics
 
-TensorTrace is **intentionally not fast**. The design goal is inspectability, not throughput. The following design choices make the tool slow by construction:
+On Qwen3-0.6B a token is 367 operations and takes one to a few seconds without the window.
+Larger models take proportionally longer.
 
-- **Per-operation yielding.** The execution engine yields after every primitive operation, not after every layer. A single token's forward pass through a 40-layer model therefore produces hundreds of step events, each of which requires a scene update.
-- **On-demand dequantization.** Quantized tensors are dequantized only for the slice being visualized. This keeps memory usage low but adds latency to each step, because the dequantizer must decode the relevant blocks before the scene can render.
-- **Full redraws.** The 3D scene is redrawn after every step, including recomputation of sphere positions, colors, and labels. PyVista's rendering pipeline is used in a conservative mode that favors correctness over frame rate.
-- **Synchronous inspector updates.** The inspector panel is updated synchronously with each step, so the user always sees a consistent state. This prevents race conditions between the execution thread and the UI thread, at the cost of additional per-step latency.
+- **Weights are decoded for every use**, which keeps memory low and costs time.
+- **The model runs on its own thread**, so the window stays responsive. Long runs redraw in
+  batches; when playing, each step waits until the previous one is drawn.
+- Setting `OPENBLAS_NUM_THREADS=4` can help on machines with many cores.
 
-The result is a tool that may take **seconds or tens of seconds per token** on a large model, depending on the number of layers and the quantization format. This is acceptable — even desirable — for the intended use case: the user is not trying to generate text quickly; they are trying to *understand* what happens as a token moves through the network.
+The Latent space tab and the Tensor Surgeon use a faster path that runs many prompts at once.
 
 ---
 
 ## 7. Target Audience and Use Cases
 
-- **Mechanistic interpretability researchers** who want to inspect individual weights and activations without writing ad-hoc hooking code for every model. TensorTrace provides a uniform interface over GGUF tensors and a visual record of the execution path.
-- **Educators and students** who want to build intuition for how transformers process tokens. The single-step metaphor and 3D scene make the computation tangible in a way that static attention heatmaps do not.
-- **Engineers debugging unexpected model behavior** who need to see which layers or tensors deviate from expected activation patterns. The click-to-inspect feature and breakpoint system turn the model into a debuggable system rather than a black box.
-- **Model developers evaluating quantization** who want to compare the activation patterns of a quantized model against a full-precision reference. Because TensorTrace dequantizes on demand and displays the actual numerical values, the user can step through the same token in both models and compare sphere colors and inspector values side by side.
+- **Interpretability researchers** who want to look at weights and activations, trace a
+  prediction or test an intervention without writing hooks for each model.
+- **Teachers and students** who want to see how a transformer processes a token.
+- **Engineers** who need to find out which layer, head or neuron causes a behavior.
 
 ---
 
 ## 8. Limitations and Scope
 
-- **Speed.** The tool is deliberately slow and is not suitable for interactive text generation or production inference.
-- **Architecture coverage.** While the tensor loader is generic, the scene arrangement and operation semantics are architecture-aware. Unrecognized architectures fall back to a declaration-order display, which is less informative.
-- **MoE visualization.** Router logits and expert selections are surfaced as step events, but the full expert computation is not decomposed into per-expert sub-steps in the initial release; the user sees *which* experts fired and *their aggregate contribution*, not the internal computation of each expert.
+- **Speed.** Not suitable for ordinary text generation.
+- **MoE visualization.** You see which experts were chosen and their combined contribution, not
+  the computation inside each expert.
 - **MoE coverage.** Mixtral-style and Qwen3 MoE gating (softmax, top-k, renormalized) is implemented; Qwen3 MoE is checked against `llama.cpp` on a small random model, not yet on a released one. **Qwen2 MoE is not supported**: it adds a shared expert and does not renormalize, so TensorTrace refuses to run it. The Tensor Surgeon does not support any MoE model.
-- **GGUF only.** The initial release targets GGUF files. Support for other formats (safetensors, PyTorch checkpoints) is out of scope for the first version, because the GGUF block-quantization structure is central to the tool's dequantization-on-demand design.
-
----
-
-TensorTrace is the neural-network equivalent of a hardware single-step debugger: it does not make the model faster, it makes the model **visible**. By combining GGUF-native loading, block-aware dequantization, coroutine-level execution stepping, and 3D sphere-based rendering, it gives researchers and educators a way to watch a token's path through a transformer as a sequence of inspectable events — one layer, one weight, one attention arc at a time.
-
----
-
-## Where to Go Next
-
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — component architecture, the execution/visualization separation, and Appendix A with the proposed Python module layout and class signatures for the patch table and stepper.
-- **[PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md)** — the edit layer: modifying values at a breakpoint, patch-table semantics, the editing workflow, chain tamping, and reproducibility.
-- **[IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md)** — the design outline and step-by-step build plan for implementing TensorTrace in Python.
-- **[MANUAL.md](MANUAL.md)** — how to install, run, and use TensorTrace (commands, breakpoints, Python API, troubleshooting).
+- **GGUF only.** Safetensors and PyTorch checkpoints are not supported.
+- **Numbers differ slightly from `llama.cpp`** on quantized models, typically by 1–2 per score,
+  because `llama.cpp` also rounds activations ([manual, section 5.6](MANUAL.md#56-tensortrace-parity-model)).

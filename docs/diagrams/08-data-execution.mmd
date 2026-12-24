@@ -1,0 +1,109 @@
+%% Running a model: the stepper, its events, and what is kept of them.
+classDiagram
+    direction LR
+    class ExecutionStepper {
+        model: ModelDesc
+        patch_table: PatchTable
+        rule_engine: RuleEngine
+        run(prompt) events
+        start(prompt)
+        step_over() StepEvent
+        read(tensor, index) weights
+        write(tensor, values) activations
+        snapshot() Checkpoint
+        replay(checkpoint) events
+    }
+    class StepEvent {
+        <<dataclass>>
+        point: ExecPoint
+        tensor: str
+        values: array or None
+        attention_weights: heads x tokens, or None
+        router_logits: array or None
+        selected_experts: tuple
+        flow: tuple of FlowEdges
+    }
+    class ExecPoint {
+        <<frozen dataclass>>
+        layer: int, -1 is the embedding
+        op: OpType
+        token_pos: int
+        branch_id: str
+    }
+    class FlowEdges {
+        <<dataclass>>
+        stage: str
+        layer: int
+        src_kind: str
+        src_layer: int
+        dst_kind: str
+        src: indices
+        dst: indices
+        weight: contributions
+    }
+    class Recording {
+        model: dict with fingerprint
+        prompt: str
+        tokens: list of id and text
+        events: list of StepEvent
+        starts: first event of each token
+        top: predictions by token
+        explanations: dict by token
+        edits: labels
+        rebuild(index) events
+        passes(position) LayerPass by layer
+        save(path)
+        load(path)
+    }
+    class LayerPass {
+        <<dataclass>>
+        token_pos: int
+        attn_in: array
+        attention: heads x tokens
+        mixed: heads x head_dim
+        ffn_in: array
+        neurons: array
+        before: stream entering
+        mid: stream after attention
+        after: stream leaving
+    }
+    class Explanation {
+        <<dataclass>>
+        position: int
+        token_id: int
+        probability: float
+        parts: list of Part
+        chain: list of Part
+    }
+    class Part {
+        <<dataclass>>
+        kind: str
+        layer: int
+        index: int
+        token: int
+        amount: float
+        source: int
+    }
+    class Checkpoint {
+        <<dataclass>>
+        kv: K and V by layer
+        kv_len: int
+        logits: array
+        token_ids: list
+    }
+    class Branch {
+        <<dataclass>>
+        name: str
+        checkpoint: Checkpoint
+        patch_table: PatchTable
+        rules: RuleEngine
+    }
+    ExecutionStepper ..> StepEvent : yields
+    StepEvent *-- ExecPoint
+    StepEvent *-- "0..n" FlowEdges
+    Recording *-- "*" StepEvent
+    Recording ..> LayerPass : passes
+    Recording *-- "0..n" Explanation
+    Explanation *-- "*" Part
+    Branch --> Checkpoint
+    Checkpoint <.. ExecutionStepper : snapshot

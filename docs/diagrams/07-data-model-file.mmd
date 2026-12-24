@@ -1,0 +1,63 @@
+%% The model file and what TensorTrace learns from it.
+classDiagram
+    direction LR
+    class GGUFFile {
+        path: Path
+        tensor_infos: dict
+        architecture: str
+        get(key) metadata
+        tensor(name) Tensor
+        read_tensor_bytes(name)
+    }
+    class TensorInfo {
+        <<dataclass>>
+        name: str
+        shape: tuple
+        qtype: GGMLQuantizationType
+        n_elements: int
+        n_bytes: int
+        data_offset: int
+    }
+    class Tensor {
+        name: str
+        shape: tuple
+        qtype: GGMLQuantizationType
+        dequantize(index) float32 array
+    }
+    class ModelDesc {
+        <<dataclass>>
+        architecture: str
+        n_layers: int
+        n_heads: int
+        n_kv_heads: int
+        head_dim: int
+        hidden_dim: int
+        intermediate_dim: int
+        vocab_size: int
+        context_length: int
+        token_embd: tensor name
+        output: tensor name or None if tied
+        output_norm: tensor name
+        unrecognized: list
+        from_gguf(gguf)
+    }
+    class LayerRoles {
+        <<dataclass, values are tensor names>>
+        index: int
+        attn_norm: str
+        attn_q: str
+        attn_k: str
+        attn_v: str
+        attn_o: str
+        ffn_norm: str
+        ffn_gate: str
+        ffn_up: str
+        ffn_down: str
+        router: str
+        is_moe: bool
+    }
+    GGUFFile "1" *-- "*" TensorInfo : tensor_infos
+    GGUFFile ..> Tensor : creates
+    Tensor --> TensorInfo : describes
+    ModelDesc ..> GGUFFile : read from
+    ModelDesc "1" *-- "*" LayerRoles : layers

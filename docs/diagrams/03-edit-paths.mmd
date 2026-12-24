@@ -1,0 +1,27 @@
+%% The three places where an edit can change a computation.
+flowchart TB
+    subgraph read["Weights: ExecutionStepper.read(tensor, index)"]
+        direction TB
+        file[("GGUF file<br/>read-only")] --> deq["Tensor.dequantize(index)<br/>only the blocks needed"]
+        baked["baked blocks<br/>replace their bytes"] -.-> deq
+        deq --> surgery["surgeries, in order<br/>LowRank, ScaleColumns"]
+        surgery --> records["EditRecords on this tensor<br/>SET ZERO SCALE ADD CLAMP"]
+    end
+
+    subgraph mask["Attention: _attend(layer, scores)"]
+        direction TB
+        raw["scores"] --> hide["PatchTable.mask_attention<br/>masked entries become -inf"]
+        hide --> softmax["softmax"]
+    end
+
+    subgraph write["Activations: ExecutionStepper.write(name, values)"]
+        direction TB
+        value["computed values"] --> apply["PatchTable.apply_write<br/>SET ZERO SCALE ADD CLAMP FREEZE"]
+    end
+
+    records --> op["the operation"]
+    softmax --> op
+    op --> value
+    apply --> event["StepEvent is yielded"]
+    event --> after["_after_event:<br/>expire STEP and TOKEN edits,<br/>then RuleEngine may add records"]
+    after -.->|"seen by the next operation"| records

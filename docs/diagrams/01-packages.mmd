@@ -1,0 +1,28 @@
+%% Packages and what they import at run time. Arrows point at what is used.
+flowchart TD
+    cli["cli<br/>14 commands"]
+    ui["ui<br/>Qt window, tabs, worker thread"]
+    scene["scene<br/>spheres, arcs, camera, mouse"]
+    analysis["analysis<br/>compare, latent space, surgeon, probe"]
+    exec["exec<br/>stepper, events, recordings, tracing"]
+    edits["edits<br/>patch table, ledger, rules, surgery"]
+    gguf["gguf<br/>file reader, dequantizers, export"]
+    util["util<br/>NaN and divergence checks"]
+
+    cli --> ui
+    cli --> scene
+    cli --> analysis
+    cli --> exec
+    ui --> scene
+    ui --> analysis
+    ui --> exec
+    ui --> edits
+    scene --> exec
+    scene --> edits
+    analysis --> exec
+    analysis --> edits
+    exec --> edits
+    exec --> gguf
+    exec --> util
+    edits -->|"bake.py only"| gguf
+    edits -.->|"script.py, inside a function"| exec

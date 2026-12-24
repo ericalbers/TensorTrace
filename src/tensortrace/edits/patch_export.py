@@ -1,9 +1,8 @@
-"""GGUF-compatible sidecar patch export (Part II section 15).
+"""Sidecar patch export (Part II section 15).
 
 Session-scoped weight edits can be exported as a sidecar patch file that
-llama.cpp-style tools can apply at load time, so an edit discovered
-interactively in TensorTrace carries into production inference for
-validation.
+another tool could apply at load time. The format is TensorTrace's own; to
+use edited weights elsewhere, write a new model with ``gguf.export``.
 
 The patch is JSON and records, per edited element: the tensor, the
 full-rank index, the operation, the override value, the *original*

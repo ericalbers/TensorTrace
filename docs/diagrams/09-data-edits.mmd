@@ -1,0 +1,106 @@
+%% Edits: small records in one table that the stepper consults.
+classDiagram
+    direction LR
+    class PatchTable {
+        put(record)
+        remove(tensor, index)
+        expire(point)
+        apply(tensor, values, index)
+        apply_write(tensor, values, layer)
+        mask_attention(layer, scores)
+        add_surgery(surgery)
+        surgeries: tuple
+        surgeries_only() PatchTable
+        copy(replay_from) PatchTable
+    }
+    class EditRecord {
+        <<frozen dataclass>>
+        tensor: weight or activation name
+        index: ints and slices
+        op: EditOp
+        value: float or tuple
+        scope: EditScope
+        lifetime: Lifetime
+        label: str
+        created_at: ExecPoint
+        original_value: float
+    }
+    class EditOp {
+        <<enumeration>>
+        SET
+        ZERO
+        SCALE
+        ADD
+        CLAMP
+        MASK
+        FREEZE
+    }
+    class Lifetime {
+        <<enumeration>>
+        STEP
+        TOKEN
+        SESSION
+    }
+    class EditLedger {
+        table: PatchTable
+        commit(record)
+        undo()
+        redo()
+        revert_all()
+    }
+    class RuleEngine {
+        rules: list
+        check(event) records
+        reset()
+    }
+    class TampRule {
+        <<dataclass>>
+        condition: expression on an event
+        tensor: str
+        op: EditOp
+        value: float
+        lifetime: Lifetime
+        max_fires: int
+    }
+    class Chain {
+        <<dataclass>>
+        name: str
+        links: list
+    }
+    class ChainLink {
+        <<dataclass>>
+        tensor: str
+        index: tuple
+        op: EditOp
+        value: float
+        scope: EditScope
+    }
+    class Surgery {
+        <<frozen dataclass>>
+        label: str
+        changes: tuple
+    }
+    class LowRank {
+        <<frozen dataclass>>
+        tensor: str
+        left: rows x k
+        right: k x columns
+    }
+    class ScaleColumns {
+        <<frozen dataclass>>
+        tensor: str
+        start: int
+        stop: int
+        factor: float
+    }
+    EditLedger --> PatchTable : commits to
+    PatchTable o-- "0..n" EditRecord
+    PatchTable o-- "0..n" Surgery
+    EditRecord --> EditOp
+    EditRecord --> Lifetime
+    Surgery *-- LowRank
+    Surgery *-- ScaleColumns
+    RuleEngine o-- TampRule
+    TampRule ..> EditRecord : makes
+    Chain *-- ChainLink
+    ChainLink ..> EditRecord : apply_chain

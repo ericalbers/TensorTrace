@@ -1,0 +1,25 @@
+%% The shell's run, as seen by the step buttons.
+stateDiagram-v2
+    [*] --> NoRun
+    NoRun --> Tokenized: Tokenize
+    NoRun --> Advancing: Start, Play or a step button
+    Tokenized --> Advancing: Start, Play, a step button or a chip
+    Advancing --> Paused: idle (step done, breakpoint, or pause)
+    Paused --> Advancing: a step button, Play, or a later chip
+    Advancing --> Finished: stream_finished
+    Finished --> Advancing: Start (a new run)
+    Paused --> LookingBack: timeline, an earlier chip, Replay
+    Finished --> LookingBack: timeline, a chip, Replay
+    LookingBack --> Advancing: a step button or Play returns to the live run and moves on
+    LookingBack --> Finished: the same, if the run had ended
+    Paused --> Tokenized: Tokenize drops the run
+    Finished --> Tokenized: Tokenize drops the run
+
+    note right of Advancing
+        _pending > 0
+        The worker owns the stepper.
+    end note
+    note right of LookingBack
+        shown and _cursor pick the moment.
+        live still points at the run.
+    end note

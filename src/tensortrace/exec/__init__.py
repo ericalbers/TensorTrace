@@ -1,14 +1,6 @@
-"""Execution package (implementation phases 3-5, 9).
+"""Running a model one operation at a time, and recording and explaining the run.
 
-Modules planned in ARCHITECTURE.md Appendix A.1:
-  model.py        architecture recognition: Qwen, Llama, MoE, hybrid layers  (done)
-  stepper.py      ExecutionStepper — coroutine that yields StepEvent          (done)
-  events.py       StepEvent, OpType, ExecPoint                                 (done)
-  ops.py          primitive ops: matmul, attention, rmsnorm, softmax, ...      (done)
-  tokenizer.py    tokenizer interface + fallbacks                              (done)
-  breakpoints.py  BreakpointManager: layer / tensor / token / condition        (done)
-  checkpoint.py   Checkpoint snapshots for replay (Part II section 13)        (done)
-  branch.py       Branch: checkpoint + patch table + rules, replayable        (done)
+ARCHITECTURE.md Appendix A.1 lists the modules.
 """
 
 from . import breakpoints, branch, checkpoint, events, model, ops, stepper, tokenizer

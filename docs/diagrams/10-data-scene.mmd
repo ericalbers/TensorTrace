@@ -1,0 +1,91 @@
+%% The 3-D view: SceneGraph is plain data, SceneRenderer draws it with VTK.
+classDiagram
+    direction LR
+    class SceneGraph {
+        rows: SphereRow by kind and layer
+        arcs: list of Arc
+        flows: FlowEdges by layer and stage
+        chain: list
+        selected: kind, layer, index
+        selected_arc: Arc key
+        focus: ObjectTrace or None
+        active_layer: int
+        active_token: int
+        on_event(event)
+        hit_of(kind, layer, index) SphereHit
+        drawn_arcs(layer)
+        set_edits(records)
+        reset()
+    }
+    class SphereRow {
+        <<dataclass>>
+        kind: RowKind
+        layer: int
+        tensor: str
+        centers: n x 3
+        source_indices: channel shown by each sphere
+        values: n
+        radii: n
+        colors: n x RGBA
+        vmax: color scale
+        n_source: channels the row stands for
+        full: every channel's latest value
+    }
+    class RowKind {
+        <<enumeration>>
+        RESIDUAL
+        FFN
+        HEAD
+        TOKEN
+    }
+    class Arc {
+        <<dataclass>>
+        layer: int
+        head: int
+        key_token: the token read
+        query_token: the token reading
+        weight: share of attention
+        age: tokens since
+    }
+    class SphereHit {
+        <<dataclass>>
+        kind: RowKind
+        layer: int
+        tensor: str
+        index: tuple
+        value: float
+        point_id: sphere number
+    }
+    class SceneRenderer {
+        graph: SceneGraph
+        plotter: PyVista plotter
+        paused: bool
+        update()
+        view(name)
+        focus(hit, trace)
+        show_arc(arc)
+    }
+    class SpherePicker {
+        on_pick: callback
+        pick(x, y) SphereHit or Arc
+    }
+    class FlyControls {
+        speed: float
+        camera_pose()
+        glide_from(pose)
+    }
+    class Hud {
+        on_event(event)
+        set_picked(hit)
+        refresh()
+    }
+    SceneGraph *-- "*" SphereRow
+    SceneGraph *-- "0..n" Arc
+    SphereRow --> RowKind
+    SceneGraph ..> SphereHit : creates
+    SceneRenderer --> SceneGraph : draws
+    SceneRenderer *-- FlyControls
+    SceneRenderer *-- Hud
+    SpherePicker --> SceneRenderer
+    SpherePicker ..> SphereHit : reports
+    SpherePicker ..> Arc : reports

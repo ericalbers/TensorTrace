@@ -1,0 +1,36 @@
+%% One token through a dense model. Each box with a capital name is one StepEvent.
+%% Dashed arrows show where edits to activations apply (PatchTable).
+flowchart TD
+    token(["token id"]) --> embed["EMBED_LOOKUP<br/>layer -1"]
+    embed --> stream1(["residual stream x"])
+
+    subgraph layer["repeated for every layer: 13 events"]
+        direction TB
+        stream1 --> norm1["LAYERNORM"]
+        norm1 --> qkv["ATTN_QKV_PROJ"]
+        qkv --> pos["Q/K norm (Qwen3), RoPE,<br/>append K and V to the cache<br/>(no event)"]
+        pos --> scores["ATTN_SCORES"]
+        scores --> soft["ATTN_SOFTMAX<br/>attention per head and token"]
+        soft --> agg["ATTN_VALUE_AGG<br/>one vector per head"]
+        agg --> out["ATTN_OUT_PROJ"]
+        out --> add1["RESIDUAL_ADD<br/>x + attention"]
+        add1 --> norm2["LAYERNORM"]
+        norm2 --> gate["FFN_GATE"]
+        norm2 --> up["FFN_UP"]
+        gate --> act["ACTIVATION<br/>silu(gate) * up = the neurons"]
+        up --> act
+        act --> down["FFN_DOWN"]
+        down --> add2["RESIDUAL_ADD<br/>x + feed-forward"]
+        stream1 -->|"skip"| add1
+        add1 -->|"skip"| add2
+    end
+
+    add2 --> norm3["LAYERNORM<br/>layer n_layers"]
+    norm3 --> logits["LOGITS<br/>a score for every word"]
+    logits --> next(["likeliest token, when generating"])
+
+    mask["act.blk.N.attention<br/>MASK"] -.-> soft
+    head["act.blk.N.head"] -.-> agg
+    ffn["act.blk.N.ffn"] -.-> act
+    res1["residual"] -.-> add1
+    res2["residual, then<br/>act.blk.N.residual"] -.-> add2

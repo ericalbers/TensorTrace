@@ -96,11 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--tokenizer", choices=("char", "llamacpp"), default="char",
                           help="tokenizer: 'char' fallback (synthetic models) or 'llamacpp'")
     p_render.add_argument("--max-tokens", type=int, default=2, metavar="N",
-                          help="stop after N tokens (0 = prompt only)")
+                          help="generate up to N tokens after the prompt (0 = prompt only)")
     p_render.add_argument("--every", type=int, default=25, metavar="N",
                           help="write a frame every N step events")
     p_render.add_argument("--out", default="frames", metavar="DIR",
-                          help="output directory for frame_%04d.png files")
+                          help="output directory for frame_%%04d.png files")
     p_render.add_argument("--max-per-row", type=int, default=512, metavar="N",
                           help="cap on spheres per channel row")
     p_render.add_argument("--size", default="1600x1000", metavar="WxH",

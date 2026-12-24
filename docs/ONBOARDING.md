@@ -1,0 +1,845 @@
+# TensorTrace for New Engineers
+
+This is the place to start if you are going to change the code. It explains how the program
+is put together, in the order you will need it. For using the program, read
+[MANUAL.md](../MANUAL.md); for the rules the design depends on, [ARCHITECTURE.md](../ARCHITECTURE.md).
+
+1. [Get it running](#1-get-it-running)
+2. [Five ideas that explain most of the code](#2-five-ideas-that-explain-most-of-the-code)
+3. [The packages](#3-the-packages)
+4. [One token through the model](#4-one-token-through-the-model)
+5. [How edits take effect](#5-how-edits-take-effect)
+6. [What happens when you press Step](#6-what-happens-when-you-press-step)
+7. [The data structures](#7-the-data-structures)
+8. [The Tensor Surgeon](#8-the-tensor-surgeon)
+9. [Where to make common changes](#9-where-to-make-common-changes)
+10. [Testing](#10-testing)
+11. [Known gaps](#11-known-gaps)
+12. [Words used here](#12-words-used-here)
+
+---
+
+## 1. Get it running
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,viz,tokenizer]" pyyaml
+QT_QPA_PLATFORM=offscreen pytest -q      # needs no model file; opens no windows
+```
+
+To see the program work, download a model ([MANUAL.md, section 4](../MANUAL.md#4-getting-a-model)) and run:
+
+```bash
+tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --tokenizer llamacpp
+```
+
+Press **Next Token** (F8) a few times, click a bright sphere, then press **F**. That exercises
+most of what is described below.
+
+## 2. Five ideas that explain most of the code
+
+1. **The model runs one operation at a time.** `ExecutionStepper` is a Python generator. It
+   yields a `StepEvent` after every operation and does nothing until asked for the next one.
+2. **Everything on screen comes from `StepEvent`s.** The scene, the recordings and the panels
+   never look inside the stepper. This is why a saved recording can be replayed without running
+   the model.
+3. **Weights are read through `ExecutionStepper.read()`** and changed activations go through
+   `write()`. Edits are applied there, so no operation needs to know that edits exist.
+4. **The model file is never changed.** Edits live in a `PatchTable` in memory. Saving an edited
+   model writes a new file.
+5. **The model runs on a worker thread, the window on the main thread.** They talk only through
+   Qt signals.
+
+## 3. The packages
+
+```mermaid
+%% Packages and what they import at run time. Arrows point at what is used.
+flowchart TD
+    cli["cli<br/>14 commands"]
+    ui["ui<br/>Qt window, tabs, worker thread"]
+    scene["scene<br/>spheres, arcs, camera, mouse"]
+    analysis["analysis<br/>compare, latent space, surgeon, probe"]
+    exec["exec<br/>stepper, events, recordings, tracing"]
+    edits["edits<br/>patch table, ledger, rules, surgery"]
+    gguf["gguf<br/>file reader, dequantizers, export"]
+    util["util<br/>NaN and divergence checks"]
+
+    cli --> ui
+    cli --> scene
+    cli --> analysis
+    cli --> exec
+    ui --> scene
+    ui --> analysis
+    ui --> exec
+    ui --> edits
+    scene --> exec
+    scene --> edits
+    analysis --> exec
+    analysis --> edits
+    exec --> edits
+    exec --> gguf
+    exec --> util
+    edits -->|"bake.py only"| gguf
+    edits -.->|"script.py, inside a function"| exec
+```
+
+Source: [01-packages.mmd](diagrams/01-packages.mmd)
+
+`exec`, `edits`, `gguf` and `analysis` never import Qt or PyVista, so they work in scripts and
+tests without a display. `edits` needs one type from `exec` to read edit scripts and imports it
+inside the function, to avoid a circular import.
+
+| To find... | Look in |
+|---|---|
+| the model's math | `exec/stepper.py` (order of operations), `exec/ops.py` (the formulas) |
+| how tensor names become roles | `exec/model.py` |
+| how quantized blocks are decoded | `gguf/dequant.py`, `gguf/tensors.py` |
+| recordings and the `.ttrec` format | `exec/recording.py` |
+| why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
+| fast runs of many prompts | `exec/batch.py` |
+| what an edit does | `edits/patch_table.py`, `edits/surgery.py` |
+| where spheres and arcs go | `scene/scene_graph.py`; drawing them is `scene/render.py` |
+| mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
+| the window, buttons and threads | `ui/shell.py` |
+| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/surgeon.py` |
+| the command line | `cli.py` |
+
+## 4. One token through the model
+
+Boxes with names in capitals are the events, in order. Dashed arrows show where edits to
+activations apply.
+
+```mermaid
+%% One token through a dense model. Each box with a capital name is one StepEvent.
+%% Dashed arrows show where edits to activations apply (PatchTable).
+flowchart TD
+    token(["token id"]) --> embed["EMBED_LOOKUP<br/>layer -1"]
+    embed --> stream1(["residual stream x"])
+
+    subgraph layer["repeated for every layer: 13 events"]
+        direction TB
+        stream1 --> norm1["LAYERNORM"]
+        norm1 --> qkv["ATTN_QKV_PROJ"]
+        qkv --> pos["Q/K norm (Qwen3), RoPE,<br/>append K and V to the cache<br/>(no event)"]
+        pos --> scores["ATTN_SCORES"]
+        scores --> soft["ATTN_SOFTMAX<br/>attention per head and token"]
+        soft --> agg["ATTN_VALUE_AGG<br/>one vector per head"]
+        agg --> out["ATTN_OUT_PROJ"]
+        out --> add1["RESIDUAL_ADD<br/>x + attention"]
+        add1 --> norm2["LAYERNORM"]
+        norm2 --> gate["FFN_GATE"]
+        norm2 --> up["FFN_UP"]
+        gate --> act["ACTIVATION<br/>silu(gate) * up = the neurons"]
+        up --> act
+        act --> down["FFN_DOWN"]
+        down --> add2["RESIDUAL_ADD<br/>x + feed-forward"]
+        stream1 -->|"skip"| add1
+        add1 -->|"skip"| add2
+    end
+
+    add2 --> norm3["LAYERNORM<br/>layer n_layers"]
+    norm3 --> logits["LOGITS<br/>a score for every word"]
+    logits --> next(["likeliest token, when generating"])
+
+    mask["act.blk.N.attention<br/>MASK"] -.-> soft
+    head["act.blk.N.head"] -.-> agg
+    ffn["act.blk.N.ffn"] -.-> act
+    res1["residual"] -.-> add1
+    res2["residual, then<br/>act.blk.N.residual"] -.-> add2
+```
+
+Source: [02-forward-pass.mmd](diagrams/02-forward-pass.mmd)
+
+A dense layer gives 13 events. Add the embedding, the final norm and the logits, and
+Qwen3-0.6B, with 28 layers, gives 367 events per token.
+
+Things that surprise people:
+
+- `layer` is -1 for the embedding and `n_layers` for the final norm and logits.
+- One token is processed at a time, prompt tokens included. Earlier tokens are only present as
+  keys and values in the cache.
+- There are two `RESIDUAL_ADD` events per layer. The second one is the state that leaves it.
+- Qwen models rotate positions with a different pairing (`neox`) from Llama, and Qwen3 also
+  normalizes queries and keys per head. Getting either wrong still produces fluent-looking
+  numbers, so check with `tensortrace parity`.
+- Mixture-of-experts layers have a `ROUTER` event first and report all chosen experts together.
+
+## 5. How edits take effect
+
+```mermaid
+%% The three places where an edit can change a computation.
+flowchart TB
+    subgraph read["Weights: ExecutionStepper.read(tensor, index)"]
+        direction TB
+        file[("GGUF file<br/>read-only")] --> deq["Tensor.dequantize(index)<br/>only the blocks needed"]
+        baked["baked blocks<br/>replace their bytes"] -.-> deq
+        deq --> surgery["surgeries, in order<br/>LowRank, ScaleColumns"]
+        surgery --> records["EditRecords on this tensor<br/>SET ZERO SCALE ADD CLAMP"]
+    end
+
+    subgraph mask["Attention: _attend(layer, scores)"]
+        direction TB
+        raw["scores"] --> hide["PatchTable.mask_attention<br/>masked entries become -inf"]
+        hide --> softmax["softmax"]
+    end
+
+    subgraph write["Activations: ExecutionStepper.write(name, values)"]
+        direction TB
+        value["computed values"] --> apply["PatchTable.apply_write<br/>SET ZERO SCALE ADD CLAMP FREEZE"]
+    end
+
+    records --> op["the operation"]
+    softmax --> op
+    op --> value
+    apply --> event["StepEvent is yielded"]
+    event --> after["_after_event:<br/>expire STEP and TOKEN edits,<br/>then RuleEngine may add records"]
+    after -.->|"seen by the next operation"| records
+```
+
+Source: [03-edit-paths.mmd](diagrams/03-edit-paths.mmd)
+
+Activations have names of their own:
+
+| Name | What it is |
+|---|---|
+| `act.blk.N.attention` | attention scores of layer N, by head and token; only `MASK` works here, and only here |
+| `act.blk.N.head` | each head's output in layer N |
+| `act.blk.N.ffn` | the neurons of layer N |
+| `act.blk.N.residual` | the stream leaving layer N |
+| `residual` | the stream at every write, in every layer (used by `FREEZE` and by ablation) |
+
+Two edits at the same place do not add up: the newer one replaces the older. Surgeries are
+different. They change whole matrices, they do add up, and edit records apply on top of them.
+
+`exec/batch.py` has its own, faster version of the forward pass. It honors surgeries and weight
+edits but **ignores edits to activations**. If you change the math in `stepper.py`, change it
+there too; `tests/test_surgeon.py` compares the two.
+
+## 6. What happens when you press Step
+
+```mermaid
+%% What happens between pressing Step Over and seeing the result.
+sequenceDiagram
+    actor User
+    box UI thread
+        participant Shell as TensorTraceShell
+        participant Scene as SceneGraph + SceneRenderer
+    end
+    box Worker thread
+        participant Ctl as ExecutionController
+        participant Step as ExecutionStepper
+    end
+
+    User->>Shell: F10 (Step Over)
+    Shell->>Shell: _request: go to the live run, _pending += 1
+    Shell-)Ctl: command signal ("step_over", None)
+    Ctl->>Step: step_over()
+    Step->>Step: resume the generator for one operation
+    Step-->>Ctl: StepEvent
+    Ctl->>Ctl: check breakpoints, FlowTracer.trace(event)
+    Ctl-)Shell: event_ready(event)
+    Ctl-)Shell: idle(reason)
+    Shell->>Shell: live.append(event)
+    Shell->>Scene: graph.on_event(event)
+    Note over Shell: _on_idle: _pending -= 1, redraw now
+    Shell->>Scene: renderer.update()
+    Scene-->>User: new picture
+    Note over Shell,Ctl: Play asks for the next step only here, after drawing
+```
+
+Source: [04-one-step.mmd](diagrams/04-one-step.mmd)
+
+Rules that keep this working:
+
+- Only the worker advances the stepper. The window may call `stepper.read()` to look at weights.
+  `PatchTable` has a lock, because the window changes it while the worker reads it.
+- Every advancing command ends with exactly one `idle` signal. `_pending` counts them; if one
+  went missing, the buttons would stop responding.
+- Long runs send events faster than the scene can draw. A 30 ms timer draws the latest state;
+  every event still reaches the scene graph and the recording.
+- Long analysis goes through `shell.run_job(title, work, done)`: `work(progress, stop)` runs on
+  the worker, `done(result, error)` in the window. Only one job runs at a time, and none starts
+  while the model is being advanced.
+
+An event goes to these places. Replaying a recording enters the same path at `_show_event`:
+
+```mermaid
+%% Who uses a StepEvent, live or replayed. Replaying runs no model code.
+flowchart LR
+    stepper["ExecutionStepper"] --> tracer["FlowTracer<br/>adds the flow lines"]
+    tracer --> record["Recording.append"]
+    record -->|"live, or rebuild(index)<br/>from the timeline"| show["shell._show_event"]
+    file[(".ttrec file")] <-->|"save, load"| record
+
+    show --> graph3d["SceneGraph<br/>3-D scene"]
+    show --> passes["PassRecorder<br/>feeds the Inspector's trace"]
+    show --> hud["Hud"]
+    show --> pred["PredictionPanel"]
+    show --> strip["TokenStrip"]
+
+    record -->|"passes(position)"| views["Vectors and Attention tabs"]
+    record --> words["Words by layer tab<br/>(read_as_words)"]
+    record --> explain["Explainer<br/>prediction chain"]
+    record -->|"two of them"| diff["RecordingDiff"]
+```
+
+Source: [05-event-consumers.mmd](diagrams/05-event-consumers.mmd)
+
+The step buttons depend on the state of the run:
+
+```mermaid
+%% The shell's run, as seen by the step buttons.
+stateDiagram-v2
+    [*] --> NoRun
+    NoRun --> Tokenized: Tokenize
+    NoRun --> Advancing: Start, Play or a step button
+    Tokenized --> Advancing: Start, Play, a step button or a chip
+    Advancing --> Paused: idle (step done, breakpoint, or pause)
+    Paused --> Advancing: a step button, Play, or a later chip
+    Advancing --> Finished: stream_finished
+    Finished --> Advancing: Start (a new run)
+    Paused --> LookingBack: timeline, an earlier chip, Replay
+    Finished --> LookingBack: timeline, a chip, Replay
+    LookingBack --> Advancing: a step button or Play returns to the live run and moves on
+    LookingBack --> Finished: the same, if the run had ended
+    Paused --> Tokenized: Tokenize drops the run
+    Finished --> Tokenized: Tokenize drops the run
+
+    note right of Advancing
+        _pending > 0
+        The worker owns the stepper.
+    end note
+    note right of LookingBack
+        shown and _cursor pick the moment.
+        live still points at the run.
+    end note
+```
+
+Source: [06-run-states.mmd](diagrams/06-run-states.mmd)
+
+`live` is the run being computed, `shown` is the recording on screen and `_cursor` the event it
+has reached. They differ while you look back or have opened another recording. A run can keep
+advancing while you look at an earlier moment.
+
+## 7. The data structures
+
+Not every field is shown, only those you will meet first. Notes such as "heads x tokens" give
+an array's shape.
+
+### The model file
+
+`ModelDesc` holds tensor *names*, not data. Ask the stepper's `read()` for values.
+
+```mermaid
+%% The model file and what TensorTrace learns from it.
+classDiagram
+    direction LR
+    class GGUFFile {
+        path: Path
+        tensor_infos: dict
+        architecture: str
+        get(key) metadata
+        tensor(name) Tensor
+        read_tensor_bytes(name)
+    }
+    class TensorInfo {
+        <<dataclass>>
+        name: str
+        shape: tuple
+        qtype: GGMLQuantizationType
+        n_elements: int
+        n_bytes: int
+        data_offset: int
+    }
+    class Tensor {
+        name: str
+        shape: tuple
+        qtype: GGMLQuantizationType
+        dequantize(index) float32 array
+    }
+    class ModelDesc {
+        <<dataclass>>
+        architecture: str
+        n_layers: int
+        n_heads: int
+        n_kv_heads: int
+        head_dim: int
+        hidden_dim: int
+        intermediate_dim: int
+        vocab_size: int
+        context_length: int
+        token_embd: tensor name
+        output: tensor name or None if tied
+        output_norm: tensor name
+        unrecognized: list
+        from_gguf(gguf)
+    }
+    class LayerRoles {
+        <<dataclass, values are tensor names>>
+        index: int
+        attn_norm: str
+        attn_q: str
+        attn_k: str
+        attn_v: str
+        attn_o: str
+        ffn_norm: str
+        ffn_gate: str
+        ffn_up: str
+        ffn_down: str
+        router: str
+        is_moe: bool
+    }
+    GGUFFile "1" *-- "*" TensorInfo : tensor_infos
+    GGUFFile ..> Tensor : creates
+    Tensor --> TensorInfo : describes
+    ModelDesc ..> GGUFFile : read from
+    ModelDesc "1" *-- "*" LayerRoles : layers
+```
+
+Source: [07-data-model-file.mmd](diagrams/07-data-model-file.mmd)
+
+### Running and recording
+
+```mermaid
+%% Running a model: the stepper, its events, and what is kept of them.
+classDiagram
+    direction LR
+    class ExecutionStepper {
+        model: ModelDesc
+        patch_table: PatchTable
+        rule_engine: RuleEngine
+        run(prompt) events
+        start(prompt)
+        step_over() StepEvent
+        read(tensor, index) weights
+        write(tensor, values) activations
+        snapshot() Checkpoint
+        replay(checkpoint) events
+    }
+    class StepEvent {
+        <<dataclass>>
+        point: ExecPoint
+        tensor: str
+        values: array or None
+        attention_weights: heads x tokens, or None
+        router_logits: array or None
+        selected_experts: tuple
+        flow: tuple of FlowEdges
+    }
+    class ExecPoint {
+        <<frozen dataclass>>
+        layer: int, -1 is the embedding
+        op: OpType
+        token_pos: int
+        branch_id: str
+    }
+    class FlowEdges {
+        <<dataclass>>
+        stage: str
+        layer: int
+        src_kind: str
+        src_layer: int
+        dst_kind: str
+        src: indices
+        dst: indices
+        weight: contributions
+    }
+    class Recording {
+        model: dict with fingerprint
+        prompt: str
+        tokens: list of id and text
+        events: list of StepEvent
+        starts: first event of each token
+        top: predictions by token
+        explanations: dict by token
+        edits: labels
+        rebuild(index) events
+        passes(position) LayerPass by layer
+        save(path)
+        load(path)
+    }
+    class LayerPass {
+        <<dataclass>>
+        token_pos: int
+        attn_in: array
+        attention: heads x tokens
+        mixed: heads x head_dim
+        ffn_in: array
+        neurons: array
+        before: stream entering
+        mid: stream after attention
+        after: stream leaving
+    }
+    class Explanation {
+        <<dataclass>>
+        position: int
+        token_id: int
+        probability: float
+        parts: list of Part
+        chain: list of Part
+    }
+    class Part {
+        <<dataclass>>
+        kind: str
+        layer: int
+        index: int
+        token: int
+        amount: float
+        source: int
+    }
+    class Checkpoint {
+        <<dataclass>>
+        kv: K and V by layer
+        kv_len: int
+        logits: array
+        token_ids: list
+    }
+    class Branch {
+        <<dataclass>>
+        name: str
+        checkpoint: Checkpoint
+        patch_table: PatchTable
+        rules: RuleEngine
+    }
+    ExecutionStepper ..> StepEvent : yields
+    StepEvent *-- ExecPoint
+    StepEvent *-- "0..n" FlowEdges
+    Recording *-- "*" StepEvent
+    Recording ..> LayerPass : passes
+    Recording *-- "0..n" Explanation
+    Explanation *-- "*" Part
+    Branch --> Checkpoint
+    Checkpoint <.. ExecutionStepper : snapshot
+```
+
+Source: [08-data-execution.mmd](diagrams/08-data-execution.mmd)
+
+`Recording.passes(position)` turns a token's events back into one `LayerPass` per layer. Most
+analysis starts there. `Recording.model` has a fingerprint, so that recordings from different
+models are not compared by mistake.
+
+A `Checkpoint` holds finished tokens only. Taken in the middle of a token, a replay continues
+after the last finished one.
+
+### Edits
+
+```mermaid
+%% Edits: small records in one table that the stepper consults.
+classDiagram
+    direction LR
+    class PatchTable {
+        put(record)
+        remove(tensor, index)
+        expire(point)
+        apply(tensor, values, index)
+        apply_write(tensor, values, layer)
+        mask_attention(layer, scores)
+        add_surgery(surgery)
+        surgeries: tuple
+        surgeries_only() PatchTable
+        copy(replay_from) PatchTable
+    }
+    class EditRecord {
+        <<frozen dataclass>>
+        tensor: weight or activation name
+        index: ints and slices
+        op: EditOp
+        value: float or tuple
+        scope: EditScope
+        lifetime: Lifetime
+        label: str
+        created_at: ExecPoint
+        original_value: float
+    }
+    class EditOp {
+        <<enumeration>>
+        SET
+        ZERO
+        SCALE
+        ADD
+        CLAMP
+        MASK
+        FREEZE
+    }
+    class Lifetime {
+        <<enumeration>>
+        STEP
+        TOKEN
+        SESSION
+    }
+    class EditLedger {
+        table: PatchTable
+        commit(record)
+        undo()
+        redo()
+        revert_all()
+    }
+    class RuleEngine {
+        rules: list
+        check(event) records
+        reset()
+    }
+    class TampRule {
+        <<dataclass>>
+        condition: expression on an event
+        tensor: str
+        op: EditOp
+        value: float
+        lifetime: Lifetime
+        max_fires: int
+    }
+    class Chain {
+        <<dataclass>>
+        name: str
+        links: list
+    }
+    class ChainLink {
+        <<dataclass>>
+        tensor: str
+        index: tuple
+        op: EditOp
+        value: float
+        scope: EditScope
+    }
+    class Surgery {
+        <<frozen dataclass>>
+        label: str
+        changes: tuple
+    }
+    class LowRank {
+        <<frozen dataclass>>
+        tensor: str
+        left: rows x k
+        right: k x columns
+    }
+    class ScaleColumns {
+        <<frozen dataclass>>
+        tensor: str
+        start: int
+        stop: int
+        factor: float
+    }
+    EditLedger --> PatchTable : commits to
+    PatchTable o-- "0..n" EditRecord
+    PatchTable o-- "0..n" Surgery
+    EditRecord --> EditOp
+    EditRecord --> Lifetime
+    Surgery *-- LowRank
+    Surgery *-- ScaleColumns
+    RuleEngine o-- TampRule
+    TampRule ..> EditRecord : makes
+    Chain *-- ChainLink
+    ChainLink ..> EditRecord : apply_chain
+```
+
+Source: [09-data-edits.mmd](diagrams/09-data-edits.mmd)
+
+`EditLedger` provides undo for edit records. Surgeries have their own undo, in the Tensor Surgeon.
+
+### The 3-D scene
+
+```mermaid
+%% The 3-D view: SceneGraph is plain data, SceneRenderer draws it with VTK.
+classDiagram
+    direction LR
+    class SceneGraph {
+        rows: SphereRow by kind and layer
+        arcs: list of Arc
+        flows: FlowEdges by layer and stage
+        chain: list
+        selected: kind, layer, index
+        selected_arc: Arc key
+        focus: ObjectTrace or None
+        active_layer: int
+        active_token: int
+        on_event(event)
+        hit_of(kind, layer, index) SphereHit
+        drawn_arcs(layer)
+        set_edits(records)
+        reset()
+    }
+    class SphereRow {
+        <<dataclass>>
+        kind: RowKind
+        layer: int
+        tensor: str
+        centers: n x 3
+        source_indices: channel shown by each sphere
+        values: n
+        radii: n
+        colors: n x RGBA
+        vmax: color scale
+        n_source: channels the row stands for
+        full: every channel's latest value
+    }
+    class RowKind {
+        <<enumeration>>
+        RESIDUAL
+        FFN
+        HEAD
+        TOKEN
+    }
+    class Arc {
+        <<dataclass>>
+        layer: int
+        head: int
+        key_token: the token read
+        query_token: the token reading
+        weight: share of attention
+        age: tokens since
+    }
+    class SphereHit {
+        <<dataclass>>
+        kind: RowKind
+        layer: int
+        tensor: str
+        index: tuple
+        value: float
+        point_id: sphere number
+    }
+    class SceneRenderer {
+        graph: SceneGraph
+        plotter: PyVista plotter
+        paused: bool
+        update()
+        view(name)
+        focus(hit, trace)
+        show_arc(arc)
+    }
+    class SpherePicker {
+        on_pick: callback
+        pick(x, y) SphereHit or Arc
+    }
+    class FlyControls {
+        speed: float
+        camera_pose()
+        glide_from(pose)
+    }
+    class Hud {
+        on_event(event)
+        set_picked(hit)
+        refresh()
+    }
+    SceneGraph *-- "*" SphereRow
+    SceneGraph *-- "0..n" Arc
+    SphereRow --> RowKind
+    SceneGraph ..> SphereHit : creates
+    SceneRenderer --> SceneGraph : draws
+    SceneRenderer *-- FlyControls
+    SceneRenderer *-- Hud
+    SpherePicker --> SceneRenderer
+    SpherePicker ..> SphereHit : reports
+    SpherePicker ..> Arc : reports
+```
+
+Source: [10-data-scene.mmd](diagrams/10-data-scene.mmd)
+
+A row can stand for more channels than it has spheres. Each sphere then shows the strongest
+channel of its group, and `source_indices` says which one. Never assume that sphere 5 is
+channel 5: use `sphere_of()` and `hit_of()`.
+
+`SceneGraph` has no PyVista in it and can be tested as plain data. Its `*_dirty` flags tell
+`SceneRenderer.update()` what to rebuild; set them when you change what they cover.
+
+## 8. The Tensor Surgeon
+
+```mermaid
+%% The Tensor Surgeon, from two sets of prompts to an edited model file.
+flowchart TD
+    a["prompts A<br/>behavior to keep"] --> run
+    b["prompts B<br/>behavior to remove"] --> run
+    run["run_group, once per set<br/>(BatchRunner: all prompts together, no events)"]
+    run -->|"stream, neurons and heads<br/>at each prompt's last token"| study["compare_groups<br/>Study: direction and gap per layer,<br/>suggested layer"]
+    study --> writers["find_writers<br/>heads and neurons that write<br/>the difference"]
+    study -->|"Study.removable: without<br/>what A's prompts share"| remove["remove_direction"]
+    writers --> scale["scale_parts"]
+    remove --> surgery["Surgery<br/>added to the PatchTable"]
+    scale --> surgery
+    surgery --> test["try_out<br/>same prompts, original and<br/>edited weights"]
+    test -->|"not good enough"| undo["undo_surgery"]
+    undo --> study
+    test -->|"good"| save["export_model<br/>new GGUF file, read back and checked"]
+    surgery --> runs["every run started afterwards"]
+```
+
+Source: [11-tensor-surgeon.mmd](diagrams/11-tensor-surgeon.mmd)
+
+The Latent space tab uses the same `BatchRunner` to read many words at once
+(`analysis/words.py`).
+
+## 9. Where to make common changes
+
+**Support another quantization format.** Add a decoder to `gguf/dequant.py` and to its tables.
+`tests/test_dequant.py` compares it with gguf-py; `tensortrace dequant MODEL` checks a real file.
+
+**Support another architecture.** Teach `exec/model.py` its tensor names, then handle any
+differences in the math in both `exec/stepper.py` and `exec/batch.py`. Run `tensortrace parity`.
+If part of a model is not implemented, refuse to run it, as is done for Qwen2 MoE; a wrong
+answer looks just like a right one here.
+
+**Add an operation to the event stream.** Add it to `OpType`, yield it from the stepper, and
+decide what `SceneGraph.on_event`, `PassRecorder` and `OperationBar` do with it. Files save the
+name of the operation, so do not rename existing ones.
+
+**Add a tab.** Tabs that follow the timeline subclass `_View` in `ui/views.py` and implement
+`show_moment(moment)`. Tabs with their own data follow `ui/latent_space.py`. Register the tab in
+`TensorTraceShell.__init__`, and put anything slow into `run_job`.
+
+**Add an edit operation.** Add it to `EditOp`, implement it in `edits/apply.py`, and list it in
+`editable_ops` in `ui/inspector.py`.
+
+**Add a command.** Add a parser in `build_parser` and a `cmd_...` function in `cli.py`, and a
+section to the manual. A test fails if the manual does not mention the command.
+
+**Change something shown in a diagram.** Edit the file in [diagrams/](diagrams/) and copy it into
+this page. `tests/test_docs.py` fails if the two differ, or if a class diagram names a field that
+no longer exists.
+
+## 10. Testing
+
+```bash
+QT_QPA_PLATFORM=offscreen pytest -q      # everything
+pytest -q tests/test_stepper.py          # one file
+ruff check .
+```
+
+- Tests build tiny random models (`tests/conftest.py`). They check the math against an
+  independent implementation, not against stored numbers.
+- Tests that need the real model or `llama_cpp` skip themselves when it is missing. Run them
+  before changing the math: a layout mistake once passed every synthetic test.
+- `tests/test_shell.py` drives the real window in a separate process, with real mouse and key
+  events.
+- `QTest.qWait` keeps Python's lock, so the worker barely moves. When a test waits for a long
+  job, use a `QEventLoop`, as `drawn()` in that file does.
+- CI (`.github/workflows/ci.yml`) runs ruff and the tests on every pull request and on pushes to
+  `main`.
+
+## 11. Known gaps
+
+- **"Step" edits can outlive their step.** An edit made while paused at a
+  `LAYERNORM` event stays active until the layer ends, and one made at `ACTIVATION` lasts one
+  operation too long. `exec_order` in
+  `edits/lifetime.py` orders operations by their number in `OpType`, which is not the order they
+  run in.
+- **Replay & diff blocks the window.** It runs two branches on the main thread
+  (`_on_checkpoint` in `ui/shell.py`).
+- **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the
+  Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
+- **Parts of the original design were never built.** The table at the top of
+  [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.
+
+## 12. Words used here
+
+| Word | Meaning |
+|---|---|
+| token | a piece of text, often a word, with a number |
+| residual stream | the vector carried from layer to layer; every layer adds to it |
+| channel | one number of that vector (1,024 in Qwen3-0.6B) |
+| neuron | one value in a layer's feed-forward part, after the activation function |
+| head | one of a layer's attention units; it decides which earlier tokens to read |
+| logits | the scores of every possible next token |
+| quantization | storing weights in fewer bits, in blocks that must be decoded together |
+| GGUF | the model file format used by llama.cpp |
+| surgery | a change to whole weight matrices, made in the Tensor Surgeon |
+| abliteration | removing a behavior by removing its direction from the weights |
+| tamp | to weaken or silence part of the model during a run |
