@@ -444,13 +444,12 @@ tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The meaning" --tokenizer 
 Layout and controls:
 
 - **Central viewport** — the 3D scene with HUD and WASD/EQ flight (section 5.8).
-- **Inspector dock (right)** — a full report for the clicked sphere: object
-  kind, tensor name, quantization layout, shape, exact value, the weight
-  row around the picked element (with the element marked `>`), the raw
-  quantized block bytes in hex, and — for residual channels — the
-  contribution to the residual stream (|value|, stream L2 norm, share).
-  Below the report is the **edit bar** (section 5.11): pick an operation,
-  a value, and a lifetime, then Apply; Undo/Redo/Revert-all sit next to it.
+- **Inspector dock (right)** — a report on the clicked sphere: its value, the
+  weights that feed it and what each contributes (**Feeds in**), what it feeds
+  (**Flows out**), and the tensors behind it with their quantization and raw
+  block bytes. Before a layer has run for the current token, the lists show its
+  largest weights instead. It refreshes as you step. Below it are the edit bar
+  (section 5.11) and Undo/Redo/Revert all.
 - **Breakpoints & edits (tab behind the Inspector)** — a breakpoint editor
   (layer / tensor regex / token / condition, e.g. `values.max() > 0.3`), and the
   chain and rule tools (section 5.12).
@@ -486,6 +485,13 @@ Tokenize during a run abandons it.
   layer and the stream it reads; **Tokens** and **Output** go to either end.
 - **Follow layer** keeps the Layer view on whatever is being computed, which
   works well with Play.
+- **Fly to it (F, or the button in the Inspector)** glides to the sphere you
+  clicked, centers it, and shows only what is connected to it: blue labels flow
+  in, orange labels flow out, and unrelated spheres are dimmed. Orange lines add
+  to their target, blue lines subtract; gray is a channel carried between layers
+  or read by a head's query, and purple is attention to a token. To follow the
+  flow, click a connected sphere and press F again. The lines update as you
+  step. Any view button, Follow layer or F7 leaves this view.
 - **Interesting bits (F7)** visits the current token's strongest attention to an
   earlier token (ignoring the first token, where heads park unused attention),
   its most extreme neurons, and the layers that changed the residual stream the
@@ -516,8 +522,20 @@ to 0.0 produces exactly 0.0, not the nearest representable value — and the
 GGUF bytes are never modified.
 
 **To edit from the shell:** click a sphere, choose the operation in the
-inspector edit bar (Set, Zero, Scale, Add, Clamp, Mask, Freeze), enter the
-value (`lo,hi` for Clamp), pick a lifetime, and Apply:
+inspector edit bar, enter the value (`lo,hi` for Clamp), pick a lifetime, and
+Apply. The edit changes the object you clicked, where the model computes it:
+
+| Clicked | What the edit changes | Operations |
+|---|---|---|
+| neuron | its activation in that layer | Set, Zero, Scale, Add, Clamp |
+| residual channel | the stream leaving that layer | the same, plus Freeze (pins the channel in **every** layer) |
+| attention head | its whole output in that layer | Zero, Scale |
+
+Tokens and the neurons of mixture-of-experts layers cannot be edited. If the
+layer has already run for the current token, the status bar says when the edit
+takes effect. Edit scripts name these targets `act.blk.N.ffn`,
+`act.blk.N.residual` and `act.blk.N.head`. Scripts that name a weight tensor
+(such as `blk.7.ffn_gate.weight`) still change those single weights.
 
 - **Step** — active through the next operation, then reverts automatically
 - **Token** — active for the rest of the current token's forward pass
@@ -570,7 +588,8 @@ residual Δ with a heat overlay on the sphere rows.
 
 **In the shell** (Part II §13-14): click spheres and press **Mark
 selection** to build a chain tray; **Apply chain** dispatches it uniformly
-(weights → SESSION, activations → TOKEN); **Replay & diff** snapshots the
+(weights → SESSION, activations → TOKEN; clicked objects are activations, so
+they last for the current token, or the first replayed one); **Replay & diff** snapshots the
 worker stepper, forks clean and edited branches, and shows the diff summary
 in the status bar plus the residual Δ heat in the viewport. The rule row
 adds conditional tamp rules ("whenever `condition`, apply op/value") that

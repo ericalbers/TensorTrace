@@ -40,13 +40,15 @@ from numpy.typing import NDArray
 from tensortrace.exec.events import OpType, StepEvent
 from tensortrace.exec.flow import FlowEdges
 from tensortrace.exec.model import ModelDesc
+from tensortrace.exec.trace import ATTENDS, READS, ObjectTrace
 
-from tensortrace.edits import EditOp, EditRecord
+from tensortrace.edits import EditOp, EditRecord, EditScope
 
 _IDLE_COLOR = np.array([46, 50, 60, 255], dtype=np.uint8)
 _POSITIVE = (255, 150, 60)
 _NEGATIVE = (80, 160, 255)
 _CARRY = (170, 175, 190)
+_ATTEND = (200, 140, 255)
 _MAX_DRAWN_ARCS = 400
 
 Float32Array = NDArray[np.float32]
@@ -99,6 +101,7 @@ class SphereRow:
     n_source: int = 0               # channels the row stands for
     full: Float32Array | None = None   # latest complete source vector
     pins: dict[int, int] = field(default_factory=dict)  # sphere -> forced channel
+    held: dict[int, int] = field(default_factory=dict)  # the same, until deselected
 
     def __post_init__(self) -> None:
         n = len(self.centers)
@@ -129,6 +132,16 @@ class SphereHit:
     index: tuple[int, ...]          # index into the source tensor
     value: float
     point_id: int
+
+    @property
+    def name(self) -> str:
+        """What to call it, e.g. "layer 3 neuron 1724"."""
+        number = self.index[0]
+        if self.kind == RowKind.TOKEN:
+            return f"token {number + 1}"
+        noun = {RowKind.RESIDUAL: "channel", RowKind.HEAD: "head",
+                RowKind.FFN: "neuron"}[self.kind]
+        return f"layer {self.layer} {noun} {number}"
 
 
 def _subsample_indices(n: int, cap: int) -> NDArray[np.int64]:
@@ -225,7 +238,10 @@ class SceneGraph:
         self._spikes: list[tuple[float, int, int, float]] = []   # ratio, layer, neuron, value
 
         self._edit_records: list[EditRecord] = []
-        self._edit_shapes: dict[str, tuple[int, ...]] = {}
+        self.selected: tuple[RowKind, int, int] | None = None   # kind, layer, index
+        self.focus: ObjectTrace | None = None
+        self.focus_lit: dict[tuple[RowKind, int], set[int]] = {}  # spheres not dimmed
+        self.focus_dirty = False
         self.edit_flags: dict[tuple[RowKind, int], NDArray[np.int8]] = {}
         self.edit_originals: dict[tuple[RowKind, int], Float32Array] = {}
         self.tinted_layers: set[int] = set()
@@ -306,11 +322,8 @@ class SceneGraph:
         groups = np.arange(total) * n // total
         order = np.lexsort((-np.abs(row.full[:total]), groups))
         chosen = order[np.searchsorted(groups, np.arange(n))].astype(np.int64)
-        for sphere, channel in row.pins.items():
+        for sphere, channel in (*row.pins.items(), *row.held.items()):
             chosen[sphere] = channel
-        flags = self.edit_flags.get((row.kind, row.layer))
-        if flags is not None:  # an edited sphere keeps showing what was edited
-            chosen = np.where(flags != 0, row.source_indices, chosen)
         row.source_indices = chosen
         self._flag_row(row)
 
@@ -358,29 +371,20 @@ class SceneGraph:
 
     # ------------------------------------------------------------- edits
 
-    def set_edits(self, records: list[EditRecord],
-                  shapes: dict[str, tuple[int, ...]] | None = None) -> None:
+    def set_edits(self, records: list[EditRecord]) -> None:
         """Map active edit records onto the sphere rows.
 
         Edited spheres get an op-color badge, their original magnitude is
         kept for the ghost glyph, and the layers they touch are tinted
-        (Part II section 12 visual feedback). ``shapes`` maps tensor names
-        to shapes (from the GGUF index) so flat sphere indices can be
-        unraveled into record coordinates.
+        (Part II section 12 visual feedback). A weight edit badges the
+        neuron, channel or head whose weights it changes.
         """
-        for flags in self.edit_flags.values():
-            flags[:] = 0
-        for originals in self.edit_originals.values():
-            originals[:] = 0.0
         self.tinted_layers.clear()
         self.edit_count = len(records)
         self._edit_records = list(records)
-        self._edit_shapes = shapes or {}
-
         for record in records:
             self._tint_layer(record)
-        for row in self.rows.values():
-            self._flag_row(row)
+        self._hold_channels()
 
     def _flag_row(self, row: SphereRow) -> None:
         """Badge the row's spheres that currently show an edited element."""
@@ -389,38 +393,48 @@ class SceneGraph:
             self.edit_flags[key][:] = 0
             self.edit_originals[key][:] = 0.0
         for record in self._edit_records:
-            if row.tensor != record.tensor:
+            span = self._edited_span(record, row)
+            if span is None:
                 continue
-            shape = self._edit_shapes.get(row.tensor)
-            if shape is None or len(shape) != len(record.index):
-                continue  # cannot map coordinates without the shape
-            covered = self._covered_flat(record, row.source_indices, shape)
+            covered = (row.source_indices >= span[0]) & (row.source_indices < span[1])
             if not covered.any():
                 continue
             if key not in self.edit_flags:
                 self.edit_flags[key] = np.zeros(len(row.centers), dtype=np.int8)
                 self.edit_originals[key] = np.zeros(len(row.centers), dtype=np.float32)
             self.edit_flags[key][covered] = record.op.value
-            if record.original_value is not None:
+            # a head's sphere shows its attention, not the output an edit scales
+            if (record.scope == EditScope.ACTIVATION and row.kind != RowKind.HEAD
+                    and record.original_value is not None):
                 self.edit_originals[key][covered] = np.float32(record.original_value)
 
-    def _covered_flat(self, record: EditRecord, source: NDArray[np.int64],
-                      shape: tuple[int, ...]) -> NDArray[np.bool_]:
-        """Flat source indices covered by a record's (full-rank) index."""
-        if all(isinstance(entry, int) for entry in record.index):
-            flat = int(np.ravel_multi_index(
-                tuple(int(e) for e in record.index), shape))
-            return source == flat
-        coords = np.unravel_index(source, shape)
-        covered = np.ones(len(source), dtype=bool)
-        for dim, entry in enumerate(record.index):
-            if isinstance(entry, int):
-                covered &= coords[dim] == entry
-            else:
-                lo = entry.start if entry.start is not None else 0
-                hi = entry.stop if entry.stop is not None else shape[dim]
-                covered &= (coords[dim] >= lo) & (coords[dim] < hi)
-        return covered
+    def _edited_span(self, record: EditRecord, row: SphereRow) -> tuple[int, int] | None:
+        """The ``[start, stop)`` source channels of ``row`` that a record edits."""
+        if row.kind == RowKind.TOKEN or not record.index:
+            return None
+        entry, per = record.index[0], 1
+        if record.scope == EditScope.ACTIVATION:
+            stream = {RowKind.RESIDUAL: "residual", RowKind.HEAD: "head",
+                      RowKind.FFN: "ffn"}[row.kind]
+            if record.tensor != f"act.blk.{row.layer}.{stream}" and not (
+                    record.tensor == "residual" == stream):
+                return None
+        else:
+            # a weight matrix's rows are what it computes
+            roles = self.model.layers[row.layer]
+            computed = {RowKind.RESIDUAL: (roles.attn_o, roles.ffn_down),
+                        RowKind.HEAD: (roles.attn_q,),
+                        RowKind.FFN: (roles.ffn_gate, roles.ffn_up)}[row.kind]
+            if record.tensor not in computed:
+                return None
+            if row.kind == RowKind.HEAD:
+                per = max(1, self.model.head_dim)
+        if isinstance(entry, slice):
+            start = entry.start or 0
+            stop = entry.stop if entry.stop is not None else row.n_source * per
+        else:
+            start, stop = entry, entry + 1
+        return start // per, -(-stop // per)
 
     def _tint_layer(self, record: EditRecord) -> None:
         import re
@@ -429,6 +443,109 @@ class SceneGraph:
             self.tinted_layers.add(int(match.group(1)))
         elif record.created_at.layer >= 0:
             self.tinted_layers.add(record.created_at.layer)
+
+    # ------------------------------------------------- selection and focus
+
+    def select(self, kind: RowKind, layer: int, index: int) -> None:
+        """Mark one object; its sphere keeps showing it while others change."""
+        self.selected = (kind, layer, index)
+        self._hold_channels()
+
+    def hit_of(self, kind: RowKind, layer: int, index: int) -> SphereHit | None:
+        """The object's current state, by channel, head, neuron or token number."""
+        row = self.rows.get((kind, layer))
+        return None if row is None else self.lookup(kind, layer, self.sphere_of(row, index))
+
+    def set_focus(self, trace: ObjectTrace | None) -> None:
+        """Show only this object and what flows in and out of it."""
+        self.focus = trace
+        self.focus_lit = {}
+        if trace is not None:
+            for kind, layer, index in self._focus_objects():
+                row = self.rows[(kind, layer)]
+                self.focus_lit.setdefault((kind, layer), set()).add(
+                    self.sphere_of(row, index))
+        self._hold_channels()
+        self.flows_dirty = self.arcs_dirty = self.focus_dirty = True
+
+    def _focus_objects(self) -> list[tuple[RowKind, int, int]]:
+        """The focused object, then the spheres linked to it, strongest first."""
+        trace = self.focus
+        return [(_FLOW_ROWS[trace.kind], trace.layer, trace.index)] + [
+            (_FLOW_ROWS[link.kind], link.layer, link.index)
+            for link in (*trace.inputs, *trace.outputs) if link.kind in _FLOW_ROWS]
+
+    def _hold_channels(self) -> None:
+        """Pin the edited, selected and focused channels to their spheres."""
+        held: dict[tuple[RowKind, int], dict[int, int]] = {key: {} for key in self.rows}
+
+        def hold(kind: RowKind, layer: int, channel: int) -> None:
+            row = self.rows[(kind, layer)]
+            held[(kind, layer)].setdefault(self.sphere_of(row, channel), channel)
+
+        if self.selected is not None:
+            hold(*self.selected)
+        if self.focus is not None:
+            hold(*self._focus_objects()[0])
+        for record in self._edit_records:
+            for key, row in self.rows.items():
+                span = self._edited_span(record, row)
+                if span is not None and span[1] - span[0] == 1:
+                    hold(*key, span[0])
+        if self.focus is not None:
+            for item in self._focus_objects()[1:]:
+                hold(*item)
+        for key, row in self.rows.items():
+            if held[key] != row.held:
+                row.held = held[key]
+                self._refresh_channels(row)
+            self._flag_row(row)
+
+    def _refresh_channels(self, row: SphereRow) -> None:
+        """Re-pick a subsampled row's channels after its pins changed."""
+        if row.n_source <= len(row.centers):
+            return
+        if row.full is None:   # nothing computed yet: just relabel the spheres
+            for sphere, channel in row.held.items():
+                row.source_indices[sphere] = channel
+            return
+        self._choose_channels(row)
+        row.values = self._sample(row, row.full)
+        self._recolor(row)
+
+    def position_of(self, kind: str, layer: int, index: int) -> Float32Array | None:
+        """Where an end of a traced link is drawn (``None``: nowhere)."""
+        if kind == "token":   # above the strip, where its attention arcs land
+            return np.array([self._token_x(index), self._token_y(index),
+                             layer * self.layer_gap], dtype=np.float32)
+        if kind not in _FLOW_ROWS:
+            return None
+        row = self.rows[(_FLOW_ROWS[kind], layer)]
+        return row.centers[self.sphere_of(row, index)]
+
+    def focus_segments(self) -> tuple[Float32Array, NDArray[np.uint8]]:
+        """The focused object's lines, in the format of :meth:`flow_segments`."""
+        trace = self.focus
+        center = self.position_of(trace.kind, trace.layer, trace.index)
+        strongest: dict[str, float] = {}
+        for link in (*trace.inputs, *trace.outputs):
+            strongest[link.how] = max(strongest.get(link.how, 1e-12), abs(link.amount))
+        points, colors = [], []
+        for link in (*trace.inputs, *trace.outputs):
+            end = self.position_of(link.kind, link.layer, link.index)
+            if end is None:
+                continue
+            points += [end, center]
+            if link.how == ATTENDS:
+                color = _ATTEND
+            elif link.how == READS or link.kind == trace.kind:
+                color = _CARRY
+            else:
+                color = _POSITIVE if link.amount >= 0 else _NEGATIVE
+            share = abs(link.amount) / strongest[link.how]
+            colors.append((*color, int(255 * (0.35 + 0.65 * np.sqrt(share)))))
+        return (np.array(points, dtype=np.float32).reshape(-1, 3),
+                np.array(colors, dtype=np.uint8).reshape(-1, 4))
 
     def ghost_radii(self, row: SphereRow) -> Float32Array:
         """Radii of the original-value ghosts (0 for unedited spheres)."""
@@ -571,6 +688,11 @@ class SceneGraph:
                     (20 + 235 * t), (30 + 110 * t), (20 + 20 * t),
                 ]).astype(np.uint8)
                 out[:, :3] = np.repeat(heat_rgb, self.template_size, axis=0)
+        lit = self.focus_lit.get((row.kind, row.layer))
+        if lit is not None:
+            dim = np.ones(len(row.centers), dtype=bool)
+            dim[list(lit)] = False
+            out[np.repeat(dim, self.template_size), :3] //= 3
         flags = self.edit_flags.get((row.kind, row.layer))
         if flags is not None and flags.any():
             for op in EditOp:

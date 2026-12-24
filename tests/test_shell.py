@@ -205,6 +205,34 @@ assert "2/" in shell.highlight_label.text()
 shell.view_actions["overview"].trigger()
 assert shell.renderer._shown_layer is None
 
+# select a neuron, fly to it with the F key, then edit it
+from tensortrace.edits import EditOp
+from tensortrace.scene import RowKind
+shell._on_pick(shell.graph.hit_of(RowKind.FFN, 0, 7))
+assert "neuron 7" in shell.inspector._title.text()
+before = shell.renderer.fly_controls.camera_pose()
+shell._focus_viewport()
+QTest.keyClick(shell.viewport, Qt.Key.Key_F)
+assert shell.graph.focus is not None and shell.renderer._focus_labels
+wait(lambda: shell.renderer.fly_controls._glide is None, "glide did not end")
+center = shell.graph.position_of("ffn", 0, 7)
+assert abs(shell.renderer.fly_controls.camera_pose()[1] - center).max() < 1e-4
+shell.prompt_edit.setFocus()
+QTest.keyClick(shell.prompt_edit, Qt.Key.Key_F)
+assert shell.prompt_edit.text().endswith("f")          # typing still types
+shell.prompt_edit.setText("ab&c")
+shell.inspector.op_combo.setCurrentText("Set")
+shell.inspector.value_edit.setText("4.5")
+click(shell.inspector.apply_button)
+click(shell.out_button); settle()
+click(shell.out_button); settle()
+assert shell.last_point.layer == 1
+assert shell.inspector.current_hit.value == 4.5         # refreshed while stepping
+assert shell.graph.focus.measured
+shell._undo_edit()
+shell.view_actions["overview"].trigger()
+assert shell.graph.focus is None
+
 # a chip runs forward to its token; an earlier one does nothing
 click(shell.tokens._chips[3]); settle()
 assert shell.tokens.current == 3

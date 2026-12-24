@@ -13,7 +13,7 @@ wraps it in a desktop-debugger layout:
 
 Keyboard: **F10** step over, **F11** step into, **Shift+F11** next layer,
 **F8** next token, **F6** play/pause, **F5** continue, **F7** interesting bits,
-plus the WASD/EQ fly keys in the viewport.
+**F** fly to the selected object, plus the WASD/EQ fly keys in the viewport.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from tensortrace.exec import (
     ExecutionStepper,
     FlowTracer,
     LlamaCppTokenizer,
+    PassRecorder,
 )
 from tensortrace.exec.events import ExecPoint, OpType, StepEvent
 from tensortrace.edits import (
@@ -45,7 +46,7 @@ from tensortrace.edits import (
 )
 from tensortrace.analysis import InterventionLog
 from tensortrace.gguf import GGUFFile
-from tensortrace.scene import VIEWS, SceneGraph, SceneRenderer, SpherePicker
+from tensortrace.scene import VIEWS, RowKind, SceneGraph, SceneRenderer, SpherePicker
 
 from .inspector import InspectorPanel, build_edit
 
@@ -236,8 +237,6 @@ class TensorTraceShell(QObject):
         # -- edit layer (Part II): patch table + ledger ----------------------
         self.patch_table = PatchTable()
         self.ledger = EditLedger(self.patch_table)
-        self.shapes = {name: info.shape
-                       for name, info in self.gguf.tensor_infos.items()}
         self.last_point = ExecPoint(-1, OpType.EMBED_LOOKUP, 0)
         self.chain = Chain("tamp")
         self.rule_engine = RuleEngine()
@@ -249,6 +248,7 @@ class TensorTraceShell(QObject):
         # -- inspector dock -----------------------------------------------------
         self.inspector = InspectorPanel(self.gguf)
         self.inspector.on_apply = self._apply_edit
+        self.inspector.on_fly = self._fly_to_selection
         self.inspector.on_undo = self._undo_edit
         self.inspector.on_redo = self._redo_edit
         self.inspector.on_revert = self._revert_edits
@@ -409,6 +409,11 @@ class TensorTraceShell(QObject):
         self.controller = ExecutionController(self.gguf, self.tokenizer,
                                               patch_table=self.patch_table,
                                               rule_engine=self.rule_engine)
+        # what each layer computed, for tracing the selected object
+        self.record = PassRecorder(self.desc)
+        self.inspector.set_stepper(self.controller.stepper, self.record)
+        self._focused = None        # (kind, layer, index) the camera flew to
+        self._trace_stale = False
         self.controller.moveToThread(self.worker_thread)
         self.controller.event_ready.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
         self.controller.stream_finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
@@ -478,6 +483,7 @@ class TensorTraceShell(QObject):
         QShortcut(QKeySequence("F8"), self._window, activated=self._next_token)
         QShortcut(QKeySequence("F6"), self._window, activated=self._toggle_play)
         QShortcut(QKeySequence("F7"), self._window, activated=self._show_interesting)
+        QShortcut(QKeySequence("F"), self._window, activated=self._fly_to_selection)
         QShortcut(QKeySequence("F5"), self._window, activated=self._continue)
         QShortcut(QKeySequence("Esc"), self._window, activated=self._focus_viewport)
         QShortcut(QKeySequence("Ctrl+Z"), self._window, activated=self._undo_edit)
@@ -530,6 +536,7 @@ class TensorTraceShell(QObject):
     def _set_view(self, name: str) -> None:
         self.follow_action.setChecked(False)
         self.highlight_label.clear()
+        self._focused = None
         self.renderer.view(name)
         self.renderer.update()
 
@@ -545,6 +552,7 @@ class TensorTraceShell(QObject):
         if (self.follow_action.isChecked() and layer != self._followed_layer
                 and 0 <= layer < self.desc.n_layers):
             self._followed_layer = layer
+            self._focused = None
             self.renderer.view("layer")
 
     def _toggle_flow(self, on: bool) -> None:
@@ -560,6 +568,7 @@ class TensorTraceShell(QObject):
             return
         self._stop_play()
         self.follow_action.setChecked(False)
+        self._focused = None
         titles = [h.title for h in found]
         fresh = titles != self._highlight_titles
         self._highlight_index = 0 if fresh else (self._highlight_index + 1) % len(found)
@@ -568,6 +577,37 @@ class TensorTraceShell(QObject):
         self.renderer.update()
         self.highlight_label.setText(
             f"  {self._highlight_index + 1}/{len(found)}  {titles[self._highlight_index]}")
+
+    def _fly_to_selection(self) -> None:
+        """Center the selected object and show what flows in and out of it."""
+        hit = self.inspector.current_hit
+        if hit is None:
+            self._status("click a sphere first")
+            return
+        self.follow_action.setChecked(False)
+        self.highlight_label.clear()
+        fly = self.renderer.fly_controls
+        start = fly.camera_pose()
+        trace = self.inspector.trace(hit)
+        self._focused = None if trace is None else (hit.kind, hit.layer, hit.index[0])
+        self.renderer.focus(hit, trace)
+        fly.glide_from(start)
+        self.renderer.update()
+        self._focus_viewport()
+        if trace is not None:
+            self._status(f"{hit.name}: blue labels flow in, orange labels flow out. "
+                         "Click another sphere and press F to follow the flow; "
+                         "any View button goes back")
+
+    def _refresh_selection(self) -> None:
+        """Bring the Inspector and the focused object's lines up to date."""
+        self._trace_stale = False
+        hit = self.inspector.current_hit
+        if hit is not None:
+            self.inspector.show_hit(self.graph.hit_of(hit.kind, hit.layer, hit.index[0]))
+        if self._focused is not None:
+            self.renderer.set_focus_trace(
+                self.inspector.trace(self.graph.hit_of(*self._focused)))
 
     def _focus_viewport(self) -> None:
         from tensortrace.scene.render import focus_qt_viewport
@@ -722,12 +762,29 @@ class TensorTraceShell(QObject):
     # ------------------------------------------------------------ edits
 
     def _apply_edit(self, hit, op, value, lifetime) -> None:
-        record = build_edit(self.gguf, hit, op, value, lifetime, self.last_point,
-                            label=f"{op.name} {hit.tensor}[{hit.index[0]}]")
+        record = build_edit(hit, op, value, lifetime, self.last_point)
         self.ledger.commit(record)
         self.intervention_log.record_edit(record)
         self._refresh_edits()
-        self._status(f"edit applied: {record.label} ({lifetime.name})")
+        self._status(f"edit applied: {record.label} ({lifetime.name})"
+                     + self._edit_timing(hit, op, lifetime))
+
+    def _edit_timing(self, hit, op, lifetime) -> str:
+        """Say so when the operation an edit changes has already run."""
+        if self._active and self._finished:
+            return ". This run is finished: press Start to see the effect"
+        if not self._active or op == EditOp.FREEZE:
+            return ""
+        run = self.record.layers.get(hit.layer)
+        done = run is not None and run.token_pos == self.last_point.token_pos and {
+            RowKind.FFN: run.neurons, RowKind.HEAD: run.mixed,
+            RowKind.RESIDUAL: run.after}[hit.kind] is not None
+        if not done:
+            return ""
+        if lifetime == Lifetime.SESSION:
+            return f". Layer {hit.layer} has run for this token: it applies from the next"
+        return (f". Layer {hit.layer} has already run for this token, so a "
+                f"{lifetime.name.title()} edit expires unused: choose Session")
 
     def _undo_edit(self) -> None:
         record = self.ledger.undo()
@@ -748,7 +805,7 @@ class TensorTraceShell(QObject):
         self._status(f"reverted {n} edit(s) — pristine model state")
 
     def _refresh_edits(self) -> None:
-        self.graph.set_edits(self.ledger.active(), shapes=self.shapes)
+        self.graph.set_edits(self.ledger.active())
         self.renderer.update()
 
     # --------------------------------------------------- chains, rules, diff
@@ -759,18 +816,20 @@ class TensorTraceShell(QObject):
             self._status("click a sphere first")
             return
         op = self.inspector.op_combo.currentData()
+        if op is None:
+            self._status(f"{hit.name} cannot be edited")
+            return
         from .inspector import parse_edit_value
         try:
             value = parse_edit_value(self.inspector.value_edit.text(), op)
         except ValueError:
             self._status("enter a value for the link")
             return
-        record = build_edit(self.gguf, hit, op, value, Lifetime.SESSION,
-                            self.last_point)
+        record = build_edit(hit, op, value, Lifetime.SESSION, self.last_point)
         self.chain.add(ChainLink(tensor=record.tensor, index=record.index,
                                  op=record.op, value=record.value,
                                  scope=record.scope,
-                                 label=f"{op.name} {hit.tensor}[{hit.index[0]}]"))
+                                 label=record.label))
         self.chain_list.addItem(self.chain.links[-1].describe())
 
     def _apply_chain(self) -> None:
@@ -819,7 +878,8 @@ class TensorTraceShell(QObject):
             edited = run_branch(
                 self.gguf, self.tokenizer,
                 Branch("edited", checkpoint,
-                       patch_table=self.patch_table.copy(),
+                       patch_table=self.patch_table.copy(replay_from=ExecPoint(
+                           -1, OpType.EMBED_LOOKUP, checkpoint.kv_len)),
                        rules=self.rule_engine),
                 max_new_tokens=3)
             diff = compute_diff(clean, edited, self.desc,
@@ -842,7 +902,9 @@ class TensorTraceShell(QObject):
     # ------------------------------------------------------------ events
 
     def _on_pick(self, hit) -> None:
+        self.graph.select(hit.kind, hit.layer, hit.index[0])
         self.inspector.show_hit(hit)
+        self.renderer.update()
 
     def _on_run_started(self, run_id: int) -> None:
         if run_id != self._run_id:
@@ -852,6 +914,8 @@ class TensorTraceShell(QObject):
         self._next_id = None
         self.step_count = 0
         self.graph.reset()
+        self.record.clear()
+        self._trace_stale = True
         self.renderer.hud.reset()
         self.predictions.clear()
         self.operations.clear()
@@ -864,7 +928,11 @@ class TensorTraceShell(QObject):
         self.last_point = ev.point
         self._last_event = ev
         self.graph.on_event(ev)
+        self.record.on_event(ev)
         self.renderer.hud.on_event(ev)
+        for item in (self.graph.selected, self._focused):
+            if item is not None and ev.point.layer - item[1] in (0, 1):
+                self._trace_stale = True   # its layer, or the one reading it
 
         position = ev.point.token_pos
         if ev.point.op == OpType.LOGITS and ev.values.size == self.desc.vocab_size:
@@ -883,6 +951,8 @@ class TensorTraceShell(QObject):
             return
         began = time.monotonic()
         self._follow()
+        if self._trace_stale:
+            self._refresh_selection()
         self.renderer.update()
         self.operations.show_event(self._last_event)
         point = self.last_point

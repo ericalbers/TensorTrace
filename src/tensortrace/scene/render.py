@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from tensortrace.exec.trace import ATTENDS
+
 from .scene_graph import RowKind, SceneGraph, SphereRow
 
 #: Ball shading for sphere sprites: discard outside the disc, darken the rim.
@@ -24,6 +26,12 @@ if (dist > 1.0) { discard; }
 float shade = 0.35 + 0.65 * (1.0 - dist);
 ambientColor *= shade;
 diffuseColor *= shade;
+"""
+
+#: The selection ring: only the outer edge of the disc.
+_RING_SHADER = """//VTK::Color::Impl
+float dist = dot(offsetVCVSOutput.xy, offsetVCVSOutput.xy);
+if (dist > 1.0 || dist < 0.74) { discard; }
 """
 
 #: Camera presets offered by :meth:`SceneRenderer.view`.
@@ -199,6 +207,7 @@ class FlyControls:
         self.pressed: set[str] = set()
         self._shift = False
         self._last = time.monotonic()
+        self._glide: tuple | None = None   # start time, seconds, start pose, end pose
         self._wire()
 
     # -------------------------------------------------------------- wiring
@@ -296,10 +305,49 @@ class FlyControls:
         if key in ("shift_l", "shift_r"):
             self._shift = False
 
+    # -------------------------------------------------------------- gliding
+
+    def camera_pose(self) -> np.ndarray:
+        """Position, focal point and up vector, one per row."""
+        cam = self.plotter.camera
+        return np.array([cam.position, cam.focal_point, cam.up], dtype=np.float64)
+
+    def _pose_camera(self, pose: np.ndarray) -> None:
+        cam = self.plotter.camera
+        cam.position, cam.focal_point, cam.up = pose
+        self.plotter.reset_camera_clipping_range()
+
+    def glide_from(self, start: np.ndarray, seconds: float = 0.45) -> None:
+        """Move smoothly from ``start`` to where the camera is now."""
+        end = self.camera_pose()
+        self._pose_camera(start)
+        self._glide = (time.monotonic(), seconds, start, end)
+        self._glide_pose = self.camera_pose()
+
+    def stop_glide(self) -> None:
+        self._glide = None
+
+    def _advance_glide(self, now: float) -> None:
+        if not np.allclose(self.camera_pose(), self._glide_pose):
+            self._glide = None   # the mouse moved the camera
+            return
+        began, seconds, start, end = self._glide
+        t = min(1.0, (now - began) / seconds)
+        t = t * t * (3 - 2 * t)
+        self._pose_camera(start + (end - start) * t)
+        self._glide_pose = self.camera_pose()
+        if t >= 1.0:
+            self._glide = None
+        self.plotter.render()
+
     def _tick(self) -> None:
         now = time.monotonic()
         dt = min(now - self._last, 0.1)
         self._last = now
+        if self.pressed:
+            self._glide = None   # the pilot takes over
+        elif self._glide is not None:
+            self._advance_glide(now)
         if not self.pressed:
             return
         speed = self.speed * (3.0 if self._shift else 1.0)
@@ -364,12 +412,17 @@ class SceneRenderer:
         self._row_actors: dict[tuple[RowKind, int], object] = {}
         self._shown_layer: int | None = None   # None shows the whole model
         self.show_flow = True
+        self._hide_flow = False                # while a token is centered
         for (kind, layer), row in graph.rows.items():
             self._add_row(kind, layer, row)
 
         self._arcs_actor = None
         self._flow_actor = None
         self._label_actor = None
+        self._focus_labels: list = []
+        self._marker_mesh, self._marker_actor = self._add_balls(
+            np.zeros((1, 3)), _RING_SHADER, pickable=False)
+        self._marker_mesh.point_data["RGBA"][:] = (255, 255, 255, 255)
         self._outline_mesh = pv.PolyData(np.zeros((4, 3), dtype=np.float32),
                                          lines=[5, 0, 1, 2, 3, 0])
         self._outline_actor = self.plotter.add_mesh(
@@ -389,7 +442,8 @@ class SceneRenderer:
 
     # ------------------------------------------------------------- building
 
-    def _add_balls(self, centers: np.ndarray, **kwargs) -> tuple[object, object]:
+    def _add_balls(self, centers: np.ndarray, shader: str = _BALL_SHADER,
+                   **kwargs) -> tuple[object, object]:
         """Mesh and actor for sprites whose size comes from a "radius" array."""
         mesh = self.pv.PolyData(np.asarray(centers, dtype=np.float32))
         mesh.point_data["radius"] = np.zeros(len(centers), dtype=np.float32)
@@ -400,7 +454,7 @@ class SceneRenderer:
             emissive=False, render_points_as_spheres=True, lighting=False, **kwargs)
         actor.mapper.SetScaleFactor(1.0)
         actor.mapper.SetScaleArray("radius")
-        actor.mapper.SetSplatShaderCode(_BALL_SHADER)
+        actor.mapper.SetSplatShaderCode(shader)
         return mesh, actor
 
     def _add_row(self, kind: RowKind, layer: int, row: SphereRow) -> None:
@@ -428,9 +482,12 @@ class SceneRenderer:
         if self._flow_actor is not None:
             self.plotter.remove_actor(self._flow_actor, render=False)
             self._flow_actor = None
-        if not self.show_flow:
+        if self.graph.focus is not None:
+            points, rgba = self.graph.focus_segments()
+        elif self.show_flow and not self._hide_flow:
+            points, rgba = self.graph.flow_segments(self._shown_layer)
+        else:
             return
-        points, rgba = self.graph.flow_segments(self._shown_layer)
         n = len(rgba)
         if n == 0:
             return
@@ -438,7 +495,8 @@ class SceneRenderer:
         mesh = self.pv.PolyData(points, lines=np.hstack([np.full((n, 1), 2), ids]))
         mesh.cell_data["RGBA"] = rgba
         self._flow_actor = self.plotter.add_mesh(
-            mesh, scalars="RGBA", rgba=True, preference="cell", line_width=2,
+            mesh, scalars="RGBA", rgba=True, preference="cell",
+            line_width=2 if self.graph.focus is None else 3,
             lighting=False, pickable=False, reset_camera=False, render=False)
 
     def _sync_tint_planes(self) -> None:
@@ -467,8 +525,14 @@ class SceneRenderer:
 
     def frame(self, points: np.ndarray, toward: tuple[float, float, float],
               up: tuple[float, float, float] = (0.0, 0.0, 1.0),
-              margin: float = 1.12) -> None:
-        """Aim along ``toward`` from where every point is in view."""
+              margin: float = 1.12, center: np.ndarray | None = None) -> None:
+        """Aim along ``toward`` from where every point is in view.
+
+        ``center`` is the point to put in the middle of the picture (by
+        default, whatever fits the points best).
+        """
+        if self.fly_controls is not None:
+            self.fly_controls.stop_glide()
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         forward = np.asarray(toward, dtype=np.float64)
         forward /= np.linalg.norm(forward)
@@ -478,7 +542,8 @@ class SceneRenderer:
 
         basis = np.stack([right, true_up, forward])
         local = points @ basis.T
-        middle = (local.min(axis=0) + local.max(axis=0)) / 2
+        middle = ((local.min(axis=0) + local.max(axis=0)) / 2 if center is None
+                  else basis @ np.asarray(center, dtype=np.float64))
         x, y, depth = np.abs(local - middle).T * [[1], [1], [0]] + [[0], [0], [1]] * (
             local - middle).T
         width, height = self.plotter.window_size
@@ -497,7 +562,9 @@ class SceneRenderer:
 
     def show_layer(self, layer: int | None) -> None:
         """Show one layer and the residual stream it reads (``None``: everything)."""
+        self.clear_focus()
         self._shown_layer = layer
+        self._hide_flow = False
         for (kind, row_layer), actor in self._row_actors.items():
             actor.SetVisibility(
                 layer is None or row_layer == layer
@@ -553,6 +620,90 @@ class SceneRenderer:
             show_points=False, always_visible=True, pickable=False,
             reset_camera=False, render=False)
 
+    def focus(self, hit, trace) -> None:
+        """Center one object with everything that flows in and out of it.
+
+        ``trace`` is its :class:`~tensortrace.exec.trace.ObjectTrace`; without
+        one (tokens) only the camera moves.
+        """
+        graph = self.graph
+        center = graph.rows[(hit.kind, hit.layer)].centers[hit.point_id]
+        self.clear_label()
+        self.show_layer(None)
+        if trace is None:
+            # only the strip and layer 0's attention: the rest stands in front
+            self.show_layer(0)
+            self._hide_flow = True
+            for (kind, _), actor in self._row_actors.items():
+                actor.SetVisibility(kind == RowKind.TOKEN)
+            near = center + np.array([[-3.0, 0, -1.0], [3.0, 0, graph.layer_gap]])
+            self.frame(near, (0.0, 0.9, -0.44), center=center)
+            return
+        self.set_focus_trace(trace)
+        points, _ = graph.focus_segments()
+        # at least a few spheres' width around it, however near its links are
+        around = center + np.array([[-1.0, 0, -0.5], [1.0, 0, 0.5]])
+        self.frame(np.vstack([around, points]), (0.0, 0.80, -0.60), margin=1.1,
+                   center=center)
+
+    def set_focus_trace(self, trace) -> None:
+        """Update what the focused object is linked to; the camera stays."""
+        graph = self.graph
+        graph.set_focus(trace)
+        for key, actor in self._row_actors.items():
+            actor.SetVisibility(key in graph.focus_lit)
+        self._column_actor.SetVisibility(False)
+
+    def clear_focus(self) -> None:
+        if self.graph.focus is not None:
+            self.graph.set_focus(None)
+
+    def _sync_focus_labels(self) -> None:
+        for actor in self._focus_labels:
+            self.plotter.remove_actor(actor, render=False)
+        self._focus_labels = []
+        trace = self.graph.focus
+        if trace is None:
+            return
+        nouns = {"residual": "ch", "ffn": "neuron", "head": "head", "token": "token"}
+
+        def label(places, texts, color, size) -> None:
+            self._focus_labels.append(self.plotter.add_point_labels(
+                np.asarray(places, dtype=float), texts, font_size=size, text_color=color,
+                shape_color="black", shape_opacity=0.6, show_points=False,
+                always_visible=True, pickable=False, reset_camera=False, render=False))
+
+        for links, color in ((trace.inputs, "#9fd0ff"), (trace.outputs, "#ffc48a")):
+            places, texts, count = [], [], {}
+            for link in links:
+                place = self.graph.position_of(link.kind, link.layer, link.index)
+                count[link.how] = count.get(link.how, 0) + 1
+                if place is None or count[link.how] > 3:
+                    continue
+                number = link.index + (link.kind == "token")
+                amount = (f"{link.amount:.0%}" if link.how == ATTENDS
+                          else f"{link.amount:+.3g}")
+                places.append(place)
+                texts.append(f"{nouns[link.kind]} {number}  {amount}")
+            if places:
+                label(places, texts, color, 12)
+        center = self.graph.position_of(trace.kind, trace.layer, trace.index)
+        label([center], [f"layer {trace.layer} {nouns[trace.kind]} {trace.index}"],
+              "#ffd24a", 15)
+
+    def _sync_marker(self) -> None:
+        """A ring around the selected sphere."""
+        radius = 0.0
+        if self.graph.selected is not None:
+            kind, layer, index = self.graph.selected
+            row = self.graph.rows[(kind, layer)]
+            sphere = self.graph.sphere_of(row, index)
+            self._marker_mesh.points = row.centers[sphere][None]
+            if self._row_actors[(kind, layer)].GetVisibility():
+                radius = 1.25 * float(row.radii[sphere]) + 0.04
+        self._marker_mesh.point_data["radius"][:] = radius
+        self._marker_mesh.Modified()
+
     def clear_label(self) -> None:
         if self._label_actor is not None:
             self.plotter.remove_actor(self._label_actor, render=False)
@@ -580,6 +731,10 @@ class SceneRenderer:
 
         self._sync_tint_planes()
         self._sync_outline()
+        self._sync_marker()
+        if self.graph.focus_dirty:
+            self._sync_focus_labels()
+            self.graph.focus_dirty = False
         if self.graph.flows_dirty:
             self._rebuild_flow()
             self.graph.flows_dirty = False
@@ -601,6 +756,8 @@ class SceneRenderer:
         if self._arcs_actor is not None:
             self.plotter.remove_actor(self._arcs_actor)
             self._arcs_actor = None
+        if self.graph.focus is not None:
+            return   # the focused object's own lines replace them
         segments = self.graph.arc_polylines(self._shown_layer)
         if not segments:
             return

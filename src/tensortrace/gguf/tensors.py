@@ -80,7 +80,7 @@ def normalize_index(
 
     slices: list[slice] = []
     out_shape: list[int] = []
-    partial_ax: int | None = None
+    spans = False   # an earlier axis selects several entries
     contiguous = True
 
     for ax, (idx, dim) in enumerate(zip(index, shape)):
@@ -92,18 +92,17 @@ def normalize_index(
                 raise IndexError(f"index {idx} out of bounds for axis {ax} with size {dim}")
             s = slice(i, i + 1, 1)
             out_shape.append(1)
-            if partial_ax is not None:
-                contiguous = False  # a unit dim after a partial dim breaks contiguity
+            if spans and dim > 1:
+                contiguous = False  # one element out of each of several rows
         elif isinstance(idx, slice):
             start, stop, step = idx.indices(dim)
             length = len(range(start, stop, step))
             s = slice(start, stop, step)
             out_shape.append(length)
             full = step == 1 and length == dim
-            if step != 1 or (partial_ax is not None and not full):
+            if step != 1 or (spans and not full):
                 contiguous = False
-            if not full and length > 1:
-                partial_ax = ax
+            spans = spans or length > 1
         else:
             raise NotImplementedError(
                 f"fancy indexing ({idx!r}) is not supported yet; use ints and slices"

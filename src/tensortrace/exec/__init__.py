@@ -17,6 +17,7 @@ from .breakpoints import Breakpoint, BreakpointManager
 from .checkpoint import Checkpoint
 from .events import ExecPoint, OpType, StepEvent
 from .flow import FlowEdges, FlowTracer
+from .trace import Link, ObjectTrace, PassRecorder, trace_object
 from .model import LayerRoles, ModelDesc, Role
 from .stepper import ExecutionStepper
 from .tokenizer import CharTokenizer, LlamaCppTokenizer, Tokenizer
@@ -28,6 +29,7 @@ __all__ = [
     "Breakpoint", "BreakpointManager",
     "ExecPoint", "OpType", "StepEvent",
     "FlowEdges", "FlowTracer",
+    "Link", "ObjectTrace", "PassRecorder", "trace_object",
     "LayerRoles", "ModelDesc", "Role",
     "ExecutionStepper",
     "CharTokenizer", "LlamaCppTokenizer", "Tokenizer",

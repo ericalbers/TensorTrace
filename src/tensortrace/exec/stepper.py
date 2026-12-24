@@ -231,6 +231,11 @@ class ExecutionStepper:
         ADD/CLAMP records on the stream (phase 9 ablation projections,
         tamped activations) are applied here. ``layer`` lets dynamic records
         choose per-layer payloads. All weight edits flow through :meth:`read`.
+
+        Streams: ``residual`` (every write, in every layer) and, for edits of
+        one object in one layer, ``act.blk.N.residual`` (the stream leaving
+        layer N), ``act.blk.N.ffn`` (its neurons, not for MoE layers) and
+        ``act.blk.N.head`` (heads x head_dim, before the output projection).
         """
         if self.patch_table is not None:
             return self.patch_table.apply_write(tensor, values, layer=layer)
@@ -456,6 +461,7 @@ class ExecutionStepper:
 
             values = ops.repeat_kv(v_cache[:, :n_pos], model.n_kv_repeat)
             attn = np.einsum("hp,hpd->hd", probs, values)
+            attn = self.write(f"act.blk.{lr.index}.head", attn, layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_VALUE_AGG, token_idx),
                             lr.attn_v, values=attn.copy())
 
@@ -474,6 +480,7 @@ class ExecutionStepper:
 
             ffn_out = yield from self._forward_ffn(lr, h, token_idx)
             x = self.write("residual", (x + ffn_out).astype(np.float32), layer=lr.index)
+            x = self.write(f"act.blk.{lr.index}.residual", x, layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.ffn_norm, values=x.copy())
 
@@ -505,13 +512,14 @@ class ExecutionStepper:
             yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                             lr.ffn_up, values=u.copy())
             a = (ops.silu(g) * u).astype(np.float32)
+            a = self.write(f"act.blk.{lr.index}.ffn", a, layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
                             lr.ffn_gate, values=a.copy())
         else:
             u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
             yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                             lr.ffn_up, values=u.copy())
-            a = ops.silu(u)
+            a = self.write(f"act.blk.{lr.index}.ffn", ops.silu(u), layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
                             lr.ffn_up, values=a.copy())
 

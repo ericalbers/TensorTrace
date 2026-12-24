@@ -60,6 +60,10 @@ class EditLedger:
             return None
         record = self._undo.pop()
         self.table.remove(record.tensor, record.index)
+        for earlier in reversed(self._undo):
+            if (earlier.tensor, earlier.index) == (record.tensor, record.index):
+                self.table.put(earlier)   # the edit that this one had replaced
+                break
         self._redo.append(record)
         return record
 

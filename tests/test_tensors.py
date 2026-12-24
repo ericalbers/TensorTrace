@@ -91,3 +91,16 @@ def test_errors(tiny_gguf_path: Path) -> None:
             t.dequantize(32)
         with pytest.raises(NotImplementedError):
             t.dequantize(([0, 1],))  # fancy indexing
+
+
+@pytest.mark.parametrize("name", ["tok_embd.weight", "blk.0.attn_q.weight"])
+@pytest.mark.parametrize("index", [
+    (slice(None), 7), (slice(None), slice(7, 8)), (slice(None), slice(8, 40)),
+    (slice(3, 9), slice(8, 40)), (slice(3, 4), slice(8, 40)), (slice(3, 9),), (5, 6)])
+def test_slices_match_the_full_tensor(tiny_gguf_path, name, index) -> None:
+    """Columns in particular: they are not one contiguous run of the file."""
+    with GGUFFile(tiny_gguf_path) as gguf:
+        tensor = gguf.tensor(name)
+        full = tensor.dequantize().copy()
+        np.testing.assert_array_equal(tensor.dequantize(index).reshape(-1),
+                                      full[index].reshape(-1))

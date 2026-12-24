@@ -1,9 +1,8 @@
 """Inspector panel (phase 7).
 
 Displays everything the user needs to know about a picked object: what it is,
-which tensor it maps to, the quantization layout, the exact value, nearby
-values in the same slice, the raw block bytes (hex), and — for residual
-channels — the contribution to the residual stream.
+its value, which weights feed it and how much each contributes, what it feeds
+in turn, and the tensors, quantization and raw block bytes behind that.
 
 The report is built by the pure :func:`inspector_sections` function (unit
 testable without Qt); :class:`InspectorPanel` renders it in a Qt panel.
@@ -16,6 +15,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime
+from tensortrace.exec.trace import (
+    ATTENDS, READS, WEIGHT, Link, ObjectTrace, PassRecorder, trace_object,
+)
 from tensortrace.scene import RowKind, SphereHit
 
 if TYPE_CHECKING:
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
 
 Section = tuple[str, list[str]]
+
+_TRACED = {RowKind.RESIDUAL: "residual", RowKind.HEAD: "head", RowKind.FFN: "ffn"}
 
 
 def _fmt_value(value: float) -> str:
@@ -45,102 +49,104 @@ def _hex_block(raw: bytes, width: int = 16, limit: int = 128) -> str:
     return "\n".join(lines)
 
 
+def _link_line(link: Link) -> str:
+    """One line of the "Feeds in" / "Flows out" lists."""
+    name = {"residual": f"layer {link.layer} channel {link.index}",
+            "ffn": f"layer {link.layer} neuron {link.index}",
+            "head": f"layer {link.layer} head {link.index}",
+            "token": f"token {link.index + 1}",
+            "embedding": f"embedding channel {link.index}"}[link.kind]
+    if link.how == ATTENDS:
+        return f"  {name:<24} {link.amount:>9.1%} of its attention"
+    if link.how == READS:
+        return f"  {name:<24} {link.amount:>9.3f} query strength"
+    if link.how == WEIGHT:
+        return f"  {name:<24} weight {link.amount:+.4f}"
+    if link.weight is None:
+        return f"  {name:<24} {link.amount:+9.3f}"
+    return f"  {name:<24} {link.amount:+9.3f}  (weight {link.weight:+.4f})"
+
+
+def _feeding_tensors(hit: SphereHit, stepper: "ExecutionStepper | None"
+                     ) -> list[tuple[str, int]]:
+    """(weight tensor, first row) of the weights that compute the object."""
+    if hit.kind == RowKind.TOKEN:
+        return []
+    if stepper is None or stepper.model.layers[hit.layer].is_moe:
+        return [(hit.tensor, 0)]
+    roles, index = stepper.model.layers[hit.layer], hit.index[0]
+    return {
+        RowKind.RESIDUAL: [(roles.attn_o, index), (roles.ffn_down, index)],
+        RowKind.HEAD: [(roles.attn_q, index * stepper.model.head_dim)],
+        RowKind.FFN: [(name, index) for name in (roles.ffn_gate, roles.ffn_up) if name],
+    }[hit.kind]
+
+
 def inspector_sections(
     hit: SphereHit,
     gguf: "GGUFFile | None",
     stepper: "ExecutionStepper | None" = None,
+    trace: ObjectTrace | None = None,
+    record: PassRecorder | None = None,
 ) -> list[Section]:
-    """Build the inspector report as a list of (title, lines) sections."""
-    sections: list[Section] = []
+    """Build the inspector report as a list of (title, lines) sections.
 
+    ``trace`` supplies the weights feeding the object and what it feeds;
+    ``record`` the state of the stream around it.
+    """
     kind_label = {
         RowKind.RESIDUAL: "residual channel",
-        RowKind.FFN: "ffn activation",
+        RowKind.FFN: "ffn neuron",
         RowKind.HEAD: "attention head",
         RowKind.TOKEN: "token",
     }[hit.kind]
+    sections: list[Section] = [("Object", [f"  {hit.name} ({kind_label})"])]
 
-    sections.append(("Object", [
-        f"  {kind_label} in layer {hit.layer}",
-        f"  row: {hit.kind.name.lower()}",
-    ]))
-
-    tensor = hit.tensor
-    sections.append(("Tensor", [f"  {tensor}"]))
-
-    info = gguf.tensor_infos.get(tensor) if gguf is not None else None
-    if info is not None:
-        if info.is_quantized:
-            quant = (f"  {info.qtype.name} · block {info.block_size} "
-                     f"· {info.n_blocks} blocks · {info.n_bytes} bytes")
-        else:
-            quant = f"  {info.qtype.name} · full precision · {info.n_bytes} bytes"
-        sections.append(("Quantization", [quant]))
-        sections.append(("Shape", [f"  {str(info.shape)}"]))
-
-    sections.append(("Index", [f"  {hit.index}"]))
-
-    value_color = "+" if hit.value >= 0 else "-"
-    sections.append(("Value", [f"  {value_color} {_fmt_value(hit.value)}"]))
-
-    # Nearby values in the source tensor's row (context for the picked
-    # element). For 2-D+ tensors the flat index is unraveled and the
-    # neighborhood is taken along the last axis of the containing row.
-    if gguf is not None and tensor in gguf.tensor_infos and hit.kind != RowKind.TOKEN:
-        info = gguf.tensor_infos[tensor]
-        flat = hit.index[0]
-        values: np.ndarray
-        if len(info.shape) >= 2:
-            row, col = np.unravel_index(flat, info.shape)[0], np.unravel_index(flat, info.shape)[-1]
-            lo = max(0, col - 4)
-            hi = min(info.shape[-1], col + 5)
-            values = gguf.tensor(tensor).dequantize((row, slice(lo, hi))).reshape(-1)
-            base = lo
-            marker = col
-            title = f"Weight row {row}, columns {lo}..{hi - 1}"
-        else:
-            lo = max(0, flat - 4)
-            hi = min(info.n_elements, flat + 5)
-            values = gguf.tensor(tensor).dequantize((slice(lo, hi),)).reshape(-1)
-            base = lo
-            marker = flat
-            title = f"Elements {lo}..{hi - 1}"
-        lines = []
-        for j, v in enumerate(values):
-            mark = ">" if base + j == marker else " "
-            lines.append(f"  {mark} [{base + j:>8d}]  {_fmt_value(float(v))}")
-        sections.append((title, lines))
-
-    # Raw bytes of the block containing the picked element.
-    if gguf is not None and info is not None and info.is_quantized:
-        from tensortrace.gguf import dequant
-
-        block = hit.index[0] // info.block_size
-        ts = dequant.type_size(info.qtype)
-        raw = bytes(gguf.read_tensor_bytes(tensor)[block * ts: (block + 1) * ts])
-        sections.append((f"Raw block {block} ({ts} bytes)", [
-            *_hex_block(raw).splitlines()]))
-
-    # Residual-stream contribution for residual channels.
-    if hit.kind == RowKind.RESIDUAL and stepper is not None:
-        residual = stepper.residual
-        if residual is not None:
-            norm = float(np.linalg.norm(residual))
-            share = abs(hit.value) / norm if norm > 0 else 0.0
-            sections.append(("Residual contribution", [
-                f"  |value|        {abs(hit.value):.6f}",
-                f"  stream L2      {norm:.6f}",
-                f"  share          {share:.4%}",
-            ]))
-
+    if hit.kind == RowKind.TOKEN:
+        return sections
     if hit.kind == RowKind.HEAD:
-        sections.append(("Attention", [
-            f"  head {hit.index[0]} of {gguf.tensor_infos[tensor].shape[0] if gguf and tensor in gguf.tensor_infos else '?'} heads"
-            if gguf and tensor in gguf.tensor_infos
-            else f"  head {hit.index[0]}",
-            f"  reach-back weight  {_fmt_value(hit.value)}",
+        sections.append(("Attention", [f"  reach-back weight  {_fmt_value(hit.value)}"]))
+    else:
+        sections.append(("Value", [f"  {_fmt_value(hit.value)}"]))
+
+    if trace is not None:
+        note = "" if trace.measured else ": largest weights, not computed yet for this token"
+        if hit.kind == RowKind.FFN and trace.measured:
+            note = ": weight x input, summed by its gate"
+        if trace.inputs:
+            sections.append((f"Feeds in{note}", [_link_line(i) for i in trace.inputs]))
+        if trace.outputs:
+            note = "" if trace.measured else ": largest weights"
+            sections.append((f"Flows out{note}", [_link_line(o) for o in trace.outputs]))
+
+    run = record.layers.get(hit.layer) if record is not None else None
+    if hit.kind == RowKind.RESIDUAL and run is not None and run.after is not None:
+        norm = float(np.linalg.norm(run.after))
+        share = abs(float(run.after[hit.index[0]])) / norm if norm > 0 else 0.0
+        sections.append((f"Share of the stream leaving layer {hit.layer}", [
+            f"  stream L2      {norm:.6f}",
+            f"  share          {share:.4%}",
         ]))
 
+    # The tensors behind it, and the bytes where its weights begin.
+    for tensor, row in _feeding_tensors(hit, stepper):
+        info = gguf.tensor_infos.get(tensor) if gguf is not None else None
+        if info is None:
+            continue
+        lines = [f"  row {row} of {info.shape}"]
+        if info.is_quantized:
+            from tensortrace.gguf import dequant
+
+            block = row * info.shape[-1] // info.block_size
+            size = dequant.type_size(info.qtype)
+            raw = bytes(gguf.read_tensor_bytes(tensor)[block * size: (block + 1) * size])
+            lines += [f"  {info.qtype.name} · block {info.block_size} "
+                      f"· {info.n_blocks} blocks · {info.n_bytes} bytes",
+                      f"  first block of that row ({size} bytes):",
+                      *_hex_block(raw).splitlines()]
+        else:
+            lines.append(f"  {info.qtype.name} · full precision · {info.n_bytes} bytes")
+        sections.append((f"Weights: {tensor}", lines))
     return sections
 
 
@@ -165,8 +171,17 @@ def parse_edit_value(text: str, op: EditOp) -> float | tuple[float, ...]:
     return float(stripped)
 
 
+def editable_ops(hit: SphereHit, moe: bool = False) -> tuple[EditOp, ...]:
+    """The edits that make sense for an object (``moe``: in an expert layer)."""
+    if hit.kind == RowKind.HEAD:
+        return (EditOp.ZERO, EditOp.SCALE)   # a whole output vector, not a number
+    if hit.kind == RowKind.TOKEN or (hit.kind == RowKind.FFN and moe):
+        return ()   # expert neurons are only reported in aggregate
+    ops = (EditOp.SET, EditOp.ZERO, EditOp.SCALE, EditOp.ADD, EditOp.CLAMP)
+    return ops + (EditOp.FREEZE,) if hit.kind == RowKind.RESIDUAL else ops
+
+
 def build_edit(
-    gguf: "GGUFFile | None",
     hit: SphereHit,
     op: EditOp,
     value: float | tuple[float, ...],
@@ -174,40 +189,29 @@ def build_edit(
     created_at,
     label: str = "",
 ) -> EditRecord:
-    """Build a full EditRecord for a picked object.
+    """Build the EditRecord that changes a picked object itself.
 
-    Flat sphere indices are unraveled into full-rank tensor coordinates so
-    the patch table's coordinate frames line up with the executor's reads.
-    Quantized single-element edits retain the original dequantized value
-    and the raw block bytes (exact bake revert, Part II §16). FREEZE edits
-    target the residual write choke point instead of a weight tensor.
+    It applies where the executor writes the object: one neuron's activation,
+    one head's output, or one channel of the stream leaving that layer. FREEZE
+    pins the channel in every layer, at both of each layer's writes.
     """
+    if op not in editable_ops(hit):
+        raise ValueError(f"cannot {op.name.lower()} {hit.name}")
+    number = int(hit.index[0])
     if op == EditOp.FREEZE:
-        tensor, index = "residual", (int(hit.index[0]),)
-        original_value, original_block = None, None
+        tensor, index = "residual", (number,)
+    elif hit.kind == RowKind.HEAD:
+        tensor, index = f"act.blk.{hit.layer}.head", (number, slice(None))
     else:
-        tensor = hit.tensor
-        info = gguf.tensor_infos.get(tensor) if gguf is not None else None
-        if info is not None and len(info.shape) >= 2:
-            coords = np.unravel_index(int(hit.index[0]), info.shape)
-            index = tuple(int(c) for c in coords)
-        else:
-            index = (int(hit.index[0]),)
-        original_value = None
-        if gguf is not None and tensor in gguf.tensor_infos:
-            element = gguf.tensor(tensor).dequantize(index)
-            original_value = float(np.asarray(element).reshape(-1)[0])
-        original_block = None
-        if info is not None and info.is_quantized and original_value is not None:
-            from tensortrace.gguf import dequant
-            ts = dequant.type_size(info.qtype)
-            block = int(hit.index[0]) // info.block_size
-            original_block = bytes(gguf.read_tensor_bytes(tensor)[block * ts:(block + 1) * ts])
-    scope = EditScope.ACTIVATION if tensor == "residual" else EditScope.WEIGHT
+        stream = "residual" if hit.kind == RowKind.RESIDUAL else "ffn"
+        tensor, index = f"act.blk.{hit.layer}.{stream}", (number,)
+    if not label:
+        target = f"channel {number} in every layer" if op == EditOp.FREEZE else hit.name
+        label = f"{op.name.title()} {target}"
     return EditRecord(
-        tensor=tensor, index=index, op=op, value=value, scope=scope,
+        tensor=tensor, index=index, op=op, value=value, scope=EditScope.ACTIVATION,
         lifetime=lifetime, label=label, created_at=created_at,
-        original_value=original_value, original_block=original_block)
+        original_value=float(hit.value))
 
 
 class InspectorPanel:
@@ -225,7 +229,9 @@ class InspectorPanel:
 
         self.gguf = gguf
         self.stepper = None
+        self.record: PassRecorder | None = None
         self.current_hit: SphereHit | None = None
+        self.on_fly = None        # callable()
         self.on_apply = None      # callable(hit, op, value, lifetime)
         self.on_undo = None       # callable()
         self.on_redo = None
@@ -242,14 +248,21 @@ class InspectorPanel:
         font = QFont("Monospace")
         font.setStyleHint(QFont.StyleHint.TypeWriter)
         self._body.setFont(font)
-        layout.addWidget(self._title)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self._title, 1)
+        self.fly_button = QPushButton("Fly to it (F)")
+        self.fly_button.setToolTip(
+            "center it, with everything that flows in and out of it;\n"
+            "any View button goes back")
+        self.fly_button.setEnabled(False)
+        self.fly_button.clicked.connect(lambda: self.on_fly and self.on_fly())
+        title_row.addWidget(self.fly_button)
+        layout.addLayout(title_row)
         layout.addWidget(self._body)
 
         # edit bar
         self._edit_row = QHBoxLayout()
         self.op_combo = QComboBox()
-        for op in EditOp:
-            self.op_combo.addItem(op.name.title(), op)
         self.value_edit = QLineEdit()
         self.value_edit.setPlaceholderText("value (lo,hi for clamp)")
         self.value_edit.setMinimumWidth(80)
@@ -280,20 +293,48 @@ class InspectorPanel:
 
         self.widget = widget
 
-    def set_stepper(self, stepper) -> None:
+    def set_stepper(self, stepper, record: PassRecorder | None = None) -> None:
         self.stepper = stepper
+        self.record = record
+
+    def trace(self, hit: SphereHit) -> ObjectTrace | None:
+        """What flows in and out of an object (``None`` for tokens)."""
+        if hit.kind not in _TRACED or self.stepper is None or self.record is None:
+            return None
+        return trace_object(self.stepper, self.record, _TRACED[hit.kind],
+                            hit.layer, hit.index[0])
 
     def show_hit(self, hit: SphereHit) -> None:
+        """Show an object; calling it again refreshes the values."""
         self.current_hit = hit
-        self.apply_button.setEnabled(True)
-        sections = inspector_sections(hit, self.gguf, self.stepper)
-        self._title.setText(
-            f"Inspector — {hit.tensor} · {hit.kind.name.lower()} · layer {hit.layer}")
-        self._body.setPlainText(inspector_text(sections))
+        self.fly_button.setEnabled(True)
+        self._offer_ops(hit)
+        text = inspector_text(inspector_sections(
+            hit, self.gguf, self.stepper, self.trace(hit), self.record))
+        self._title.setText(hit.name[0].upper() + hit.name[1:])
+        if text != self._body.toPlainText():
+            scroll = self._body.verticalScrollBar().value()
+            self._body.setPlainText(text)
+            self._body.verticalScrollBar().setValue(scroll)
+
+    def _offer_ops(self, hit: SphereHit) -> None:
+        """List the edits this object supports, keeping the chosen one."""
+        moe = self.stepper is not None and hit.layer >= 0 and (
+            self.stepper.model.layers[hit.layer].is_moe)
+        ops = editable_ops(hit, moe)
+        if ops != tuple(self.op_combo.itemData(i) for i in range(self.op_combo.count())):
+            chosen = self.op_combo.currentData()
+            self.op_combo.clear()
+            for op in ops:
+                self.op_combo.addItem(op.name.title(), op)
+            if chosen in ops:
+                self.op_combo.setCurrentIndex(ops.index(chosen))
+        self.apply_button.setEnabled(bool(ops))
 
     def clear(self) -> None:
         self.current_hit = None
         self.apply_button.setEnabled(False)
+        self.fly_button.setEnabled(False)
         self._title.setText("Inspector — click a sphere to inspect")
         self._body.setPlainText("")
 

@@ -22,7 +22,7 @@ from numpy.typing import NDArray
 
 from .apply import apply_many, apply_record
 from .lifetime import should_expire
-from .records import EditOp, EditRecord
+from .records import EditOp, EditRecord, Lifetime
 
 if TYPE_CHECKING:
     from tensortrace.exec.events import ExecPoint
@@ -138,11 +138,20 @@ class PatchTable:
             self._order.clear()
             self._baked.clear()
 
-    def copy(self) -> "PatchTable":
-        """Deep-enough copy for branch replays (records are immutable)."""
+    def copy(self, replay_from: "ExecPoint | None" = None) -> "PatchTable":
+        """Deep-enough copy for branch replays (records are immutable).
+
+        TOKEN edits last for the token they are replayed into (Part II §13):
+        with ``replay_from`` they count as made there, rather than expiring
+        because the replay starts after the token they were made on.
+        """
+        from dataclasses import replace
+
         clone = PatchTable()
         with self._lock:
             for record in self._order:
+                if replay_from is not None and record.lifetime == Lifetime.TOKEN:
+                    record = replace(record, created_at=replay_from)
                 clone.put(record)
         return clone
 
@@ -308,7 +317,7 @@ class PatchTable:
                     if computed is None:
                         continue
                     record = replace(record, value=computed, dynamic=None)
-                out = apply_record(record, out, (slice(0, out.shape[0]),))
+                out = apply_record(record, out, tuple(slice(0, n) for n in out.shape))
         return out
 
 

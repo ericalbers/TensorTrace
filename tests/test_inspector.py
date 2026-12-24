@@ -6,7 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-from tensortrace.exec import CharTokenizer, ExecutionStepper, ModelDesc
+from tensortrace.exec import (
+    CharTokenizer, ExecutionStepper, ModelDesc, PassRecorder, trace_object,
+)
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import RowKind, SceneGraph
 from tensortrace.ui.inspector import inspector_sections, inspector_text
@@ -14,80 +16,60 @@ from tensortrace.ui.inspector import inspector_sections, inspector_text
 VOCAB = 64
 
 
-def _run(model_path: Path):
-    gguf = GGUFFile(model_path)
-    graph = SceneGraph(ModelDesc.from_gguf(gguf), max_tokens=16)
-    stepper = ExecutionStepper(gguf, CharTokenizer(VOCAB))
-    for ev in stepper.run("ab"):
-        graph.on_event(ev)
-    return gguf, graph, stepper
+def _report(path: Path, kind: RowKind, layer: int, index: int, prompt: str = "ab"):
+    with GGUFFile(path) as gguf:
+        graph = SceneGraph(ModelDesc.from_gguf(gguf), max_tokens=16)
+        stepper = ExecutionStepper(gguf, CharTokenizer(VOCAB))
+        record = PassRecorder(stepper.model)
+        for ev in stepper.run(prompt) if prompt else ():
+            graph.on_event(ev)
+            record.on_event(ev)
+        hit = graph.lookup(kind, layer, index)
+        name = {RowKind.RESIDUAL: "residual", RowKind.HEAD: "head",
+                RowKind.FFN: "ffn"}[kind]
+        trace = trace_object(stepper, record, name, layer, index)
+        sections = dict(inspector_sections(hit, gguf, stepper, trace, record))
+        return sections, trace, hit, gguf.tensor(
+            "blk.1.ffn_gate.weight").dequantize().copy()
 
 
-def test_inspector_report_sections(llama_model_path: Path) -> None:
-    gguf, graph, stepper = _run(llama_model_path)
-    try:
-        hit = graph.lookup(RowKind.RESIDUAL, 0, 5)
-        assert hit is not None
-        sections = inspector_sections(hit, gguf, stepper)
-        titles = [t for t, _ in sections]
-        assert titles[0] == "Object"
-        assert "Tensor" in titles
-        assert "Shape" in titles
-        assert "Index" in titles
-        assert "Value" in titles
-        assert any(title.startswith("Weight row") or title.startswith("Elements")
-                   for title in titles)
-        assert "Residual contribution" in titles
-
-        text = inspector_text(sections)
-        assert "blk.0.attn_output.weight" in text
-        assert "[Value]" in text
-        assert "residual channel" in text
-        # neighbor list marks the picked element
-        assert "> [" in text
-    finally:
-        gguf.close()
+def _find(sections, start):
+    return next(lines for title, lines in sections.items() if title.startswith(start))
 
 
-def test_inspector_neighbors_match_tensor_values(llama_model_path: Path) -> None:
-    gguf, graph, stepper = _run(llama_model_path)
-    try:
-        hit = graph.lookup(RowKind.RESIDUAL, 1, 20)
-        assert hit is not None
-        sections = inspector_sections(hit, gguf, stepper)
-        neighbors = next(lines for title, lines in sections
-                         if title.startswith("Weight row") or title.startswith("Elements"))
-        # the picked value line must equal the tensor's own dequantized value
-        full = gguf.tensor(hit.tensor).dequantize()
-        shape = gguf.tensor_infos[hit.tensor].shape
-        row, col = np.unravel_index(20, shape)[0], np.unravel_index(20, shape)[-1]
-        lo = max(0, col - 4)
-        picked_line = next(line for line in neighbors if line.startswith("  >"))
-        assert f"{full[row, col]:+.6f}" in picked_line
-    finally:
-        gguf.close()
+def test_channel_report(llama_model_path: Path) -> None:
+    sections, _, hit, _ = _report(llama_model_path, RowKind.RESIDUAL, 0, 5)
+    text = inspector_text(list(sections.items()))
+    assert "layer 0 channel 5 (residual channel)" in text
+    assert f"{hit.value:+.6f}" in sections["Value"][0]
+    assert any("embedding channel 5" in line for line in _find(sections, "Feeds in"))
+    assert any("layer 1 head" in line for line in _find(sections, "Flows out"))
+    assert "Share of the stream leaving layer 0" in sections
+    # both matrices that write the channel, at its own row
+    assert "row 5 of" in _find(sections, "Weights: blk.0.attn_output.weight")[0]
+    assert "row 5 of" in _find(sections, "Weights: blk.0.ffn_down.weight")[0]
+    assert "block" not in text  # fixture weights are F32 (no blocks)
 
 
-def test_inspector_head_hit_has_attention_section(llama_model_path: Path) -> None:
-    gguf, graph, stepper = _run(llama_model_path)
-    try:
-        hit = graph.lookup(RowKind.HEAD, 0, 2)
-        assert hit is not None
-        sections = inspector_sections(hit, gguf, stepper)
-        titles = [t for t, _ in sections]
-        assert "Attention" in titles
-        assert "reach-back weight" in inspector_text(sections)
-    finally:
-        gguf.close()
+def test_neuron_report_lists_the_weights_that_feed_it(llama_model_path: Path) -> None:
+    sections, trace, _, gate = _report(llama_model_path, RowKind.FFN, 1, 20)
+    lines = _find(sections, "Feeds in")
+    for line, link in zip(lines, trace.inputs, strict=True):
+        assert f"channel {link.index} " in line
+        assert f"(weight {gate[20, link.index]:+.4f})" in line
 
 
-def test_inspector_raw_block_bytes(llama_model_path: Path) -> None:
-    gguf, graph, stepper = _run(llama_model_path)
-    try:
-        hit = graph.lookup(RowKind.RESIDUAL, 0, 0)
-        assert hit is not None
-        sections = inspector_sections(hit, gguf, stepper)
-        titles = [t for t, _ in sections]
-        assert "Raw block" not in titles  # fixture weights are F32 (no blocks)
-    finally:
-        gguf.close()
+def test_head_report_shows_attention(llama_model_path: Path) -> None:
+    sections, *_ = _report(llama_model_path, RowKind.HEAD, 0, 2)
+    assert "reach-back weight" in sections["Attention"][0]
+    lines = _find(sections, "Feeds in")
+    assert any("query strength" in line for line in lines)
+    assert any("of its attention" in line for line in lines)
+
+
+def test_report_before_running_shows_weights_only(llama_model_path: Path) -> None:
+    sections, trace, _, gate = _report(llama_model_path, RowKind.FFN, 1, 20, prompt="")
+    assert not trace.measured
+    assert any("largest weights" in title for title in sections)
+    strongest = int(np.argmax(np.abs(gate[20])))
+    assert f"channel {strongest} " in _find(sections, "Feeds in")[0]
