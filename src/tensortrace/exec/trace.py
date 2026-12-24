@@ -69,6 +69,7 @@ class LayerPass:
     ffn_in: np.ndarray | None = None       # normalized stream the FFN read
     neurons: np.ndarray | None = None
     before: np.ndarray | None = None       # the stream entering the layer
+    mid: np.ndarray | None = None          # the stream between attention and FFN
     after: np.ndarray | None = None        # the stream leaving it
 
 
@@ -110,6 +111,8 @@ class PassRecorder:
             self._stream = ev.values
             if ev.tensor == roles.ffn_norm:
                 run.after = ev.values
+            else:
+                run.mid = ev.values
 
 
 def trace_object(stepper: "ExecutionStepper", record: PassRecorder, kind: str,

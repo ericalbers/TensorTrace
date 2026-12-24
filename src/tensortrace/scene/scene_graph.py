@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 from numpy.typing import NDArray
@@ -43,6 +43,9 @@ from tensortrace.exec.model import ModelDesc
 from tensortrace.exec.trace import ATTENDS, READS, ObjectTrace
 
 from tensortrace.edits import EditOp, EditRecord, EditScope
+
+if TYPE_CHECKING:
+    from tensortrace.analysis import LayerDiff
 
 _IDLE_COLOR = np.array([46, 50, 60, 255], dtype=np.uint8)
 _POSITIVE = (255, 150, 60)
@@ -246,8 +249,11 @@ class SceneGraph:
         self.edit_originals: dict[tuple[RowKind, int], Float32Array] = {}
         self.tinted_layers: set[int] = set()
         self.edit_count = 0
-        self.diff_values: dict[int, Float32Array] = {}
+        self.diff_values: dict[tuple[RowKind, int], Float32Array] = {}
+        self.diff_scales: dict[tuple[RowKind, int], float] = {}
         self.diff_mode = False
+        self.chain: list[tuple[RowKind, int, int]] = []   # kind, layer, index
+        self.chain_dirty = False
 
         self._build_rows()
 
@@ -319,8 +325,11 @@ class SceneGraph:
         n, total = len(row.centers), row.n_source
         if total <= n or row.full is None:
             return
+        strength = np.abs(row.full[:total])
+        if (row.kind, row.layer) in self.diff_scales:   # the most changed instead
+            strength = self.diff_values[(row.kind, row.layer)][:total]
         groups = np.arange(total) * n // total
-        order = np.lexsort((-np.abs(row.full[:total]), groups))
+        order = np.lexsort((-strength, groups))
         chosen = order[np.searchsorted(groups, np.arange(n))].astype(np.int64)
         for sphere, channel in (*row.pins.items(), *row.held.items()):
             chosen[sphere] = channel
@@ -499,6 +508,8 @@ class SceneGraph:
         if self.focus is not None:
             for item in self._focus_objects()[1:]:
                 hold(*item)
+        for item in self.chain:
+            hold(*item)
         for key, row in self.rows.items():
             if held[key] != row.held:
                 row.held = held[key]
@@ -672,26 +683,87 @@ class SceneGraph:
 
     def set_diff(self, residual_diffs: dict[int, Float32Array]) -> None:
         """Diff heat overlay: residual rows colored by per-channel |Δ|."""
-        self.diff_values = {layer: np.asarray(d, dtype=np.float32).reshape(-1)
+        self.diff_values = {(RowKind.RESIDUAL, layer): np.asarray(d, np.float32).reshape(-1)
                             for layer, d in residual_diffs.items() if d.any()}
+        self.diff_scales = {}
         self.diff_mode = bool(self.diff_values)
 
+    def set_changes(self, changes: dict[int, LayerDiff]) -> None:
+        """Show every row by how much it differs from a reference pass.
+
+        Colors are relative to a large value of the same layer, so layers can
+        be compared. Rows without a difference to show go dark.
+        """
+        self.diff_values, self.diff_scales = {}, {}
+        for layer, diff in changes.items():
+            for kind, values, scale in zip(
+                    (RowKind.RESIDUAL, RowKind.FFN, RowKind.HEAD),
+                    (diff.stream, diff.neurons, diff.heads), diff.scales):
+                if values is not None:
+                    self.diff_values[(kind, layer)] = values
+                    self.diff_scales[(kind, layer)] = scale
+        self.flows_dirty = self.flows_dirty or not self.diff_mode  # they are hidden now
+        self.diff_mode = True
+        self._refresh_all_channels()
+
     def clear_diff(self) -> None:
-        self.diff_values.clear()
+        had_changes = self.showing_changes
+        self.flows_dirty = self.flows_dirty or had_changes
+        self.diff_values, self.diff_scales = {}, {}
         self.diff_mode = False
+        if had_changes:
+            self._refresh_all_channels()
+
+    def _refresh_all_channels(self) -> None:
+        for row in self.rows.values():
+            if row.full is not None:
+                self._refresh_channels(row)
+
+    @property
+    def showing_changes(self) -> bool:
+        return self.diff_mode and (bool(self.diff_scales) or not self.diff_values)
+
+    def _heat(self, row: SphereRow) -> Float32Array | None:
+        """How different each sphere is, 0..1 (``None``: not in a diff view)."""
+        if not self.diff_mode or row.kind == RowKind.TOKEN:
+            return None
+        key = (row.kind, row.layer)
+        diff = self.diff_values.get(key)
+        if diff is None:
+            return np.zeros(len(row.centers), np.float32) if self.showing_changes else None
+        heat = self._sample(row, diff)
+        if key in self.diff_scales:
+            return np.minimum(heat / self.diff_scales[key], 1.0)
+        return (heat / max(float(heat.max()), 1e-12)) ** 0.5
+
+    def shown_radii(self, row: SphereRow) -> Float32Array:
+        """Sphere sizes as drawn: by difference while changes are shown."""
+        heat = self._heat(row) if self.showing_changes else None
+        return row.radii if heat is None else (0.03 + 0.15 * heat).astype(np.float32)
+
+    def set_chain(self, objects: list[tuple[RowKind, int, int]]) -> None:
+        """Draw a line through these objects, in order from the output down."""
+        if objects != self.chain:
+            self.chain = list(objects)
+            self.chain_dirty = True
+            self._hold_channels()
+
+    def chain_points(self) -> Float32Array:
+        """From above the last layer through every object of the chain."""
+        top = [0.0, 0.0, (self.model.n_layers + 0.5) * self.layer_gap]
+        return np.array([top] + [
+            self.rows[(kind, layer)].centers[
+                self.sphere_of(self.rows[(kind, layer)], index)]
+            for kind, layer, index in self.chain], dtype=np.float32)
 
     def glyph_colors(self, row: SphereRow) -> NDArray[np.uint8]:
         out = np.repeat(row.colors, self.template_size, axis=0)
-        if self.diff_mode and row.kind == RowKind.RESIDUAL:
-            diff = self.diff_values.get(row.layer)
-            if diff is not None:
-                heat = self._sample(row, diff)
-                peak = max(float(heat.max()), 1e-12)
-                t = (heat / peak) ** 0.5
-                heat_rgb = np.column_stack([
-                    (20 + 235 * t), (30 + 110 * t), (20 + 20 * t),
-                ]).astype(np.uint8)
-                out[:, :3] = np.repeat(heat_rgb, self.template_size, axis=0)
+        t = self._heat(row)
+        if t is not None:
+            heat_rgb = np.column_stack([
+                (20 + 235 * t), (30 + 110 * t), (20 + 20 * t),
+            ]).astype(np.uint8)
+            out[:, :3] = np.repeat(heat_rgb, self.template_size, axis=0)
         lit = self.focus_lit.get((row.kind, row.layer))
         if lit is not None:
             dim = np.ones(len(row.centers), dtype=bool)

@@ -13,7 +13,7 @@ wraps it in a desktop-debugger layout:
 
 Keyboard: **F10** step over, **F11** step into, **Shift+F11** next layer,
 **F8** next token, **F6** play/pause, **F5** continue, **F7** interesting bits,
-**F** fly to the selected object, plus the WASD/EQ fly keys in the viewport.
+**F** fly to the selected object, **F9** replay, **F4** trace the prediction, plus the WASD/EQ fly keys in the viewport.
 """
 
 from __future__ import annotations
@@ -28,9 +28,14 @@ from tensortrace.exec import (
     BreakpointManager,
     CharTokenizer,
     ExecutionStepper,
+    Explainer,
     FlowTracer,
     LlamaCppTokenizer,
     PassRecorder,
+    Recording,
+    chain_text,
+    explanation_log,
+    model_info,
 )
 from tensortrace.exec.events import ExecPoint, OpType, StepEvent
 from tensortrace.edits import (
@@ -44,7 +49,7 @@ from tensortrace.edits import (
     TampRule,
     apply_chain,
 )
-from tensortrace.analysis import InterventionLog
+from tensortrace.analysis import InterventionLog, RecordingDiff, layer_diff
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import VIEWS, RowKind, SceneGraph, SceneRenderer, SpherePicker
 
@@ -53,12 +58,13 @@ from .inspector import InspectorPanel, build_edit
 try:
     from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
-        QApplication, QComboBox, QDockWidget, QHBoxLayout, QLabel, QLineEdit,
+        QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
         QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QToolBar,
         QVBoxLayout, QWidget,
     )
 
     from .flow_panels import OperationBar, PredictionPanel
+    from .recordings import ChainPanel, RecordingsPanel, Timeline
     from .token_strip import TokenStrip
     _QT_AVAILABLE = True
 except ImportError:  # pragma: no cover - Qt is optional at import time
@@ -81,6 +87,7 @@ class ExecutionController(QObject):
     stream_finished = Signal()
     error = Signal(str)
     checkpoint_ready = Signal(object)
+    explained = Signal(object, object)   # recording, Explanation
     run_started = Signal(int)   # the run id passed with "start"
     idle = Signal(str)          # why it stopped early: a breakpoint, or ""
     command = Signal(str, object)
@@ -95,6 +102,8 @@ class ExecutionController(QObject):
         self.trace_flow = True      # attach flow edges to events
         self.breakpoints = BreakpointManager()
         self.interrupt = threading.Event()
+        self.explainer = Explainer(self.stepper)
+        self.stop_explaining = threading.Event()
         self._matched: Breakpoint | None = None  # breakpoint the last event matched
         self.command.connect(self._dispatch)
 
@@ -116,6 +125,14 @@ class ExecutionController(QObject):
                 ))
             elif name == "clear_breakpoints":
                 self.breakpoints.clear()
+            elif name == "explain":
+                recording, positions = payload
+                for position in positions:
+                    found = self.explainer.explain(recording, position,
+                                                   stop=self.stop_explaining.is_set)
+                    if found is None:
+                        break
+                    self.explained.emit(recording, found)
             elif name == "snapshot":
                 self.checkpoint_ready.emit(self.stepper.snapshot(
                     created_at=self.stepper.current_event.point
@@ -194,6 +211,13 @@ class ExecutionController(QObject):
                 return ""
         return ""
 
+
+#: Recorded bytes after which a run is no longer recorded, and after which the
+#: session forgets its oldest recordings.
+RUN_LIMIT = 1_000_000_000
+SESSION_LIMIT = 2_000_000_000
+
+_ROWS = {"residual": RowKind.RESIDUAL, "ffn": RowKind.FFN, "head": RowKind.HEAD}
 
 _PLAY_TEXT = "▶ Play (F6)"
 _PAUSE_TEXT = "❚❚ Pause (F6)"
@@ -286,8 +310,12 @@ class TensorTraceShell(QObject):
         self.start_button.clicked.connect(self._start)
         prompt_row.addWidget(self.start_button)
         layout.addLayout(prompt_row)
-        self.tokens = TokenStrip(self._run_to_token)
+        self.tokens = TokenStrip(self._go_to_token)
         layout.addWidget(self.tokens.widget)
+        self.timeline = Timeline()
+        self.timeline.replay_button.clicked.connect(self._toggle_replay)
+        self.timeline.slider.valueChanged.connect(self._scrub)
+        layout.addWidget(self.timeline.widget)
 
         step_row = QHBoxLayout()
         self.over_button = QPushButton("Step Over (F10)")
@@ -401,7 +429,23 @@ class TensorTraceShell(QObject):
         tools_dock = QDockWidget("Breakpoints && edits", self._window)
         tools_dock.setWidget(tools)
         self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, tools_dock)
+        self.recordings = RecordingsPanel()
+        self.recordings.on_object = self._visit
+        self.recordings.show_button.clicked.connect(self._show_selected_recording)
+        self.recordings.compare_button.clicked.connect(self._compare_with_selected)
+        self.recordings.save_button.clicked.connect(lambda: self._save_recording())
+        self.recordings.open_button.clicked.connect(lambda: self._open_recording())
+        self.chains = ChainPanel()
+        self.chains.on_object = self._visit
+        self.chains.trace_button.clicked.connect(self._trace_prediction)
+        self.chains.trace_all_button.clicked.connect(self._trace_all)
+        self.chains.log_button.clicked.connect(lambda: self._save_chain_log())
         self._window.tabifyDockWidget(inspector_dock, tools_dock)
+        for title, panel in (("Chain", self.chains), ("Recordings", self.recordings)):
+            dock = QDockWidget(title, self._window)
+            dock.setWidget(panel.widget)
+            self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+            self._window.tabifyDockWidget(inspector_dock, dock)
         inspector_dock.raise_()
 
         # -- worker thread --------------------------------------------------------
@@ -420,6 +464,7 @@ class TensorTraceShell(QObject):
         self.controller.error.connect(self._on_error, Qt.ConnectionType.QueuedConnection)
         self.controller.run_started.connect(self._on_run_started, Qt.ConnectionType.QueuedConnection)
         self.controller.idle.connect(self._on_idle, Qt.ConnectionType.QueuedConnection)
+        self.controller.explained.connect(self._on_explained, Qt.ConnectionType.QueuedConnection)
         self.controller.checkpoint_ready.connect(self._on_checkpoint, Qt.ConnectionType.QueuedConnection)
         self.worker_thread.start()
 
@@ -442,7 +487,23 @@ class TensorTraceShell(QObject):
         self._playing = False
         self._last_step = 0.0
         self._last_event: StepEvent | None = None
-        self._next_id: int | None = None  # greedy choice from the last logits
+        # -- recordings: `shown` is on screen, up to event `_cursor`. While the
+        # -- live run is shown at its end, new events are drawn as they come.
+        self._model_info = model_info(self.gguf, self.desc)
+        self.live: Recording | None = None
+        self.shown: Recording | None = None
+        self._cursor = -1
+        self.diff: RecordingDiff | None = None   # B is shown while comparing
+        self._replaying = False
+        self._replay_timer = QTimer(self._window)
+        self._replay_timer.setSingleShot(True)
+        self._replay_timer.timeout.connect(self._replay_step)
+        self._scrub_timer = QTimer(self._window)   # draws only the latest position
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.setInterval(15)
+        self._scrub_timer.timeout.connect(
+            lambda: self._seek(self.timeline.slider.value()))
+        self._changed_layer: int | None = None     # where Follow changes looks
         self._play_timer = QTimer(self._window)
         self._play_timer.setSingleShot(True)
         self._play_timer.timeout.connect(self._play_step)
@@ -484,6 +545,8 @@ class TensorTraceShell(QObject):
         QShortcut(QKeySequence("F6"), self._window, activated=self._toggle_play)
         QShortcut(QKeySequence("F7"), self._window, activated=self._show_interesting)
         QShortcut(QKeySequence("F"), self._window, activated=self._fly_to_selection)
+        QShortcut(QKeySequence("F9"), self._window, activated=self._toggle_replay)
+        QShortcut(QKeySequence("F4"), self._window, activated=self._trace_prediction)
         QShortcut(QKeySequence("F5"), self._window, activated=self._continue)
         QShortcut(QKeySequence("Esc"), self._window, activated=self._focus_viewport)
         QShortcut(QKeySequence("Ctrl+Z"), self._window, activated=self._undo_edit)
@@ -517,6 +580,20 @@ class TensorTraceShell(QObject):
         self.follow_action.setCheckable(True)
         self.follow_action.setToolTip("keep the camera on the layer being computed")
         self.follow_action.toggled.connect(self._toggle_follow)
+        self.changes_action = bar.addAction("Follow changes")
+        self.changes_action.setCheckable(True)
+        self.changes_action.setToolTip(
+            "move the camera to the layer that differs most from the previous "
+            "token, or from recording A while comparing")
+        self.changes_action.toggled.connect(self._toggle_follow_changes)
+        bar.addWidget(QLabel(" Color: "))
+        self.color_combo = QComboBox()
+        self.color_combo.addItem("values", "values")
+        self.color_combo.addItem("change from previous token", "previous")
+        self.color_combo.addItem("difference from A", "difference")
+        self.color_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.color_combo.currentIndexChanged.connect(self._recolor)
+        bar.addWidget(self.color_combo)
         self.flow_action = bar.addAction("Flow lines")
         self.flow_action.setCheckable(True)
         self.flow_action.setChecked(True)
@@ -535,6 +612,7 @@ class TensorTraceShell(QObject):
 
     def _set_view(self, name: str) -> None:
         self.follow_action.setChecked(False)
+        self.changes_action.setChecked(False)
         self.highlight_label.clear()
         self._focused = None
         self.renderer.view(name)
@@ -543,6 +621,7 @@ class TensorTraceShell(QObject):
     def _toggle_follow(self, on: bool) -> None:
         self._followed_layer = None
         if on:
+            self.changes_action.setChecked(False)
             self.highlight_label.clear()
             self._follow()
             self.renderer.update()
@@ -568,6 +647,7 @@ class TensorTraceShell(QObject):
             return
         self._stop_play()
         self.follow_action.setChecked(False)
+        self.changes_action.setChecked(False)
         self._focused = None
         titles = [h.title for h in found]
         fresh = titles != self._highlight_titles
@@ -585,6 +665,7 @@ class TensorTraceShell(QObject):
             self._status("click a sphere first")
             return
         self.follow_action.setChecked(False)
+        self.changes_action.setChecked(False)
         self.highlight_label.clear()
         fly = self.renderer.fly_controls
         start = fly.camera_pose()
@@ -627,12 +708,15 @@ class TensorTraceShell(QObject):
         try:
             ids = self.tokenizer.encode(text)
             tokens = [(i, self.tokenizer.decode([i])) for i in ids]
+            self._prompt_tokens = tokens
         except Exception as exc:
             self._on_error(str(exc))
             return False
         # The strip now describes a new prompt, so leave the old run behind.
         self._stop_play()
         self._active = False
+        self.live = None
+        self._leave_recording()
         self._run_id += 1  # a start still in flight must not come back to life
         self._redraw_timer.stop()
         if self._pending:
@@ -658,6 +742,7 @@ class TensorTraceShell(QObject):
         return True
 
     def _advance(self, name: str, payload=None, long: bool = False) -> None:
+        self.controller.stop_explaining.set()   # stepping comes first
         self._pending += 1
         self._long_run = long
         self._sync_play_button()
@@ -666,6 +751,7 @@ class TensorTraceShell(QObject):
     def _request(self, name: str, payload=None, long: bool = False) -> None:
         """A step control was used: start a run if needed, then advance."""
         self._stop_play()
+        self._go_live()
         if self._pending:
             self._status("still running: press F6 to pause")
             return
@@ -689,20 +775,30 @@ class TensorTraceShell(QObject):
         self._request("step_out", long=True)
 
     def _next_token(self) -> None:
+        self._go_live()
         self._request("run_to_token", max(0, self.tokens.current) + 1, long=True)
 
     def _continue(self) -> None:
         self._request("continue_until", long=True)
 
+    def _go_to_token(self, position: int) -> None:
+        """A chip was clicked: show that token's result, or run up to it."""
+        if self.shown is not None and position < len(self.shown.starts):
+            self._stop_replay()
+            self._stop_play()
+            self._seek(self.shown.end_of(position))
+        elif self.shown is not None and self.shown is not self.live:
+            self._status("this recording ends before that token")
+        else:
+            self._run_to_token(position)
+
     def _run_to_token(self, position: int) -> None:
-        if self._active and position <= self.tokens.current:
-            self._status("already at or past that token: press Start to run it again")
-            return
         self._request("run_to_token", position, long=True)
 
     # ------------------------------------------------------------ playing
 
     def _toggle_play(self) -> None:
+        self._go_live()
         if self._playing or self._long_run:
             self._stop_play()
             self.controller.interrupt.set()
@@ -734,6 +830,354 @@ class TensorTraceShell(QObject):
         if self.play_button.text() != text:
             self.play_button.setText(text)
 
+    # ---------------------------------------------------------- recordings
+
+    @property
+    def _at_live_end(self) -> bool:
+        return (self._active and self.shown is self.live
+                and self._cursor == len(self.live) - 1)
+
+    def _go_live(self) -> None:
+        """Return from a replay to where the live run is."""
+        self._stop_replay()
+        if self._active and not self._at_live_end:
+            self._show_recording(self.live)
+            self._seek(len(self.live) - 1)
+
+    def _leave_recording(self) -> None:
+        self._stop_replay()
+        self.shown = None
+        self._cursor = -1
+        self._end_comparison()
+        self.graph.set_chain([])
+        self.chains.show_explanation(None, None)
+        self._sync_timeline()
+
+    def _end_comparison(self) -> None:
+        self.diff = None
+        if self.color_combo.currentData() == "difference":
+            self.color_combo.setCurrentIndex(0)
+
+    def _clear_scene(self) -> None:
+        self.graph.reset()
+        self.record.clear()
+        self._trace_stale = True
+        self.renderer.hud.reset()
+        self.predictions.clear()
+        self.operations.clear()
+        self._followed_layer = None
+
+    def _show_recording(self, recording: Recording) -> None:
+        """Put a recording on the timeline; :meth:`_seek` then draws it."""
+        if recording is self.shown:
+            return
+        self._stop_replay()
+        if self.diff is not None and recording is not self.diff.b:
+            self._end_comparison()
+        self.shown = recording
+        self._cursor = -1
+        self.tokens.set_tokens(recording.tokens[:recording.n_prompt])
+        for token in recording.tokens[recording.n_prompt:]:
+            self.tokens.append(*token, generated=True)
+        self._forget_old_recordings()
+        self.recordings.refresh(self.shown)
+
+    def _forget_old_recordings(self) -> None:
+        kept = self.recordings.recordings
+        in_use = [self.shown, self.live] + ([self.diff.a] if self.diff else [])
+        for recording in list(kept):
+            if sum(r.n_bytes for r in kept) <= SESSION_LIMIT:
+                break
+            if not any(recording is r for r in in_use):
+                kept.remove(recording)
+
+    def _seek(self, index: int) -> None:
+        """Show the recording as it was right after event ``index``."""
+        recording = self.shown
+        if recording is None or not len(recording):
+            return
+        index = min(max(index, 0), len(recording) - 1)
+        if index == self._cursor:
+            self._sync_timeline()
+            return
+        here = self._cursor
+        near = 0 <= here < index and (
+            recording.events[index].point.token_pos
+            - recording.events[here].point.token_pos <= 1)
+        if near:
+            events = recording.events[here + 1:index + 1]
+        else:
+            self._clear_scene()
+            events = recording.rebuild(index)
+        for ev in events:
+            self._show_event(ev)
+        self.renderer.hud.step_index = index + 1
+        self._cursor = index
+        self._trace_stale = True
+        self._redraw_timer.stop()
+        self._redraw()
+
+    def _sync_timeline(self) -> None:
+        self.timeline.show_position(
+            self._cursor, 0 if self.shown is None else len(self.shown),
+            live=self._active and self.shown is self.live)
+
+    def _scrub(self, _value: int) -> None:
+        self._stop_replay()
+        self._stop_play()
+        if not self._scrub_timer.isActive():
+            self._scrub_timer.start()
+
+    def _toggle_replay(self) -> None:
+        if self._replaying:
+            self._stop_replay()
+            return
+        if self.shown is None or not len(self.shown):
+            self._status("nothing recorded yet: run a prompt, or open a recording")
+            return
+        self._stop_play()
+        if self._long_run:
+            self.controller.interrupt.set()
+        if self._cursor >= len(self.shown) - 1:
+            self._seek(0)
+        self._replaying = True
+        self.timeline.set_playing(True)
+        self._replay_timer.start(0)
+
+    def _replay_step(self) -> None:
+        if not self._replaying:
+            return
+        began = time.monotonic()
+        unit = self.timeline.unit_combo.currentData()
+        self._seek(self.shown.advance(self._cursor, unit))
+        if self._cursor >= len(self.shown) - 1:
+            self._stop_replay()
+            return
+        rate = self.speed_slider.value() * Timeline.RATES[unit]
+        wait = 1.0 / rate - (time.monotonic() - began)
+        self._replay_timer.start(max(1, int(wait * 1000)))
+
+    def _stop_replay(self) -> None:
+        self._replaying = False
+        self._replay_timer.stop()
+        self.timeline.set_playing(False)
+
+    def _show_selected_recording(self) -> None:
+        recording = self.recordings.selected
+        if recording is None:
+            self._status("select a recording first")
+        elif not len(recording):
+            self._status("that recording is empty")
+        else:
+            self._stop_play()
+            self._show_recording(recording)
+            self._seek(0 if self._cursor < 0 else self._cursor)
+
+    def _save_recording(self, path: str = "") -> None:
+        recording = self.recordings.selected or self.shown
+        if recording is None:
+            self._status("nothing recorded yet")
+            return
+        path = path or QFileDialog.getSaveFileName(
+            self._window, "Save recording", "run.ttrec", "Recordings (*.ttrec)")[0]
+        if not path:
+            return
+        try:
+            recording.save(path)
+        except OSError as exc:
+            self._on_error(str(exc))
+            return
+        self._status(f"saved {path}")
+
+    def _open_recording(self, path: str = "") -> None:
+        path = path or QFileDialog.getOpenFileName(
+            self._window, "Open recording", "", "Recordings (*.ttrec)")[0]
+        if not path:
+            return
+        try:
+            recording = Recording.load(path)
+            if recording.model["shape"] != self._model_info["shape"]:
+                raise ValueError(f"this recording is of {recording.model['name']}, "
+                                 "which has a different size than the open model")
+            if not len(recording):
+                raise ValueError("this recording is empty")
+        except (ValueError, OSError) as exc:
+            self._on_error(str(exc))
+            return
+        self._stop_play()
+        self.recordings.recordings.append(recording)
+        self._show_recording(recording)
+        self._seek(0)
+        self._status(f"opened {path}: press F9 to replay it")
+
+    # ---------------------------------------------------------- comparing
+
+    def _compare_with_selected(self) -> None:
+        a, b = self.recordings.selected, self.shown
+        if a is None or b is None or a is b or not len(a) or not len(b):
+            self._status("show one recording, select a different one, then compare")
+            return
+        self._stop_play()
+        if self._long_run:
+            self._status("still running: press F6 to pause, then compare")
+            return
+        self.diff = RecordingDiff(a, b)
+        self.recordings.show_diff(self.diff)
+        self.color_combo.setCurrentIndex(self.color_combo.findData("difference"))
+        self._recolor()
+        self._status("colors show the difference from A; click a line to go there")
+
+    def _reference_passes(self) -> dict:
+        """The layers the shown token is compared with."""
+        if self.shown is None or self._last_event is None:
+            return {}
+        position = self.last_point.token_pos
+        if self.diff is not None and self.color_combo.currentData() != "previous":
+            match = self.diff.a_of.get(position)
+            return {} if match is None else self.diff.a.passes(match)
+        return self.shown.passes(position - 1) if position > 0 else {}
+
+    def _sync_changes(self) -> None:
+        """Update the difference colors, and where Follow changes looks."""
+        colored = self.color_combo.currentData() != "values"
+        if not colored and not self.changes_action.isChecked():
+            return
+        position = self.last_point.token_pos
+        reference = self._reference_passes()
+        diffs = {layer: layer_diff(run, reference[layer])
+                 for layer, run in self.record.layers.items()
+                 if run.token_pos == position and layer in reference}
+        if colored:
+            self.graph.set_changes(diffs)
+        if self.changes_action.isChecked():
+            changes = {layer: diff.change for layer, diff in diffs.items()
+                       if layer > 0 and diff.change > 0}   # layer 0 always dwarfs the rest
+            layer = max(changes, key=changes.get) if changes else None
+            if layer is not None and layer != self._changed_layer:
+                self._changed_layer = layer
+                self._focused = None
+                fly = self.renderer.fly_controls
+                start = fly.camera_pose()
+                self.renderer.view("layer", layer)
+                fly.glide_from(start)
+                self.highlight_label.setText(f"  layer {layer} changed most")
+
+    def _toggle_follow_changes(self, on: bool) -> None:
+        self._changed_layer = None
+        self.highlight_label.clear()
+        if on:
+            self.follow_action.setChecked(False)
+            self._sync_changes()
+            self.renderer.update()
+
+    def _recolor(self) -> None:
+        mode = self.color_combo.currentData()
+        if mode == "difference" and self.diff is None:
+            self._status("nothing to compare yet: pick a recording in the Recordings tab")
+            self.color_combo.setCurrentIndex(0)
+            return
+        self.graph.clear_diff()
+        if self._last_event is not None:
+            self._sync_changes()
+        self.renderer.update()
+
+    def _visit(self, position: int, kind: str | None, layer: int, index: int) -> None:
+        """Go to an object listed in a panel, at the token it was listed for."""
+        self._stop_replay()
+        self._stop_play()
+        if self.shown is None or position >= len(self.shown.starts):
+            return
+        self._seek(self.shown.end_of(position))
+        if kind is None:
+            self.follow_action.setChecked(False)
+            self.changes_action.setChecked(False)
+            self._focused = None
+            self.renderer.view("layer", layer)
+            self.renderer.update()
+            return
+        self._on_pick(self.graph.hit_of(_ROWS[kind], layer, index))
+        self._fly_to_selection()
+
+    # ------------------------------------------------------- explanations
+
+    def _trace_prediction(self) -> None:
+        """Trace the shown token's prediction, or the last finished one's."""
+        if self.shown is None or not self.shown.top:
+            self._status("run at least one token to its prediction first")
+            return
+        position = self.last_point.token_pos
+        if not self.shown.complete(position):
+            position -= 1
+        self._request_traces([position])
+
+    def _trace_all(self) -> None:
+        if self.shown is None or not self.shown.top:
+            self._status("run at least one token to its prediction first")
+            return
+        self._request_traces(sorted(self.shown.top))
+
+    def _request_traces(self, positions: list[int]) -> None:
+        recording = self.shown
+        if recording.model["fingerprint"] != self._model_info["fingerprint"]:
+            self._status("tracing needs the weights this was recorded with: "
+                         f"open {recording.model['name']}")
+            return
+        if self._pending:
+            self._status("still running: pause first, then trace")
+            return
+        wanted = [p for p in positions if p not in recording.explanations]
+        if not wanted:
+            self._show_chain()
+            self.renderer.update()
+            return
+        self.controller.stop_explaining.clear()
+        self._send("explain", (recording, wanted))
+        self._status(f"tracing {len(wanted)} prediction(s), a few seconds each...")
+
+    def _on_explained(self, recording: Recording, found) -> None:
+        recording.explanations[found.position] = found
+        self._show_chain()
+        self.renderer.update()
+        self._status(f"traced token {found.position + 1}: "
+                     + chain_text(found, recording.tokens)[:300])
+
+    def _show_chain(self) -> None:
+        """Show the shown token's chain in the panel and in the scene."""
+        found = None
+        if self.shown is not None and self._last_event is not None:
+            position = self.last_point.token_pos
+            if not self.shown.complete(position) or (
+                    self._cursor < self.shown.end_of(position)):
+                position -= 1   # still computing: what led to this token
+            found = self.shown.explanations.get(position)
+        self.chains.show_explanation(found, self.shown)
+        self.graph.set_chain([] if found is None else [
+            (_ROWS[part.kind], part.layer, part.index) if part.kind in _ROWS
+            else (RowKind.TOKEN, -1, part.token)
+            for part in found.chain if part.kind != "experts"])
+
+    def _save_chain_log(self, path: str = "") -> None:
+        """Write the traced predictions as text."""
+        if self.shown is None or not self.shown.explanations:
+            self._status("trace a prediction first")
+            return
+        path = path or QFileDialog.getSaveFileName(
+            self._window, "Save chain log", "chains.txt", "Text (*.txt)")[0]
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(explanation_log(self.shown))
+        except OSError as exc:
+            self._on_error(str(exc))
+            return
+        self._status(f"saved {path}")
+
+    def _note_edit(self, label: str) -> None:
+        if self._active and self.live is not None:
+            self.live.edits.append(label)
+            self.recordings.refresh(self.shown)
+
     def _add_breakpoint(self) -> None:
         spec: dict = {}
         if self.bp_layer.text().strip():
@@ -762,8 +1206,10 @@ class TensorTraceShell(QObject):
     # ------------------------------------------------------------ edits
 
     def _apply_edit(self, hit, op, value, lifetime) -> None:
+        self._go_live()   # edits act on the run, not on its recording
         record = build_edit(hit, op, value, lifetime, self.last_point)
         self.ledger.commit(record)
+        self._note_edit(record.label)
         self.intervention_log.record_edit(record)
         self._refresh_edits()
         self._status(f"edit applied: {record.label} ({lifetime.name})"
@@ -833,9 +1279,11 @@ class TensorTraceShell(QObject):
         self.chain_list.addItem(self.chain.links[-1].describe())
 
     def _apply_chain(self) -> None:
+        self._go_live()
         records = apply_chain(self.chain, self.last_point)
         for record in records:
             self.ledger.commit(record)
+            self._note_edit(record.label)
             self.intervention_log.record_edit(record, source="chain")
         self.intervention_log.record_chain(self.chain.name, len(records))
         self._refresh_edits()
@@ -861,10 +1309,12 @@ class TensorTraceShell(QObject):
             op=op, value=value, lifetime=self.rule_lifetime.lifetime,
             label=f"rule: {condition}", max_fires=1 << 30)
         self.rule_engine.add(rule)
+        self._note_edit(rule.label)
         self._status(f"rule added: {condition}")
 
     def _replay_diff(self) -> None:
         self._stop_play()
+        self._go_live()
         self._send("snapshot")
 
     def _on_checkpoint(self, checkpoint) -> None:
@@ -918,20 +1368,35 @@ class TensorTraceShell(QObject):
             return  # superseded before it began
         self._active = True
         self._finished = False
-        self._next_id = None
         self.step_count = 0
-        self.graph.reset()
-        self.record.clear()
-        self._trace_stale = True
-        self.renderer.hud.reset()
-        self.predictions.clear()
-        self.operations.clear()
-        self._followed_layer = None
+        self.live = Recording(self._model_info, self.prompt_edit.text(),
+                              self._prompt_tokens, self.tokenizer.decode)
+        self.live.edits = ([record.label for record in self.ledger.active()]
+                           + [rule.label for rule in self.rule_engine.rules])
+        self.recordings.recordings.append(self.live)
+        self._show_recording(self.live)
+        self._clear_scene()
 
     def _on_event(self, ev: StepEvent) -> None:
         if not self._active:
             return  # left over from a run that was replaced
         self.step_count += 1
+        at_end = self.shown is self.live and self._cursor == len(self.live) - 1
+        generated = len(self.live.tokens)
+        kept = self.live.n_bytes < RUN_LIMIT and self.live.append(ev)
+        if len(self.live.tokens) > generated and self.shown is self.live:
+            self.tokens.append(*self.live.tokens[-1], generated=True)
+        if at_end:   # otherwise an earlier moment is on screen
+            if kept:
+                self._cursor = len(self.live) - 1
+            self._show_event(ev)
+            if not self._redraw_timer.isActive():
+                self._redraw_timer.start()
+        elif self.shown is self.live:
+            self._sync_timeline()
+
+    def _show_event(self, ev: StepEvent) -> None:
+        """Fold an event, live or recorded, into everything on screen."""
         self.last_point = ev.point
         self._last_event = ev
         self.graph.on_event(ev)
@@ -943,20 +1408,16 @@ class TensorTraceShell(QObject):
 
         position = ev.point.token_pos
         if ev.point.op == OpType.LOGITS and ev.values.size == self.desc.vocab_size:
-            self._next_id = int(np.argmax(ev.values))
             self.predictions.show_logits(ev.values, position, self.tokenizer.decode)
-        if position == len(self.tokens) and self._next_id is not None:
-            self.tokens.append(self._next_id, self.tokenizer.decode([self._next_id]),
-                               generated=True)
         self.tokens.set_current(position)
-        if not self._redraw_timer.isActive():
-            self._redraw_timer.start()
 
     def _redraw(self) -> None:
         """Draw the scene and the progress text for the latest event."""
         if self._last_event is None:
             return
         began = time.monotonic()
+        self._sync_changes()
+        self._show_chain()
         self._follow()
         if self._trace_stale:
             self._refresh_selection()
@@ -966,7 +1427,9 @@ class TensorTraceShell(QObject):
         self.position_label.setText(
             f"token {point.token_pos + 1}/{len(self.tokens)} · "
             f"layer {point.layer} · {point.op.name} · {self._last_event.tensor}")
-        self._status(f"step {self.step_count} · [tok {point.token_pos}] "
+        self._sync_timeline()
+        what = f"step {self.step_count}" if self._at_live_end else "replay"
+        self._status(f"{what} · [tok {point.token_pos}] "
                      f"layer={point.layer} op={point.op.name}")
         # Drawing holds the GIL, which stalls the worker: during long runs,
         # leave it most of the time however slow this machine draws.
@@ -1016,7 +1479,10 @@ class TensorTraceShell(QObject):
 
     def close(self) -> None:
         self._stop_play()
+        self._stop_replay()
+        self._scrub_timer.stop()
         self._redraw_timer.stop()
+        self.controller.stop_explaining.set()
         self.controller.interrupt.set()
         self.worker_thread.quit()
         self.worker_thread.wait(2000)

@@ -8,8 +8,10 @@ Current subcommands:
 ``tensortrace dequant MODEL.gguf``            parity check vs gguf-py oracle
 ``tensortrace dequant --tensor NAME --index i [j ...]``   print decoded values
 ``tensortrace step MODEL.gguf --prompt TEXT`` headless single-step event log
+``tensortrace record MODEL.gguf --prompt TEXT --out FILE``  save a run's recording
+``tensortrace compare A.ttrec B.ttrec``       what differs between two recordings
 
-Later phases add ``parity`` (phase 5) and ``ui`` (phase 6+).
+``tensortrace --help`` lists the rest.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -110,6 +113,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--prompt", default="", help="initial prompt text")
     p_ui.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto",
                       help="tokenizer choice (auto: llama.cpp when available)")
+
+    p_record = sub.add_parser("record", help="run a prompt and save a recording")
+    p_record.add_argument("model", help="path to a .gguf file")
+    p_record.add_argument("--prompt", required=True, help="input text")
+    p_record.add_argument("--max-new-tokens", type=int, default=0, metavar="N",
+                          help="tokens to generate after the prompt")
+    p_record.add_argument("--out", required=True, metavar="FILE", help="e.g. run.ttrec")
+    p_record.add_argument("--trace", action="store_true",
+                          help="also log what produced every prediction (seconds per token)")
+    p_record.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
+
+    p_compare = sub.add_parser("compare", help="show how two recordings differ")
+    p_compare.add_argument("a", help="a recording made by record or the shell")
+    p_compare.add_argument("b", help="the recording to compare with it")
 
     p_probe = sub.add_parser("probe", help="find behavior directions (difference in means)")
     p_probe.add_argument("model", help="path to a .gguf file")
@@ -515,6 +532,32 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return run_shell(args.model, prompt=args.prompt, tokenizer=args.tokenizer)
 
 
+def cmd_record(args: argparse.Namespace) -> int:
+    from tensortrace.exec import ExecutionStepper, Explainer, Recording, chain_text
+
+    with GGUFFile(args.model) as gguf:
+        stepper = ExecutionStepper(gguf, _make_tokenizer(gguf, args.model, args.tokenizer))
+        recording = Recording.of_run(stepper, args.prompt, args.max_new_tokens)
+        if args.trace:
+            explainer = Explainer(stepper)
+            for position in sorted(recording.top):
+                found = explainer.explain(recording, position)
+                recording.explanations[position] = found
+                print(f"after token {position + 1}: {chain_text(found, recording.tokens)}")
+        recording.save(args.out)
+    print(f"{args.out}: {len(recording.starts)} tokens, {len(recording)} operations, "
+          f"{Path(args.out).stat().st_size / 1e6:.1f} MB")
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    from tensortrace.analysis import RecordingDiff
+    from tensortrace.exec import Recording
+
+    print(RecordingDiff(Recording.load(args.a), Recording.load(args.b)).report())
+    return 0
+
+
 def _make_tokenizer(gguf, model_path: str, choice: str):
     from tensortrace.exec import CharTokenizer, LlamaCppTokenizer
 
@@ -661,6 +704,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_render(args)
         if args.command == "ui":
             return cmd_ui(args)
+        if args.command == "record":
+            return cmd_record(args)
+        if args.command == "compare":
+            return cmd_compare(args)
         if args.command == "probe":
             return cmd_probe(args)
         if args.command == "ablate":

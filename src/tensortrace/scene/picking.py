@@ -149,13 +149,14 @@ class SpherePicker:
         found = None
         for key in self.renderer.visible_rows():
             row = self.graph.rows[key]
+            radii = self.graph.shown_radii(row)
             offset = row.centers - position
             depth = offset @ forward
             with np.errstate(divide="ignore", invalid="ignore"):
                 miss = np.hypot(offset @ right / depth * scale - (x - width / 2),
                                 offset @ up / depth * scale - (y - height / 2))
-                size = row.radii / depth * scale
-            drawn = (depth > 0) & (row.radii > 0)
+                size = radii / depth * scale
+            drawn = (depth > 0) & (radii > 0)
             for rank, touched, distance in ((0, miss <= size, depth),
                                             (1, miss <= PICK_SLOP, miss)):
                 candidates = np.flatnonzero(drawn & touched)

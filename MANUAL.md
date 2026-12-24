@@ -477,11 +477,11 @@ Layout and controls:
 | Next Token | **F8** | run to the next token |
 | Continue | **F5** | run to the next breakpoint, or the end |
 | Play / Pause | **F6** | step automatically at the chosen speed; also pauses the long runs above |
-| click a token chip | | run forward to that token |
+| click a token chip | | show that token again, or run forward to it |
 
 Every operation passed on the way is shown in the scene, not only the last.
-Runs only go forward: to revisit an earlier token, press Start again. Pressing
-Tokenize during a run abandons it.
+The run itself only goes forward; earlier moments are shown from its recording
+(see below). Pressing Tokenize during a run abandons it.
 
 **Views and highlights** (toolbar above the scene):
 
@@ -515,6 +515,51 @@ The stepper lives in a worker thread. Play requests each step only after the
 previous one has been drawn; long runs redraw the scene as often as the
 machine allows without slowing the model down. The same commands work headless
 through `ExecutionController`.
+
+**Recording and replay.** Every run in the shell is recorded, whole, as it
+happens. The timeline under the token strip moves through it:
+
+- **Replay (F9)** plays the run back without computing anything, by token,
+  layer, or operation; the speed slider sets the pace. Drag the timeline, or
+  click a token's chip, to go to any moment. The step buttons, Play, and edits
+  first return to where the live run is.
+- **Color** shows values, the **change from the previous token**, or the
+  **difference from A** while comparing. Brighter and larger means more change,
+  relative to a large value in that layer. Flow lines are hidden meanwhile.
+- **Follow changes** moves the camera to the layer whose own contribution
+  changed most (layer 0 is left out: it always dwarfs the rest).
+- The **Recordings** tab lists this session's runs and saves or opens `.ttrec`
+  files (about 3 MB per token for a 0.6B model). A run stops being recorded
+  after 1 GB, and a session keeps up to 2 GB: beyond that the oldest recordings
+  are dropped, so save the ones you want to keep.
+
+**Comparing two runs.** Show one recording (B), select another (A), and press
+**Compare shown with selected**. Tokens are lined up by their text, and the list
+shows, for each pair, how the prediction changed, the layer that differs most,
+and the neurons and heads that differ most. Click a line to go there. This also
+compares one prompt with and without edits; a recording notes its edits.
+
+**Tracing a prediction (F4, Chain tab).** This logs what produced the shown
+token's top prediction:
+
+- The *direct contributions* split the predicted token's score, relative to the
+  average token, over every head and neuron. The split is exact, with the final
+  normalization held at its actual value. A negative part argues against the token.
+- The *chain* follows the strongest supporter back: a head to the token it
+  copied from, a neuron to what switched it on, up to eight steps. These steps
+  hold attention patterns and gates fixed, so they show one main path to first
+  order, not every cause. To test a step, zero it and run again.
+
+The chain is the pink line in the whole-model views. **Trace all** does every
+token, at a few seconds each, and **Save log** writes the result as text.
+
+The same from the command line (`--trace` adds the chains):
+
+```bash
+tensortrace record MODEL --prompt "The capital of France is" --out france.ttrec --trace
+tensortrace record MODEL --prompt "The capital of Germany is" --out germany.ttrec --trace
+tensortrace compare france.ttrec germany.ttrec
+```
 
 ### 5.11 Editing weights and activations (Part II)
 

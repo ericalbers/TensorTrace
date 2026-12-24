@@ -411,6 +411,7 @@ class SceneRenderer:
         self._shown_layer: int | None = None   # None shows the whole model
         self.show_flow = True
         self._hide_flow = False                # while a token is centered
+        self._chain_whole = True               # the chain needs the whole stack
         for (kind, layer), row in graph.rows.items():
             self._add_row(kind, layer, row)
 
@@ -418,6 +419,7 @@ class SceneRenderer:
         self._flow_actor = None
         self._label_actor = None
         self._focus_labels: list = []
+        self._chain_actors: list = []
         self._marker_mesh, self._marker_actor = self._add_balls(
             np.zeros((1, 3)), _RING_SHADER, pickable=False)
         self._marker_mesh.point_data["RGBA"][:] = (255, 255, 255, 255)
@@ -482,7 +484,7 @@ class SceneRenderer:
             self._flow_actor = None
         if self.graph.focus is not None:
             points, rgba = self.graph.focus_segments()
-        elif self.show_flow and not self._hide_flow:
+        elif self.show_flow and not self._hide_flow and not self.graph.showing_changes:
             points, rgba = self.graph.flow_segments(self._shown_layer)
         else:
             return
@@ -717,6 +719,27 @@ class SceneRenderer:
         label([center], [f"layer {trace.layer} {nouns[trace.kind]} {trace.index}"],
               "#ffd24a", 15)
 
+    def _rebuild_chain(self, visible: bool) -> None:
+        for actor in self._chain_actors:
+            self.plotter.remove_actor(actor, render=False)
+        self._chain_actors = []
+        if not self.graph.chain or not visible:
+            return
+        points = self.graph.chain_points()
+        line = self.pv.PolyData(points, lines=[len(points), *range(len(points))])
+        nouns = {RowKind.RESIDUAL: "channel", RowKind.FFN: "neuron",
+                 RowKind.HEAD: "head", RowKind.TOKEN: "token"}
+        texts = [f"{step}. " + (f"token {index + 1}" if kind == RowKind.TOKEN
+                                else f"L{layer} {nouns[kind]} {index}")
+                 for step, (kind, layer, index) in enumerate(self.graph.chain, 1)]
+        self._chain_actors = [
+            self.plotter.add_mesh(line, color="#ff5fd2", line_width=5, lighting=False,
+                                  pickable=False, reset_camera=False, render=False),
+            self.plotter.add_point_labels(
+                points[1:].astype(float), texts, font_size=13, text_color="#ff9fe5",
+                shape_color="black", shape_opacity=0.6, show_points=False,
+                always_visible=True, pickable=False, reset_camera=False, render=False)]
+
     def _sync_marker(self) -> None:
         """A ring around the selected sphere."""
         radius = 0.0
@@ -726,7 +749,7 @@ class SceneRenderer:
             sphere = self.graph.sphere_of(row, index)
             self._marker_mesh.points = row.centers[sphere][None]
             if self._row_actors[(kind, layer)].GetVisibility():
-                radius = 1.25 * float(row.radii[sphere]) + 0.04
+                radius = 1.25 * float(self.graph.shown_radii(row)[sphere]) + 0.04
         self._marker_mesh.point_data["radius"][:] = radius
         self._marker_mesh.Modified()
 
@@ -743,7 +766,7 @@ class SceneRenderer:
             key = (kind, layer)
             mesh = self._meshes[key]
             stride = self.graph.template_size
-            mesh.point_data["radius"][:] = row.radii
+            mesh.point_data["radius"][:] = self.graph.shown_radii(row)
             mesh.point_data["RGBA"][:] = self.graph.glyph_colors(row)[::stride]
             mesh.Modified()
 
@@ -758,6 +781,10 @@ class SceneRenderer:
         self._sync_tint_planes()
         self._sync_outline()
         self._sync_marker()
+        whole = self._shown_layer is None and self.graph.focus is None
+        if self.graph.chain_dirty or whole != self._chain_whole:
+            self._rebuild_chain(whole)
+            self.graph.chain_dirty, self._chain_whole = False, whole
         if self.graph.focus_dirty:
             self._sync_focus_labels()
             self.graph.focus_dirty = False

@@ -262,12 +262,15 @@ QTest.mouseClick(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(round(x),
 assert shell.graph.selected == (RowKind.HEAD, 0, 1), (shell.graph.selected, x, y)
 shell.view_actions["overview"].trigger()
 
-# a chip runs forward to its token; an earlier one does nothing
+# a chip runs forward to its token; an earlier one shows that token again
 click(shell.tokens._chips[3]); settle()
 assert shell.tokens.current == 3
 steps = shell.step_count
 click(shell.tokens._chips[0]); settle()
 assert shell.step_count == steps
+assert shell.tokens.current == 0 and not shell._at_live_end   # back in time
+click(shell.tokens._chips[3]); settle()
+assert shell.tokens.current == 3 and shell._at_live_end
 
 # play draws every step, and pause really pauses
 shell.speed_slider.setValue(30)
@@ -309,16 +312,151 @@ os._exit(0)  # skip GL teardown, which is unreliable without a real display
 """
 
 
-@pytest.mark.parametrize("scale", ["1", "2"])
-def test_shell_end_to_end(llama_model_path: Path, scale: str) -> None:
-    """Drive the real window with mouse clicks, worker thread included."""
+_RECORDING_SCRIPT = """
+import os, sys, time
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from tensortrace.ui.shell import TensorTraceShell
+
+app = QApplication([])
+shell = TensorTraceShell(sys.argv[1], prompt="a", tokenizer_choice="char")
+shell.show()
+def wait(done, what):
+    end = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < end, what
+        QTest.qWait(5)
+
+def settle():
+    wait(lambda: not shell._pending, "command never went idle")
+
+def click(button):
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+import numpy as np
+from tensortrace.edits import EditOp
+from tensortrace.exec import Recording
+from tensortrace.scene import RowKind
+
+def look():
+    rows = shell.graph.rows
+    return {key: (row.source_indices.copy(), row.values.copy()) for key, row in rows.items()}
+
+def same(a, b):
+    return all(np.array_equal(x, y) for key in a for x, y in zip(a[key], b[key]))
+
+def run(prompt):
+    shell.prompt_edit.setText(prompt)
+    click(shell.start_button); settle()
+    click(shell.continue_button)
+    wait(lambda: shell._finished, "run did not finish"); settle()
+    return shell.live
+
+# a run is recorded as it happens
+shell.generate_spin.setValue(0)
+shell.prompt_edit.setText("abc")
+click(shell.start_button); settle()
+click(shell.token_button); settle()
+for _ in range(5):
+    click(shell.over_button); settle()
+live = look()
+assert shell._at_live_end and len(shell.live) == shell.step_count
+
+# scrubbing back and forth restores exactly the same scene; stepping goes on
+shell.timeline.slider.setValue(3); QTest.qWait(60)
+assert shell._cursor == 3 and shell.last_point == shell.live.events[3].point
+assert not same(look(), live)
+shell._go_live()
+assert same(look(), live)
+shell.timeline.slider.setValue(3); QTest.qWait(60)
+steps = shell.step_count
+click(shell.over_button); settle()
+assert shell.step_count == steps + 1 and shell._at_live_end
+
+# replay by token goes through all of them without running anything
+first = run("abc")
+steps = shell.step_count
+shell.timeline.unit_combo.setCurrentIndex(0)
+shell.speed_slider.setValue(30)
+click(shell.timeline.replay_button)
+assert shell._replaying and shell._cursor == 0
+wait(lambda: not shell._replaying, "replay did not end")
+assert shell._cursor == len(first) - 1 and shell.step_count == steps
+
+# color and camera follow the changes between tokens
+shell.color_combo.setCurrentIndex(shell.color_combo.findData("previous"))
+assert shell.graph.showing_changes and shell.renderer._flow_actor is None
+diff = shell.graph.diff_values[(RowKind.RESIDUAL, 1)]
+expected = abs(first.passes(2)[1].after - first.passes(1)[1].after)
+assert np.array_equal(diff, expected)
+shell.changes_action.trigger()
+assert shell.renderer._shown_layer == 1      # layer 0 never counts
+shell.view_actions["overview"].trigger()
+assert not shell.changes_action.isChecked()
+shell.color_combo.setCurrentIndex(0)
+assert not shell.graph.diff_mode and shell.renderer._flow_actor is not None
+
+# trace the prediction, visit an object of the chain
+shell._trace_prediction()
+wait(lambda: 2 in first.explanations, "no explanation")
+assert shell.graph.chain and shell.renderer._chain_actors
+part = next(p for p in first.explanations[2].parts if p.kind == "ffn")
+shell._visit(2, "ffn", part.layer, part.index)
+assert shell.graph.selected == (RowKind.FFN, part.layer, part.index)
+assert shell.graph.focus is not None
+shell._save_chain_log(sys.argv[2] + "/chain.txt")
+assert "after token 3" in open(sys.argv[2] + "/chain.txt").read()
+
+# save, open, compare with a second run
+shell._save_recording(sys.argv[2] + "/one.ttrec")
+second = run("axc")
+shell._open_recording(sys.argv[2] + "/one.ttrec")
+opened = shell.shown
+assert opened is not second and shell._cursor == 0 and not shell._at_live_end
+assert 2 in opened.explanations
+shell._show_recording(second); shell._seek(len(second) - 1)
+shell.recordings.list.setCurrentRow(shell.recordings.recordings.index(opened))
+click(shell.recordings.compare_button)
+assert shell.diff.a is opened and shell.graph.showing_changes
+texts = [shell.recordings.diff_list.item(i).text()
+         for i in range(shell.recordings.diff_list.count())]
+assert texts[0].endswith("identical") and " → " in texts[1], texts
+shell._seek(second.end_of(0))                 # the shared first token
+assert not any(d.any() for d in shell.graph.diff_values.values())
+
+# an edit is noted in the recording, and going on after a comparison works
+shell._on_pick(shell.graph.hit_of(RowKind.FFN, 0, 7))
+shell.inspector.op_combo.setCurrentText("Zero")
+click(shell.inspector.apply_button)
+third = run("axc")
+assert third.edits == ["Zero layer 0 neuron 7"] and shell.diff is None
+assert third.passes(1)[0].neurons[7] == 0.0
+assert len(shell.recordings.recordings) == 5, len(shell.recordings.recordings)
+print("SHELL-OK", flush=True)
+os._exit(0)
+"""
+
+
+def _run_script(script: str, *args, scale: str = "1") -> None:
     import subprocess
     import sys
 
     result = subprocess.run(
-        [sys.executable, "-c", _SHELL_SCRIPT, str(llama_model_path)],
+        [sys.executable, "-c", script, *map(str, args)],
         env={**os.environ, "QT_QPA_PLATFORM": "offscreen",
              "QT_SCALE_FACTOR": scale},
         capture_output=True, text=True, timeout=60)
     assert "SHELL-OK" in result.stdout, result.stderr[-3000:]
     assert "Traceback" not in result.stderr, result.stderr[-3000:]
+
+
+@pytest.mark.parametrize("scale", ["1", "2"])
+def test_shell_end_to_end(llama_model_path: Path, scale: str) -> None:
+    """Drive the real window with mouse clicks, worker thread included."""
+    _run_script(_SHELL_SCRIPT, llama_model_path, scale=scale)
+
+
+def test_recordings_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
+    """Record, scrub, replay, trace, save, open and compare in the real window."""
+    _run_script(_RECORDING_SCRIPT, llama_model_path, tmp_path)

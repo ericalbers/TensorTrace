@@ -1,0 +1,246 @@
+"""Explaining a prediction: which heads and neurons produced it.
+
+A token's score is a linear read-out of the final stream, and the stream is a
+sum of what every head and neuron wrote. So, with the final normalization held
+at its recorded value, the score splits *exactly* into one amount per head and
+neuron (plus the token's own embedding). Scores are taken relative to the
+average token, so parts that raise every token equally do not count.
+
+The **chain** then follows the strongest part backwards. A head is followed to
+the token it copied from; a neuron to what switched it on. Each hop repeats the
+same split for the stream that part read, with attention, normalization and the
+neuron's gate held at their recorded values. That makes the hops a first-order
+account of the path, while the ranking of direct parts is exact.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Callable
+
+import numpy as np
+
+from .flow import _top
+from .trace import LayerPass
+
+if TYPE_CHECKING:
+    from .recording import Recording
+    from .stepper import ExecutionStepper
+
+
+@dataclass(frozen=True)
+class Part:
+    """One contributor; ``amount`` is in units of the predicted token's score."""
+
+    kind: str          # "head" | "ffn" | "experts" (a whole MoE layer) | "embedding"
+    layer: int
+    index: int
+    token: int         # the token whose stream it wrote to
+    amount: float
+    source: int = -1   # for heads in a chain: the token it copied from
+
+
+@dataclass
+class Explanation:
+    position: int                   # the token after which this was predicted
+    token_id: int
+    text: str
+    probability: float
+    score: float                    # above the average token's
+    parts: list[Part] = field(default_factory=list)   # strongest direct parts
+    chain: list[Part] = field(default_factory=list)   # from the prediction back
+    other: float = 0.0              # biases, edits to the stream, rounding
+
+
+def explanation_to_dict(explanation: Explanation) -> dict:
+    return asdict(explanation)
+
+
+def explanation_from_dict(data: dict) -> Explanation:
+    data = dict(data)
+    for key in ("parts", "chain"):
+        data[key] = [Part(**part) for part in data[key]]
+    return Explanation(**data)
+
+
+def part_name(part: Part) -> str:
+    return {"head": f"layer {part.layer} head {part.index}",
+            "ffn": f"layer {part.layer} neuron {part.index}",
+            "experts": f"layer {part.layer} experts",
+            "embedding": f"embedding of token {part.token + 1}"}[part.kind]
+
+
+def chain_text(explanation: Explanation, tokens: list[tuple[int, str]]) -> str:
+    """The chain on one line, from the prediction back to its origin."""
+    steps = [f"{explanation.text!r} ({explanation.probability:.0%})"]
+    for part in explanation.chain:
+        name = part_name(part)
+        if part.source >= 0:
+            name += f" reading token {part.source + 1} {tokens[part.source][1]!r}"
+        elif part.kind == "embedding":
+            name += f" {tokens[part.token][1]!r}"
+        steps.append(name)
+    return " <- ".join(steps)
+
+
+def explanation_log(recording: "Recording") -> str:
+    """Every traced prediction of a run, with its strongest parts, as text."""
+    lines = [f"prompt: {recording.prompt!r}"]
+    if recording.edits:
+        lines.append("edits: " + "; ".join(recording.edits))
+    for position, found in sorted(recording.explanations.items()):
+        lines += ["", f"after token {position + 1} {recording.tokens[position][1]!r}: "
+                      + chain_text(found, recording.tokens),
+                  f"  score {found.score:+.2f} over the average token, of which:"]
+        lines += [f"  {part.amount:+7.2f}  {part_name(part)}" for part in found.parts]
+    return "\n".join(lines) + "\n"
+
+
+class Explainer:
+    """Explains the predictions of recorded runs of one model."""
+
+    def __init__(self, stepper: "ExecutionStepper") -> None:
+        self.stepper = stepper
+        self.model = stepper.model
+        self._mean_row: np.ndarray | None = None
+
+    def explain(self, recording: "Recording", position: int, *, parts: int = 12,
+                hops: int = 8, stop: Callable[[], bool] = lambda: False
+                ) -> Explanation | None:
+        """Explain the top prediction after ``position`` (``None``: stopped)."""
+        if not recording.complete(position):
+            raise ValueError(f"token {position + 1} has no prediction yet")
+        passes = [recording.passes(t) for t in range(position + 1)]
+        token_id, text, probability = recording.top[position][0]
+        final = passes[position][self.model.n_layers - 1].after
+        toward = self._output_row(token_id) * self._scale(self.model.output_norm, final)
+        score = float(toward @ final)
+        found, other = self._split(toward, passes[position], self.model.n_layers,
+                                   False, position, stop)
+        if found is None:
+            return None
+        result = Explanation(position, token_id, text, probability, score,
+                             found[:parts], [], other)
+        while found and found[0].amount > 0 and len(result.chain) < hops:
+            part = found[0]
+            if part.kind in ("embedding", "experts"):
+                result.chain.append(part)
+                break
+            here = passes[part.token][part.layer]
+            if part.kind == "head":
+                source, toward = self._behind_head(part, toward, passes)
+                result.chain.append(Part(part.kind, part.layer, part.index, part.token,
+                                         part.amount, source))
+                found, _ = self._split(toward, passes[source], part.layer, False,
+                                       source, stop)
+            else:
+                result.chain.append(part)
+                toward = self._behind_neuron(part, toward, here)
+                found, _ = self._split(toward, passes[part.token], part.layer, True,
+                                       part.token, stop)
+            if found is None:
+                return None
+        return result
+
+    # ------------------------------------------------------------ the split
+
+    def _split(self, toward: np.ndarray, layers: dict[int, LayerPass], below: int,
+               with_attention: bool, token: int, stop
+               ) -> tuple[list[Part] | None, float]:
+        """Split ``toward @ stream`` over everything written before a point.
+
+        The point is the input of layer ``below``, or (``with_attention``) its
+        stream between attention and feed-forward.
+        """
+        size = self.model.head_dim
+        found = [Part("embedding", -1, 0, token, float(toward @ layers[0].before))]
+        total = found[0].amount
+        for layer in range(below + with_attention):
+            if stop():
+                return None, 0.0
+            run, roles = layers[layer], self.model.layers[layer]
+            by_head = ((toward @ self.stepper.read(roles.attn_o)).reshape(-1, size)
+                       * run.mixed).sum(axis=1)
+            total += float(by_head.sum())
+            found += [Part("head", layer, int(i), token, float(by_head[i]))
+                      for i in range(len(by_head))]
+            if layer == below:
+                break
+            if roles.is_moe:
+                amount = float(toward @ (run.after - run.mid))
+                total += amount
+                found.append(Part("experts", layer, 0, token, amount))
+                continue
+            by_neuron = (toward @ self.stepper.read(roles.ffn_down)) * run.neurons
+            total += float(by_neuron.sum())
+            found += [Part("ffn", layer, int(i), token, float(by_neuron[i]))
+                      for i in _top(by_neuron, 16)]
+        end = (layers[below].mid if with_attention
+               else layers[below - 1].after if below else layers[0].before)
+        # strongest supporters first, then by how strongly they oppose
+        found.sort(key=lambda part: -abs(part.amount))
+        supporters = [part for part in found if part.amount > 0]
+        ranked = supporters[:1] + [part for part in found if part not in supporters[:1]]
+        return ranked, float(toward @ end) - total
+
+    # ------------------------------------------------------------- the hops
+
+    def _behind_head(self, part: Part, toward: np.ndarray, passes
+                     ) -> tuple[int, np.ndarray]:
+        """The token a head copied from, and the direction it read there."""
+        size, roles = self.model.head_dim, self.model.layers[part.layer]
+        columns = slice(part.index * size, (part.index + 1) * size)
+        output = toward @ self.stepper.read(roles.attn_o, (slice(None), columns))
+        group = part.index // self.model.n_kv_repeat   # heads may share values
+        values = output @ self.stepper.read(
+            roles.attn_v, (slice(group * size, (group + 1) * size),))
+        share = passes[part.token][part.layer].attention[part.index]
+        amounts = [float(share[t] * (values @ passes[t][part.layer].attn_in))
+                   for t in range(len(share))]
+        source = int(np.argmax(amounts))
+        scale = self._scale(roles.attn_norm, passes[source][part.layer].before)
+        return source, share[source] * values * scale
+
+    def _behind_neuron(self, part: Part, toward: np.ndarray, run: LayerPass) -> np.ndarray:
+        """The direction in the stream that raises a neuron's contribution."""
+        roles = self.model.layers[part.layer]
+
+        def row(name: str) -> np.ndarray:
+            return self.stepper.read(name, (slice(part.index, part.index + 1),)).reshape(-1)
+
+        writes = float(toward @ self.stepper.read(
+            roles.ffn_down, (slice(None), slice(part.index, part.index + 1))).reshape(-1))
+        up = row(roles.ffn_up)
+        if roles.ffn_gate:
+            gate = row(roles.ffn_gate)
+            opened, slope = _silu(float(gate @ run.ffn_in))
+            slopes = slope * float(up @ run.ffn_in) * gate + opened * up
+        else:
+            slopes = _silu(float(up @ run.ffn_in))[1] * up
+        return writes * slopes * self._scale(roles.ffn_norm, run.mid)
+
+    # -------------------------------------------------------------- weights
+
+    def _scale(self, norm: str, stream: np.ndarray) -> np.ndarray:
+        """What an RMS norm multiplied each channel of ``stream`` by."""
+        return self.stepper.read(norm) / np.sqrt(
+            np.mean(stream * stream) + self.model.norm_eps)
+
+    def _output_row(self, token_id: int) -> np.ndarray:
+        """A token's output weights, less those of the average token."""
+        name = self.model.output or self.model.token_embd
+        if self._mean_row is None:
+            total, count = 0.0, self.stepper.gguf.tensor_infos[name].shape[0]
+            for start in range(0, count, 8192):
+                total = total + self.stepper.read(
+                    name, (slice(start, min(start + 8192, count)),)).sum(
+                        axis=0, dtype=np.float64)
+            self._mean_row = (total / count).astype(np.float32)
+        return self.stepper.read(name, (slice(token_id, token_id + 1),)
+                                 ).reshape(-1) - self._mean_row
+
+
+def _silu(x: float) -> tuple[float, float]:
+    """SiLU and its slope."""
+    gate = 1.0 / (1.0 + np.exp(-np.clip(x, -80.0, 80.0)))
+    return x * gate, gate * (1.0 + x * (1.0 - gate))
