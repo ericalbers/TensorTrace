@@ -94,7 +94,7 @@ class MouseControls:
             self._dragging = True
         dx, dy = x - self._last[0], y - self._last[1]
         self._last = (x, y)
-        width, height = self.renderer.plotter.window_size
+        width, height = self.renderer.plotter.render_window.GetSize()
         self.renderer.orbit(-DEGREES_PER_WINDOW * dx / max(width, 1),
                             DEGREES_PER_WINDOW * dy / max(height, 1))
 
@@ -135,7 +135,8 @@ class SpherePicker:
         """The sphere drawn at a window position (origin at the bottom left)."""
         plotter = self.renderer.plotter
         cam = plotter.camera
-        width, height = plotter.window_size
+        # device pixels, like the mouse events (a scaled display has more of them)
+        width, height = plotter.render_window.GetSize()
         position = np.asarray(cam.position, dtype=np.float64)
         forward = np.asarray(cam.focal_point, dtype=np.float64) - position
         forward /= np.linalg.norm(forward)

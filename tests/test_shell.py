@@ -249,6 +249,19 @@ shell.view_actions["overview"].trigger()
 QTest.mouseClick(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(4, 4))
 assert shell.graph.selected is None and shell.inspector.current_hit is None
 
+# clicks land on the right sphere, on scaled displays too
+import numpy as np
+row = shell.graph.rows[(RowKind.HEAD, 0)]
+shell.renderer.frame(row.centers[1] + np.array([[-1.0, 0, 0], [1.0, 0, 0.5]]), (0, 0.6, -0.8))
+shell.renderer.update()
+vtk_renderer = shell.viewport.renderer
+vtk_renderer.SetWorldPoint(*row.centers[1].astype(float), 1.0)
+vtk_renderer.WorldToDisplay()
+x, y = (v / shell.viewport.devicePixelRatioF() for v in vtk_renderer.GetDisplayPoint()[:2])
+QTest.mouseClick(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(round(x), round(y)))
+assert shell.graph.selected == (RowKind.HEAD, 0, 1), (shell.graph.selected, x, y)
+shell.view_actions["overview"].trigger()
+
 # a chip runs forward to its token; an earlier one does nothing
 click(shell.tokens._chips[3]); settle()
 assert shell.tokens.current == 3
@@ -296,14 +309,16 @@ os._exit(0)  # skip GL teardown, which is unreliable without a real display
 """
 
 
-def test_shell_end_to_end(llama_model_path: Path) -> None:
+@pytest.mark.parametrize("scale", ["1", "2"])
+def test_shell_end_to_end(llama_model_path: Path, scale: str) -> None:
     """Drive the real window with mouse clicks, worker thread included."""
     import subprocess
     import sys
 
     result = subprocess.run(
         [sys.executable, "-c", _SHELL_SCRIPT, str(llama_model_path)],
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen",
+             "QT_SCALE_FACTOR": scale},
         capture_output=True, text=True, timeout=60)
     assert "SHELL-OK" in result.stdout, result.stderr[-3000:]
     assert "Traceback" not in result.stderr, result.stderr[-3000:]
