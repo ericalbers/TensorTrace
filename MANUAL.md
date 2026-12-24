@@ -645,6 +645,9 @@ larger means a larger part of the word's vector there:
   strongest heads of each layer are fully bright
 - **blue channels** are where the vector lies
 
+The strongest are also paler and clearly larger. Spheres that play no part stay faintly
+visible, and the word's colors stay readable when you fly to an object.
+
 The **Word** panel, behind the Inspector, lists the strongest neurons and heads. The
 percentage is the part of the vector, as it leaves that layer, that this one neuron or head
 adds. After a neuron come the starter words that move it the same way and at least half as

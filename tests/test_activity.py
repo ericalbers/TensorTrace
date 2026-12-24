@@ -75,3 +75,17 @@ def test_scene_shows_the_strongest_without_a_run(llama_model_path) -> None:
         graph.clear_diff()
         assert not graph.word_shown
         np.testing.assert_array_equal(graph.glyph_colors(graph.rows[(RowKind.FFN, 0)]), before)
+
+
+def test_quiet_and_unfocused_spheres_stay_visible(llama_model_path) -> None:
+    with GGUFFile(llama_model_path) as gguf:
+        graph = SceneGraph(ModelDesc.from_gguf(gguf))
+        graph.set_word(word_activity(gguf, CharTokenizer(64), "ab").colors())
+        for kind in (RowKind.FFN, RowKind.HEAD, RowKind.RESIDUAL):
+            row = graph.rows[(kind, 0)]
+            shown = graph.glyph_colors(row)[:, :3].max(axis=1)
+            assert shown.min() >= 70 and shown.max() >= 250
+            graph.focus_lit = {(kind, 0): {0}}      # as when flying to sphere 0
+            around = graph.glyph_colors(row)[:, :3].max(axis=1)
+            assert around.min() >= 50
+            graph.focus_lit = {}

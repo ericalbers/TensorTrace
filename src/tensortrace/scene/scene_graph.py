@@ -192,6 +192,8 @@ EDIT_OP_COLORS: dict[EditOp, tuple[int, int, int]] = {
 # A lit-up word: what writes its vector (neurons, heads) and where it lies (channels).
 WORD_COLORS = {RowKind.FFN: (255, 170, 50), RowKind.HEAD: (200, 140, 255),
                RowKind.RESIDUAL: (70, 150, 255)}
+#: How bright the spheres that play no part in the word are (1: fully).
+WORD_QUIET = 0.3
 
 _FLOW_ROWS = {"residual": RowKind.RESIDUAL, "head": RowKind.HEAD, "ffn": RowKind.FFN}
 
@@ -783,13 +785,18 @@ class SceneGraph:
             return np.zeros(len(row.centers), np.float32) if self.showing_changes else None
         heat = self._sample(row, diff)
         if key in self.diff_scales:
-            return np.minimum(heat / self.diff_scales[key], 1.0)
+            heat = np.minimum(heat / self.diff_scales[key], 1.0)
+            return heat ** 0.5 if self.word_shown else heat  # keep middling parts visible
         return (heat / max(float(heat.max()), 1e-12)) ** 0.5
 
     def shown_radii(self, row: SphereRow) -> Float32Array:
         """Sphere sizes as drawn: by difference while changes are shown."""
         heat = self._heat(row) if self.showing_changes else None
-        return row.radii if heat is None else (0.03 + 0.15 * heat).astype(np.float32)
+        if heat is None:
+            return row.radii
+        if self.word_shown:
+            return (0.04 + 0.08 * heat + 0.12 * heat ** 6).astype(np.float32)
+        return (0.03 + 0.15 * heat).astype(np.float32)
 
     def set_chain(self, objects: list[tuple[RowKind, int, int]]) -> None:
         """Draw a line through these objects, in order from the output down."""
@@ -814,14 +821,18 @@ class SceneGraph:
                 (20 + 235 * t), (30 + 110 * t), (20 + 20 * t),
             ]).astype(np.uint8)
             if self.word_shown:
-                heat_rgb = (24 + t[:, None] * (np.array(WORD_COLORS[row.kind]) - 24)
-                            ).astype(np.uint8)
+                shade = WORD_QUIET + (1.0 - WORD_QUIET) * t[:, None]
+                glow = 0.3 * t[:, None] ** 6        # only the strongest turn paler
+                heat_rgb = (shade * np.array(WORD_COLORS[row.kind]) * (1.0 - glow)
+                            + 255 * glow).astype(np.uint8)
             out[:, :3] = np.repeat(heat_rgb, self.template_size, axis=0)
         lit = self.focus_lit.get((row.kind, row.layer))
         if lit is not None:
             dim = np.ones(len(row.centers), dtype=bool)
             dim[list(lit)] = False
-            out[np.repeat(dim, self.template_size), :3] //= 3
+            dim = np.repeat(dim, self.template_size)
+            # a lit-up word stays readable around the object flown to
+            out[dim, :3] = out[dim, :3] * (0.7 if self.word_shown else 1 / 3)
         flags = self.edit_flags.get((row.kind, row.layer))
         if flags is not None and flags.any():
             for op in EditOp:
