@@ -15,6 +15,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from tensortrace.edits import EditOp
 from tensortrace.exec import CharTokenizer, OpType
 from tensortrace.gguf import GGUFFile
 from tensortrace.ui.shell import ExecutionController, TensorTraceShell
@@ -62,9 +63,9 @@ def test_controller_breakpoint_and_continue(llama_model_path: Path) -> None:
 
 
 def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
-    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
-        pytest.skip("offscreen platform has no OpenGL widget; run this test "
-                    "on a desktop session")
+    """Construction-only smoke: catches missing-import NameErrors (e.g. the
+    QComboBox bug) on GL-less CI. No processEvents/render — the offscreen
+    platform has no OpenGL widget, so rendering hard-aborts."""
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
@@ -75,14 +76,7 @@ def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
         assert shell.over_button.text() == "Step Over (F10)"
         assert shell.inspector is not None
         assert shell.bp_list.count() == 0
-        # step a few events through the real signal path
-        shell.prompt_edit.setText("a")
-        shell._send("start", ("a", 0))
-        for _ in range(20):
-            app.processEvents()
-        shell._send("step_over")
-        for _ in range(20):
-            app.processEvents()
-        assert shell.step_count >= 1
+        # the rule row's combo box exists (the QComboBox import bug)
+        assert shell.rule_op.count() == len(EditOp)
     finally:
         shell.close()

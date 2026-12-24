@@ -394,3 +394,25 @@ def test_freeze_pins_residual_channel(llama_model_path: Path) -> None:
             assert ev.values[3] == 5.0
     finally:
         gguf.close()
+
+
+def test_replacing_slice_edit_does_not_compound() -> None:
+    table = PatchTable()
+    table.put(_rec(index=(slice(None),), op=EditOp.SCALE, value=2.0))
+    table.put(_rec(index=(slice(None),), op=EditOp.SCALE, value=3.0))
+    assert len(table) == 1  # the old record is gone from the apply order too
+
+    values = np.full((4,), 5.0, dtype=np.float32)
+    out = table.apply("t.weight", values.copy(), (slice(0, 4),))
+    np.testing.assert_array_equal(out, np.full(4, 15.0))  # 5*3, not 5*2*3
+
+    # the write path (ablation/rule records) must not compound either
+    table2 = PatchTable()
+    table2.put(_rec(tensor="residual", index=(slice(None),), op=EditOp.ADD,
+                    value=1.0, scope=EditScope.ACTIVATION,
+                    lifetime=Lifetime.TOKEN))
+    table2.put(_rec(tensor="residual", index=(slice(None),), op=EditOp.ADD,
+                    value=2.0, scope=EditScope.ACTIVATION,
+                    lifetime=Lifetime.TOKEN))
+    out2 = table2.apply_write("residual", values.copy())
+    np.testing.assert_array_equal(out2, np.full(4, 7.0))  # 5+2, not 5+1+2

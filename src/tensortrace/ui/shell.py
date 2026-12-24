@@ -45,7 +45,8 @@ from .inspector import InspectorPanel, build_edit
 try:
     from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
     from PySide6.QtWidgets import (
-        QApplication, QDockWidget, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+        QApplication, QComboBox, QDockWidget, QHBoxLayout, QLabel, QLineEdit,
+        QListWidget,
         QMainWindow, QPushButton, QVBoxLayout, QWidget,
     )
     _QT_AVAILABLE = True

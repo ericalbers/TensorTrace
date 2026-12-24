@@ -79,11 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
                           help="prompt to check (repeatable; default: a small built-in set)")
     p_parity.add_argument("--max-tokens", type=int, default=8, metavar="N",
                           help="truncate each prompt to N tokens")
-    p_parity.add_argument("--tolerance", type=float, default=20.0, metavar="T",
-                          help="max acceptable |ours - llama.cpp| per logit. ggml's "
-                               "integer dot products quantize activations per block, so "
-                               "a dequantize-then-f32 executor drifts by O(1) per logit "
-                               "on Q4_K models (more with depth); this gates that drift")
+    p_parity.add_argument("--tolerance", type=float, default=3.5, metavar="T",
+                          help="max acceptable |ours - llama.cpp| per logit. With the "
+                               "Qwen3 per-head Q/K norms and neox RoPE in place the "
+                               "remaining error is ggml integer-dot drift, typically "
+                               "1-2 and occasionally up to ~3.5 on Q4_K")
     p_parity.add_argument("--n-ctx", type=int, default=8192, metavar="N",
                           help="llama.cpp context size for the oracle")
 

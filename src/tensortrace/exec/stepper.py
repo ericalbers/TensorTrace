@@ -417,14 +417,22 @@ class ExecutionStepper:
 
             q = q.reshape(model.n_heads, model.head_dim)
             k = k.reshape(model.n_kv_heads, model.head_dim)
-            # Qwen3-style per-head Q/K RMSNorm, applied before RoPE.
+            # Qwen3-style Q/K RMSNorm, applied per head before RoPE
+            # (llama.cpp llm_build_qwen3 norms each head row separately).
             if lr.attn_q_norm is not None:
-                q = ops.rms_norm(q, self.read(lr.attn_q_norm), model.norm_eps)
+                q = ops.rms_norm(q, self.read(lr.attn_q_norm), model.norm_eps,
+                                 axis=-1)
             if lr.attn_k_norm is not None:
-                k = ops.rms_norm(k, self.read(lr.attn_k_norm), model.norm_eps)
+                k = ops.rms_norm(k, self.read(lr.attn_k_norm), model.norm_eps,
+                                 axis=-1)
 
-            q = ops.rope_apply(q, position, self._cos, self._sin)
-            k = ops.rope_apply(k, position, self._cos, self._sin)
+            # RoPE pairing layout: Llama interleaves adjacent pairs; the
+            # Qwen2/Qwen3 family uses the split-half (neox) layout.
+            rope_style = ("neox"
+                          if self.model.architecture.startswith("qwen")
+                          else "interleaved")
+            q = ops.rope_apply(q, position, self._cos, self._sin, style=rope_style)
+            k = ops.rope_apply(k, position, self._cos, self._sin, style=rope_style)
             v = v.reshape(model.n_kv_heads, model.head_dim)
 
             k_cache, v_cache = self._kv[lr.index]

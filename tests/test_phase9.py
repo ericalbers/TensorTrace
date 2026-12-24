@@ -207,3 +207,22 @@ def test_probe_cli_smoke(llama_model_path: Path) -> None:
     code = main(["probe", str(llama_model_path), "--pos", "a", "--neg", "b",
                  "--tokenizer", "char", "--layers", "0", "--top", "3"])
     assert code == 0
+
+
+def test_probe_keeps_final_residual_per_token(llama_model_path: Path) -> None:
+    gguf = GGUFFile(llama_model_path)
+    try:
+        # reference: the LAST RESIDUAL_ADD per (layer, token)
+        stepper = ExecutionStepper(gguf, CharTokenizer(VOCAB))
+        last_per_token: dict[int, np.ndarray] = {}
+        for ev in stepper.run("ab"):
+            if ev.point.op == OpType.RESIDUAL_ADD and ev.point.layer == 0:
+                last_per_token[ev.point.token_pos] = \
+                    np.asarray(ev.values, dtype=np.float32).reshape(-1)
+        reference = np.stack([last_per_token[t] for t in sorted(last_per_token)])
+
+        collected = collect_residuals(gguf, CharTokenizer(VOCAB), ["ab"])
+        frames = collected[0][0]
+        np.testing.assert_array_equal(frames, reference)
+    finally:
+        gguf.close()

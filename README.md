@@ -1,8 +1,15 @@
 # TensorTrace — A Single-Step Neural Activity Visualizer for Open-Weight LLMs
 
-**Version:** 0.2 (includes Edit Layer addendum)
-**Status:** Specification / Design Document
+**Version:** 0.2 — implemented end to end (executor, 3D scene, interactive
+shell, edit layer, probing/abliteration, export)
 **Format target:** GGUF v3 (quantized and full-precision tensors)
+
+![TensorTrace flying through Qwen3-0.6B](docs/screenshot.png)
+
+The scene above is real: the residual/head/FFN sphere rows, attention arcs,
+token strip, and HUD of a Qwen3-0.6B forward pass, rendered by
+`tensortrace render` — and flyable in a live window with
+`tensortrace fly MODEL --prompt "..."`.
 
 ---
 

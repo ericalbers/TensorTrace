@@ -3,9 +3,10 @@
 Everything here is pure NumPy, operates on float32 arrays, and has no
 dependencies on files, tensors, or the stepper. ggml parity notes:
 
-- RMSNorm mean is accumulated in float32 (ggml computes f32 mean + rsqrt).
-- RoPE uses ggml's default *interleaved* layout (pairs of adjacent elements),
-  which is what llama.cpp uses for Llama and Qwen2-family models.
+- RMSNorm mean is accumulated in float32 (ggml computes f32 mean + rsqrt);
+  ``axis=-1`` gives per-row norms (Qwen3's per-head Q/K RMSNorm).
+- RoPE supports both ggml layouts: *interleaved* (adjacent pairs, Llama)
+  and *neox* (split-half, Qwen2/Qwen3 family).
 - softmax is numerically stabilized (subtract the row max).
 """
 
@@ -17,11 +18,20 @@ from numpy.typing import NDArray
 Float32Array = NDArray[np.float32]
 
 
-def rms_norm(x: Float32Array, weight: Float32Array, eps: float) -> Float32Array:
-    """ggml RMSNorm: ``x / sqrt(mean(x^2) + eps) * weight``."""
+def rms_norm(x: Float32Array, weight: Float32Array, eps: float,
+             axis: int | None = None) -> Float32Array:
+    """ggml RMSNorm: ``x / sqrt(mean(x^2) + eps) * weight``.
+
+    ``axis=None`` averages over the whole array (token norms); ``axis=-1``
+    averages per row (Qwen3's per-head Q/K norms, where ``x`` is
+    ``(n_heads, head_dim)`` and the weight broadcasts over heads).
+    """
     x = np.asarray(x, dtype=np.float32)
     weight = np.asarray(weight, dtype=np.float32)
-    ms = float(np.mean(x * x, dtype=np.float32))
+    if axis is None:
+        ms = float(np.mean(x * x, dtype=np.float32))
+        return (x / np.sqrt(ms + eps, dtype=np.float32)) * weight
+    ms = np.mean(x * x, axis=axis, keepdims=True, dtype=np.float32)
     return (x / np.sqrt(ms + eps, dtype=np.float32)) * weight
 
 
@@ -40,11 +50,12 @@ def softmax(x: NDArray[np.float32], axis: int = -1) -> Float32Array:
 
 
 def rope_table(theta: float, head_dim: int, n_positions: int) -> tuple[Float32Array, Float32Array]:
-    """Precompute interleaved RoPE cos/sin tables.
+    """Precompute RoPE cos/sin tables.
 
     Returns ``(cos, sin)``, each of shape ``(n_positions, head_dim // 2)``.
     Frequencies are ``theta ** (-2i / head_dim)`` for ``i`` in
-    ``[0, head_dim // 2)`` — the ggml/llama.cpp default layout.
+    ``[0, head_dim // 2)`` — the ggml/llama.cpp layout (shared by both the
+    interleaved and neox pairing styles).
     """
     freqs = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
     positions = np.arange(n_positions, dtype=np.float32)
@@ -53,11 +64,14 @@ def rope_table(theta: float, head_dim: int, n_positions: int) -> tuple[Float32Ar
 
 
 def rope_apply(
-    x: NDArray[np.float32], position: int, cos: Float32Array, sin: Float32Array
+    x: NDArray[np.float32], position: int, cos: Float32Array, sin: Float32Array,
+    style: str = "interleaved",
 ) -> Float32Array:
-    """Rotate the last axis of ``x`` with precomputed interleaved RoPE tables.
+    """Rotate the last axis of ``x`` with precomputed RoPE tables.
 
     ``x`` must have an even-sized last dimension of ``2 * cos.shape[-1]``.
+    ``style`` selects the pairing layout: ``"interleaved"`` rotates adjacent
+    element pairs (Llama), ``"neox"`` rotates the split halves (Qwen2/Qwen3).
     """
     x = np.asarray(x, dtype=np.float32)
     half = cos.shape[-1]
@@ -66,6 +80,12 @@ def rope_apply(
     c = cos[position]
     s = sin[position]
     out = x.copy()
+    if style == "neox":
+        x0 = x[..., :half]
+        x1 = x[..., half:]
+        out[..., :half] = x0 * c - x1 * s
+        out[..., half:] = x0 * s + x1 * c
+        return out
     out[..., 0::2] = x[..., 0::2] * c - x[..., 1::2] * s
     out[..., 1::2] = x[..., 0::2] * s + x[..., 1::2] * c
     return out

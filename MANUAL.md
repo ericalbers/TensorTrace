@@ -2,9 +2,9 @@
 
 **A deliberately slow, single-step neural activity visualizer for open-weight LLMs (GGUF)**
 
-This manual covers everything you need to install, run, and use TensorTrace today.
-The project is under active development; the current release implements the
-**data path and headless execution engine** (implementation phases 0–5):
+This manual covers everything you need to install, run, and use TensorTrace
+today. Version 0.2 implements the full plan — the data path, headless
+execution, the interactive shell, and the edit layer:
 
 | Phase | Status | What it gives you |
 |---|---|---|
@@ -13,9 +13,10 @@ The project is under active development; the current release implements the
 | 4 | Done | Headless single-step execution (`step`) |
 | 5 | Done | llama.cpp parity gate (`parity`) + breakpoints |
 | 6 | Done | 3D scene (spheres, arcs, token strip) with off-screen `render` |
-
-The interactive inspector/shell (phase 7) and the edit layer (phases 8–10) are
-not implemented yet — see `IMPLEMENTATION-PLAN.md` for the roadmap.
+| 7 | Done | Interactive Qt shell (`ui`), inspector, fly-around viewport (`fly`) |
+| 8 | Done | Edit layer: exact overrides, lifetimes, ledger, visual badges |
+| 9 | Done | Checkpoints, branching, chain tamping, rules, probing + abliteration |
+| 10 | Done | Export (scripts, sidecar patches, intervention logs), safety, bake |
 
 ---
 
@@ -258,24 +259,27 @@ tensortrace parity models/Qwen3-0.6B-Q4_K_M.gguf
 loading llama.cpp oracle (n_ctx=8192)...
 oracle loaded in 1.2s
 [ok] 'The meaning of life is' (6 tokens)
-    token 0: max|err|=1.47e+00 top-1=close-flip (llama margin 3.65e-01)
-    token 1: max|err|=7.22e+00 top-1=match (llama margin 2.90e+00)
+    token 0: max|err|=8.63e-01 top-1=close-flip (llama margin 3.65e-01)
+    token 1: max|err|=1.24e+00 top-1=match (llama margin 2.90e+00)
     ...
-5/5 prompts within tolerance 20.0 (top-1 flips counted only when the race margin exceeds it)
+5/5 prompts within tolerance 3.0 (top-1 flips counted only when the race margin exceeds it)
 ```
 
 Options: `--prompt` (repeatable), `--max-tokens N` (truncate prompts),
-`--tolerance T` (default 20), `--n-ctx N` (oracle context size).
+`--tolerance T` (default 3.5), `--n-ctx N` (oracle context size).
 
-**Why the tolerance is so generous:** llama.cpp multiplies quantized weights
+**Why the tolerance exists at all:** llama.cpp multiplies quantized weights
 with integer dot products — it quantizes the *activations* per block (Q8_K)
 before the dot. TensorTrace dequantizes the weights and multiplies in float32
 (which is slightly *more* accurate, but different). Over 28 layers that
-per-block quantization error compounds to a few units per logit, and can flip
-top-1 tokens when llama.cpp's own top two logits are nearly tied. The gate
-therefore checks (a) that the max per-logit error stays under `--tolerance`,
-and (b) that top-1 only flips when the winner's margin was below that
-tolerance ("close-flip") — a flip of a decisive winner is a real failure.
+per-block quantization error compounds to ~1-2 units per logit (occasionally
+up to ~3.5), and can flip top-1 tokens when llama.cpp's own top two logits
+are nearly tied. The gate therefore checks (a) that the max per-logit error
+stays under `--tolerance`, and (b) that top-1 only flips when the winner's
+margin was below that tolerance ("close-flip") — a flip of a decisive winner
+is a real failure. Getting Qwen3 right requires the per-head Q/K RMSNorm and
+the split-half (neox) RoPE layout; without them the error is ~12, which the
+old default of 20 masked.
 
 To see the cleanest possible agreement, run `parity` on a Q8_0 or F16 GGUF
 with a tight tolerance (e.g. `--tolerance 0.1`).
@@ -649,7 +653,7 @@ Key objects:
 - `GGUFFile` — read-only, lazy GGUF access (`tensor_infos`, `tensor(name)`, `read_tensor_bytes`).
 - `Tensor.dequantize(index)` — decode a whole tensor, a slice, or a single element; only covering blocks are read.
 - `ExecutionStepper` — generator over `StepEvent`s; `read()` is the single
-  choke point through which the future edit layer will apply overrides.
+  choke point where the patch table applies edit overrides (Part II §10.1).
 - `Breakpoint` / `BreakpointManager` — halt conditions; `continue_until` runs to the first hit.
 - `Tokenizer` protocol — `LlamaCppTokenizer` for real models, `CharTokenizer` for tests.
 
@@ -680,7 +684,7 @@ Memory stays bounded: the KV cache is capped at 8192 positions by default
 | `token id N out of range for vocab size ...` | Tokenizer/model mismatch; use `--tokenizer llamacpp` with the model's own tokenizer |
 | `no tensor named ...` | Typo, or the GGUF uses a naming scheme this architecture doesn't recognize — run `describe` and check `unrecognized:` |
 | `cannot execute architecture ...: head_dim unresolved` | The GGUF lacks attention metadata TensorTrace needs |
-| Non-finite values in a step | Weights or activations went NaN/Inf; the safety checks of phase 10 are not implemented yet, so inspect the event values manually |
+| Non-finite values in a step | Weights or activations went NaN/Inf; execution halts with `NonFiniteValuesError` naming the offending channels — revert the edit that caused it (Part II §16) |
 | Very high memory use | Lower `max_kv` (default 8192) when constructing `ExecutionStepper` |
 | `Entry Not Found` when downloading | The HF filename is wrong; list the repo files first (`HfApi().list_repo_files(...)`) |
 | Q8_K tensors are "checked structurally" | gguf-py has no Q8_K oracle; TensorTrace verifies them against ggml's layout instead |

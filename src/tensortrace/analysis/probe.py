@@ -23,12 +23,15 @@ if TYPE_CHECKING:
 
 def collect_residuals(gguf: "GGUFFile", tokenizer, prompts: list[str],
                       layers: list[int] | None = None,
-                      patch_table=None, rule_engine=None) -> dict[int, np.ndarray]:
+                      patch_table=None, rule_engine=None) -> dict[int, list[np.ndarray]]:
     """Run each prompt and collect residual streams at every RESIDUAL_ADD.
 
-    Returns ``{layer: array(n_prompts, max_tokens, hidden)}``; prompts with
-    fewer tokens are zero-padded at the end. ``patch_table`` / ``rule_engine``
-    let tests plant directions and let callers probe tamped variants.
+    Returns ``{layer: [array(n_tokens, hidden), ...]}`` — one array per
+    prompt. Each layer/token cell holds the LAST residual written at that
+    point (the post-FFN stream — there are TWO RESIDUAL_ADD events per
+    layer and token, and only the final one propagates). Arrays are kept
+    ragged: prompts with different token counts are never zero-padded, so
+    difference-in-means is computed over real activations only.
     """
     from tensortrace.exec import ExecutionStepper
     from tensortrace.exec.events import OpType
@@ -37,31 +40,20 @@ def collect_residuals(gguf: "GGUFFile", tokenizer, prompts: list[str],
                                rule_engine=rule_engine)
     hidden = stepper.model.hidden_dim
     collected: dict[int, list[np.ndarray]] = {}
-    max_tokens = 0
     for prompt in prompts:
-        per_layer: dict[int, list[np.ndarray]] = {}
-        tokens = 0
+        per_layer: dict[int, dict[int, np.ndarray]] = {}
         for ev in stepper.run(prompt):
             if ev.point.op == OpType.RESIDUAL_ADD and ev.values is not None:
-                tokens = max(tokens, ev.point.token_pos + 1)
-                per_layer.setdefault(ev.point.layer, []).append(
-                    np.asarray(ev.values, dtype=np.float32).reshape(-1))
-        max_tokens = max(max_tokens, tokens)
-        for layer, frames in per_layer.items():
-            arr = np.zeros((tokens, hidden), dtype=np.float32)
-            for i, frame in enumerate(frames[:tokens]):
-                arr[i, : min(hidden, len(frame))] = frame[:hidden]
-            collected.setdefault(layer, []).append(arr)
-
-    out: dict[int, np.ndarray] = {}
-    for layer, prompt_arrays in collected.items():
-        buf = np.zeros((len(prompts), max_tokens, hidden), dtype=np.float32)
-        for p, arr in enumerate(prompt_arrays):
-            buf[p, : arr.shape[0]] = arr
-        out[layer] = buf
+                frame = np.asarray(ev.values, dtype=np.float32).reshape(-1)
+                per_layer.setdefault(ev.point.layer, {})[ev.point.token_pos] = \
+                    frame[:hidden].copy()
+        for layer, by_token in per_layer.items():
+            frames = np.stack([by_token[t] for t in sorted(by_token)])
+            collected.setdefault(layer, []).append(frames)
     if layers is not None:
-        out = {layer: out[layer] for layer in layers if layer in out}
-    return out
+        collected = {layer: frames for layer, frames in collected.items()
+                     if layer in layers}
+    return collected
 
 
 @dataclass
@@ -72,14 +64,25 @@ class ProbeReport:
     scores: dict[int, np.ndarray] = field(default_factory=dict)
 
     @classmethod
-    def difference_in_means(cls, positive: dict[int, np.ndarray],
-                            negative: dict[int, np.ndarray]) -> "ProbeReport":
-        """Per-layer mean-difference direction between the two groups."""
+    def difference_in_means(cls, positive: dict[int, list[np.ndarray]],
+                            negative: dict[int, list[np.ndarray]]) -> "ProbeReport":
+        """Per-layer mean-difference direction between the two groups.
+
+        Frames are concatenated across prompts per group, so prompts of
+        different lengths contribute only their real tokens — never
+        padding zeros.
+        """
         directions: dict[int, np.ndarray] = {}
         scores: dict[int, np.ndarray] = {}
         for layer in positive.keys() & negative.keys():
-            pos_mean = positive[layer].mean(axis=(0, 1), dtype=np.float32)
-            neg_mean = negative[layer].mean(axis=(0, 1), dtype=np.float32)
+            pos_frames = [f for f in positive[layer] if len(f)]
+            neg_frames = [f for f in negative[layer] if len(f)]
+            if not pos_frames or not neg_frames:
+                continue
+            pos_mean = np.concatenate(pos_frames, axis=0).mean(
+                axis=0, dtype=np.float32)
+            neg_mean = np.concatenate(neg_frames, axis=0).mean(
+                axis=0, dtype=np.float32)
             diff = pos_mean - neg_mean
             norm = float(np.linalg.norm(diff))
             direction = diff / norm if norm > 1e-12 else diff

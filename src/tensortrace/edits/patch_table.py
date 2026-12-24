@@ -95,7 +95,12 @@ class PatchTable:
     # ------------------------------------------------------------ mutation
 
     def put(self, record: EditRecord) -> None:
-        """Insert (or replace) an edit. The edit ledger is the caller's job."""
+        """Insert (or replace) an edit. The edit ledger is the caller's job.
+
+        Replacing an edit with the same footprint drops the OLD record from
+        the apply order too — otherwise both would apply (a SCALE 2 followed
+        by a SCALE 3 on the same slice would compound into 6x).
+        """
         with self._lock:
             if _is_exact(record.index):
                 key = (record.tensor, record.index)
@@ -104,8 +109,10 @@ class PatchTable:
                 self._exact[key] = record
             else:
                 bucket = self._slices.setdefault(record.tensor, [])
-                bucket[:] = [r for r in bucket
-                             if not _same_footprint(r, record)]
+                replaced = [r for r in bucket if _same_footprint(r, record)]
+                for old in replaced:
+                    self._order.remove(old)
+                    bucket.remove(old)
                 bucket.append(record)
             self._order.append(record)
 
