@@ -61,6 +61,7 @@ class PatchTable:
         self._order: list[EditRecord] = []  # insertion order for apply_many
         self._baked: dict[tuple[str, int], bytes] = {}  # bake-into-block bytes
         self._surgeries: tuple[Surgery, ...] = ()   # in the order they were made
+        self._passed: set["ExecPoint"] = set()      # events of the current token so far
         self._lock = threading.RLock()
 
     # ----------------------------------------------------------- surgery
@@ -199,10 +200,14 @@ class PatchTable:
         return clone
 
     def expire(self, point: "ExecPoint") -> None:
-        """Drop STEP-scoped edits once execution moves past their producing
-        operation, and TOKEN-scoped edits at token advance (Part II 10.2)."""
+        """Drop STEP edits after the operation that follows their creation, and
+        TOKEN edits at token advance (Part II 10.2). Call it for every event."""
         with self._lock:
-            gone = [r for r in self._order if should_expire(r, point)]
+            if point.layer < 0:   # the embedding: a new token, or a new run
+                self._passed.clear()
+            self._passed.add(point)
+            gone = [r for r in self._order
+                    if should_expire(r, point, r.created_at in self._passed)]
             for record in gone:
                 if _is_exact(record.index):
                     self._exact.pop((record.tensor, record.index), None)
@@ -259,7 +264,7 @@ class PatchTable:
         """Records still in effect at the given execution point (for the ledger)."""
         with self._lock:
             for record in list(self._order):
-                if not should_expire(record, point):
+                if not should_expire(record, point, record.created_at in self._passed):
                     yield record
 
     def is_clean(self) -> bool:

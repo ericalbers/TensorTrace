@@ -816,11 +816,6 @@ ruff check .
 
 ## 11. Known gaps
 
-- **"Step" edits can outlive their step.** An edit made while paused at a
-  `LAYERNORM` event stays active until the layer ends, and one made at `ACTIVATION` lasts one
-  operation too long. `exec_order` in
-  `edits/lifetime.py` orders operations by their number in `OpType`, which is not the order they
-  run in.
 - **Replay & diff blocks the window.** It runs two branches on the main thread
   (`_on_checkpoint` in `ui/shell.py`).
 - **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the

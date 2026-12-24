@@ -16,14 +16,14 @@ class LifetimeSelector:
         from PySide6.QtWidgets import QComboBox
 
         self.widget = QComboBox(parent)
-        self.widget.addItem("Step  (dies after this op)", Lifetime.STEP)
+        self.widget.addItem("Step  (dies after the next op)", Lifetime.STEP)
         self.widget.addItem("Token (dies at token advance)", Lifetime.TOKEN)
         self.widget.addItem("Session (until reverted)", Lifetime.SESSION)
         self.widget.setCurrentIndex(
             max(0, [Lifetime.STEP, Lifetime.TOKEN, Lifetime.SESSION].index(default)))
         self.widget.setToolTip(
-            "STEP: reverts once execution moves past the operation during\n"
-            "which the edit was active. TOKEN: reverts when the next token\n"
+            "STEP: covers the next operation, then reverts.\n"
+            " TOKEN: reverts when the next token\n"
             "begins. SESSION: persists until undo/revert (Part II §10.2).")
 
     @property

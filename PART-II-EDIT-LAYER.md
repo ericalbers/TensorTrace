@@ -16,7 +16,6 @@ The sections below describe the design as planned. The code differs from it as f
 | 9.2 | selecting several objects with Shift or Ctrl; addresses such as `[head=3]` | not built; mark spheres for a chain instead |
 | 10.1 | original and edited value side by side in the Inspector | not built; a ghost sphere shows the original size |
 | 10.1 | bake into block | Q4_0 and Q8_0, from Python only (`PatchTable.put_baked`) |
-| 10.2 | step-scoped edits | built, but some last longer than one step ([known gaps](docs/ONBOARDING.md#11-known-gaps)) |
 | 11 | preview an edit before stepping | not built |
 | 11, 14 | "what changed" pulse after each step | instead: color by change from the previous token, or compare recordings |
 | 12 | ledger as a list under the scene | not built; Undo, Redo and Revert all exist |

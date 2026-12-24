@@ -8,7 +8,7 @@ is referenced only as a string annotation so ``edits`` never imports
 from .bake import BakeResult, bake_record
 from .chain import Chain, ChainLink, apply_chain
 from .ledger import EditLedger, describe
-from .lifetime import exec_order, expire_records, should_expire
+from .lifetime import expire_records, should_expire
 from .patch_export import decode_patch_block, export_patch, load_patch
 from .patch_table import PatchTable
 from .records import EditOp, EditRecord, EditScope, Lifetime
@@ -26,7 +26,6 @@ __all__ = [
     "describe",
     "should_expire",
     "expire_records",
-    "exec_order",
     "BakeResult",
     "bake_record",
     "Chain",

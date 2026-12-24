@@ -58,6 +58,48 @@ def test_step_lifetime_expires_after_its_operation() -> None:
     assert should_expire(record, ExecPoint(0, OpType.LAYERNORM, 1))
 
 
+@pytest.mark.parametrize("model", ["llama_model_path", "llama_moe_model_path"])
+def test_step_edit_covers_exactly_one_operation(model, request) -> None:
+    """At every event of two tokens: norms and residual adds occur twice per layer."""
+    with GGUFFile(request.getfixturevalue(model)) as gguf:
+        points = [ev.point for ev in ExecutionStepper(gguf, CharTokenizer(VOCAB)).run("ab")]
+        table = PatchTable()
+        run = ExecutionStepper(gguf, CharTokenizer(VOCAB), patch_table=table).run("ab")
+        record = None
+        for i, ev in enumerate(run):
+            if record is not None:                 # the operation just run could see it
+                assert record in table.overlaps("t.weight", (i - 1,)), points[i - 1]
+            if i >= 2:                             # and the one before that is gone
+                assert not table.covers("t.weight", (i - 2,)), points[i - 2]
+            assert list(table.active(ev.point)) == []
+            record = _rec(index=(i,), lifetime=Lifetime.STEP, point=ev.point)
+            table.put(record)
+
+
+def test_step_edit_dated_further_on_waits_for_its_point() -> None:
+    """As loaded from a script; also when the table has been through a run before."""
+    ops = [OpType.LAYERNORM, OpType.FFN_UP, OpType.ACTIVATION, OpType.FFN_DOWN]
+    stream = [ExecPoint(-1, OpType.EMBED_LOOKUP, 0), *(ExecPoint(0, op, 0) for op in ops)]
+    table = PatchTable()
+    for _ in range(2):
+        table.put(_rec(index=(0,), lifetime=Lifetime.STEP, point=stream[3]))
+        alive = []
+        for point in stream:
+            table.expire(point)
+            alive.append(len(table))
+        assert alive == [1, 1, 1, 1, 0]
+
+
+def test_step_edit_by_a_rule_covers_the_next_operation() -> None:
+    norm, qkv = ExecPoint(0, OpType.LAYERNORM, 0), ExecPoint(0, OpType.ATTN_QKV_PROJ, 0)
+    table = PatchTable()
+    table.expire(norm)                             # rules add edits after the expiry
+    table.put(_rec(index=(0,), lifetime=Lifetime.STEP, point=norm))
+    assert len(table) == 1
+    table.expire(qkv)
+    assert len(table) == 0
+
+
 def test_token_lifetime_expires_at_token_advance() -> None:
     created = ExecPoint(5, OpType.FFN_DOWN, 1)
     record = _rec(lifetime=Lifetime.TOKEN, point=created)
@@ -173,6 +215,8 @@ def test_patch_table_expire_drops_by_lifetime() -> None:
     table.put(_rec(index=(0,), lifetime=Lifetime.STEP, point=p))
     table.put(_rec(index=(1,), lifetime=Lifetime.TOKEN, point=p))
     table.put(_rec(index=(2,), lifetime=Lifetime.SESSION, point=p))
+    table.expire(p)
+    assert len(table) == 3                     # paused at p: all alive
     table.expire(ExecPoint(1, OpType.ATTN_SCORES, 0))
     assert len(table) == 2                     # STEP gone
     table.expire(ExecPoint(-1, OpType.EMBED_LOOKUP, 1))

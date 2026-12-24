@@ -666,9 +666,7 @@ takes effect. Edit scripts name these targets `act.blk.N.ffn`,
 
 Every edit has a lifetime:
 
-- **Step** — active through the next operation, then reverts automatically. Known
-  problem: an edit made while paused at a norm lasts until the end of the layer, and
-  one made at an activation lasts one operation too long
+- **Step** — active through the next operation, then reverts automatically
 - **Token** — active for the rest of the current token's forward pass
 - **Session** — persists until Undo (Ctrl+Z) or Revert all
 

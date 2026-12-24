@@ -21,25 +21,24 @@ if TYPE_CHECKING:
     from tensortrace.exec.events import ExecPoint
 
 
-def exec_order(point: "ExecPoint") -> tuple[int, int, int]:
-    """Total order over execution points: token first, then layer, then op.
+def should_expire(record: EditRecord, point: "ExecPoint", passed: bool = True) -> bool:
+    """True if ``record`` must be dropped once execution reaches ``point``.
 
-    Op ordinal 0 is EMBED_LOOKUP and LOGITS is last, so within a layer the
-    enum order matches stream order.
+    ``passed`` says whether the current token's pass has been at the record's
+    ``created_at``. It has for an edit made while paused there. It has not for
+    one loaded from a script and dated further on, which waits for its point.
+    It cannot be worked out from the two points: norms and residual adds occur
+    twice per layer, with equal points.
     """
-    return (point.token_pos, point.layer, point.op.value)
-
-
-def should_expire(record: EditRecord, point: "ExecPoint") -> bool:
-    """True if ``record`` must be dropped once execution reaches ``point``."""
+    created = record.created_at
     if record.lifetime == Lifetime.SESSION:
         return False
-    order = exec_order(point)
-    created = exec_order(record.created_at)
     if record.lifetime == Lifetime.STEP:
-        return order > created
+        if passed:
+            return point != created
+        return (point.token_pos, point.layer) > (created.token_pos, created.layer)
     # TOKEN: drop when a later token's forward pass begins.
-    return point.token_pos > record.created_at.token_pos
+    return point.token_pos > created.token_pos
 
 
 def expire_records(records: list[EditRecord], point: "ExecPoint") -> list[EditRecord]:
