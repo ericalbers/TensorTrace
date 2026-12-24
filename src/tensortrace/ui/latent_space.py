@@ -123,6 +123,9 @@ class LatentSpace:
         self.result.setWordWrap(True)
         self.result.setMinimumHeight(52)
         column.addWidget(self.result)
+        self.model_button = QPushButton("Light up in the 3-D model")
+        self.model_button.setToolTip("show which neurons and heads make up the first word's vector")
+        column.addWidget(self.model_button)
         self.table = QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["Closest words", "similarity"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -154,6 +157,8 @@ class LatentSpace:
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.color.currentIndexChanged.connect(self._regroup)
         self.compare_button.clicked.connect(lambda: self.compare())
+        self.model_button.clicked.connect(
+            lambda: self.shell.word_light.show(self.edit_a.text() or self.word_a))
         self.edit_a.returnPressed.connect(self.compare)
         self.edit_b.returnPressed.connect(self.compare)
         self.table.cellClicked.connect(lambda r, _c: self.choose(self.word_a, self._listed(r)))
@@ -173,7 +178,7 @@ class LatentSpace:
     def sync(self) -> None:
         busy = self.shell.job_running
         for button in (self.show_button, self.load_button, self.starter_button,
-                       self.compare_button):
+                       self.compare_button, self.model_button):
             button.setEnabled(not busy)
         self.stop_button.setEnabled(busy)
 

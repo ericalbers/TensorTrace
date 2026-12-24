@@ -73,6 +73,7 @@ try:
     from .surgeon import SurgeonDesk
     from .token_strip import TokenStrip, chip_text
     from .views import AttentionView, Moment, VectorView, WordsView
+    from .word_light import WordLight
     _QT_AVAILABLE = True
 except ImportError:  # pragma: no cover - Qt is optional at import time
     _QT_AVAILABLE = False
@@ -471,11 +472,13 @@ class TensorTraceShell(QObject):
         self.chains.trace_all_button.clicked.connect(self._trace_all)
         self.chains.log_button.clicked.connect(lambda: self._save_chain_log())
         self._window.tabifyDockWidget(inspector_dock, tools_dock)
-        for title, panel in (("Chain", self.chains), ("Recordings", self.recordings)):
+        for title, panel in (("Chain", self.chains), ("Recordings", self.recordings),
+                             ("Word", self.word_light)):
             dock = QDockWidget(title, self._window)
             dock.setWidget(panel.widget)
             self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             self._window.tabifyDockWidget(inspector_dock, dock)
+        self.word_light.dock = dock
         inspector_dock.raise_()
 
         # -- the other tabs ---------------------------------------------------------
@@ -646,6 +649,7 @@ class TensorTraceShell(QObject):
         self.color_combo.addItem("values", "values")
         self.color_combo.addItem("change from previous token", "previous")
         self.color_combo.addItem("difference from A", "difference")
+        self.color_combo.addItem("a word", "word")
         self.color_combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.color_combo.currentIndexChanged.connect(self._recolor)
         bar.addWidget(self.color_combo)
@@ -667,8 +671,13 @@ class TensorTraceShell(QObject):
         self._build_arc_bar()
 
     def _build_arc_bar(self) -> None:
-        """The legend of the attention arcs, which also filters them."""
+        """The word box, and the legend of the attention arcs, which filters them."""
         self._window.addToolBarBreak()
+        self.word_bar = QToolBar("Word", self._window)
+        self.word_bar.setMovable(False)
+        self._window.addToolBar(self.word_bar)
+        self.word_light = WordLight(self)
+        self.word_light.add_to(self.word_bar)
         bar = QToolBar("Attention arcs", self._window)
         bar.setMovable(False)
         self._window.addToolBar(bar)
@@ -731,6 +740,7 @@ class TensorTraceShell(QObject):
         model = self.tabs.currentWidget() is self.viewport
         self.view_bar.setEnabled(model)
         self.arc_bar.setEnabled(model)
+        self.word_bar.setEnabled(model)
         self.renderer.paused = not model     # drawing a hidden scene is wasted
         if model:
             self._followed_layer = self._changed_layer = None
@@ -871,6 +881,7 @@ class TensorTraceShell(QObject):
         if made:
             self._note_edit(PREFIX + made)
         self._refresh_selection()
+        self.word_light.weights_changed()
         self.surgeon.sync()
         self._status("weights changed: press Start to run a prompt with them")
 
@@ -1144,6 +1155,7 @@ class TensorTraceShell(QObject):
 
     def _clear_scene(self) -> None:
         self.graph.reset()
+        self.word_light.color()     # it is not part of any run
         self.record.clear()
         self._trace_stale = True
         self.renderer.hud.reset()
@@ -1328,7 +1340,7 @@ class TensorTraceShell(QObject):
 
     def _sync_changes(self) -> None:
         """Update the difference colors, and where Follow changes looks."""
-        colored = self.color_combo.currentData() != "values"
+        colored = self.color_combo.currentData() in ("previous", "difference")
         if not colored and not self.changes_action.isChecked():
             return
         position = self.last_point.token_pos
@@ -1365,7 +1377,14 @@ class TensorTraceShell(QObject):
             self._status("nothing to compare yet: pick a recording in the Recordings tab")
             self.color_combo.setCurrentIndex(0)
             return
+        if mode == "word" and self.word_light.found is None:
+            self.color_combo.setCurrentIndex(0)
+            self._status("type a word in the box above the scene and press Light up")
+            self.word_light.edit.setFocus()
+            return
+        self.word_light.clear_action.setEnabled(mode == "word")
         self.graph.clear_diff()
+        self.word_light.color()
         if self._last_event is not None:
             self._sync_changes()
         self.renderer.update()
@@ -1661,6 +1680,9 @@ class TensorTraceShell(QObject):
         else:
             self.graph.select(hit.kind, hit.layer, hit.index[0])
             self.inspector.show_hit(hit)
+            if self.word_light.on and hit.kind in (RowKind.FFN, RowKind.HEAD):
+                self._status(f"“{self.word_light.found.word}”: " + self.word_light.describe(
+                    "ffn" if hit.kind == RowKind.FFN else "head", hit.layer, hit.index[0]))
         self.renderer.update()
 
     def _report_arc(self, arc: Arc) -> None:

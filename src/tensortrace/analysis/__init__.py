@@ -1,5 +1,6 @@
 """Analysis package: probing, ablation, and intervention logs."""
 
+from .activity import WordActivity, word_activity
 from .ablation import ablation_rule
 from .compare import LayerDiff, RecordingDiff, align, layer_diff
 from .intervention_log import InterventionLog
@@ -10,4 +11,4 @@ from .words import WordVectors, find_groups, neighbor_map, parse_words, word_vec
 __all__ = ["ProbeReport", "collect_residuals", "probe", "ablation_rule",
            "InterventionLog", "LayerDiff", "RecordingDiff", "align", "layer_diff",
            "Projection", "path", "project", "similarity", "unit",
-           "WordVectors", "find_groups", "neighbor_map", "parse_words", "word_vectors"]
+           "WordActivity", "word_activity", "WordVectors", "find_groups", "neighbor_map", "parse_words", "word_vectors"]

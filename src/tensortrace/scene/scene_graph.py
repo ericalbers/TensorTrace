@@ -189,6 +189,10 @@ EDIT_OP_COLORS: dict[EditOp, tuple[int, int, int]] = {
     EditOp.FREEZE: (57, 197, 207),
 }
 
+# A lit-up word: what writes its vector (neurons, heads) and where it lies (channels).
+WORD_COLORS = {RowKind.FFN: (255, 170, 50), RowKind.HEAD: (200, 140, 255),
+               RowKind.RESIDUAL: (70, 150, 255)}
+
 _FLOW_ROWS = {"residual": RowKind.RESIDUAL, "head": RowKind.HEAD, "ffn": RowKind.FFN}
 
 
@@ -265,6 +269,7 @@ class SceneGraph:
         self.diff_values: dict[tuple[RowKind, int], Float32Array] = {}
         self.diff_scales: dict[tuple[RowKind, int], float] = {}
         self.diff_mode = False
+        self.word_shown = False         # the difference is a word's vector
         self.chain: list[tuple[RowKind, int, int]] = []   # kind, layer, index
         self.chain_dirty = False
 
@@ -336,11 +341,14 @@ class SceneGraph:
     def _choose_channels(self, row: SphereRow) -> None:
         """Point each sphere of a subsampled row at its group's strongest channel."""
         n, total = len(row.centers), row.n_source
-        if total <= n or row.full is None:
+        if total <= n:
             return
-        strength = np.abs(row.full[:total])
         if (row.kind, row.layer) in self.diff_scales:   # the most changed instead
             strength = self.diff_values[(row.kind, row.layer)][:total]
+        elif row.full is not None:
+            strength = np.abs(row.full[:total])
+        else:
+            return
         groups = np.arange(total) * n // total
         order = np.lexsort((-strength, groups))
         chosen = order[np.searchsorted(groups, np.arange(n))].astype(np.int64)
@@ -549,6 +557,7 @@ class SceneGraph:
         if row.n_source <= len(row.centers):
             return
         if row.full is None:   # nothing computed yet: just relabel the spheres
+            self._choose_channels(row)
             for sphere, channel in row.held.items():
                 row.source_indices[sphere] = channel
             return
@@ -715,6 +724,7 @@ class SceneGraph:
                             for layer, d in residual_diffs.items() if d.any()}
         self.diff_scales = {}
         self.diff_mode = bool(self.diff_values)
+        self._show_word(False)
 
     def set_changes(self, changes: dict[int, LayerDiff]) -> None:
         """Show every row by how much it differs from a reference pass.
@@ -722,6 +732,7 @@ class SceneGraph:
         Colors are relative to a large value of the same layer, so layers can
         be compared. Rows without a difference to show go dark.
         """
+        self._show_word(False)
         self.diff_values, self.diff_scales = {}, {}
         for layer, diff in changes.items():
             for kind, values, scale in zip(
@@ -734,7 +745,18 @@ class SceneGraph:
         self.diff_mode = True
         self._refresh_all_channels()
 
+    def set_word(self, activity: dict[int, LayerDiff]) -> None:
+        """Show what makes up a word's vector. It is not about the run, so the
+        run's arcs are hidden along with its flow lines."""
+        self.set_changes(activity)
+        self._show_word(True)
+
+    def _show_word(self, on: bool) -> None:
+        self.arcs_dirty = self.arcs_dirty or on != self.word_shown
+        self.word_shown = on
+
     def clear_diff(self) -> None:
+        self._show_word(False)
         had_changes = self.showing_changes
         self.flows_dirty = self.flows_dirty or had_changes
         self.diff_values, self.diff_scales = {}, {}
@@ -744,7 +766,7 @@ class SceneGraph:
 
     def _refresh_all_channels(self) -> None:
         for row in self.rows.values():
-            if row.full is not None:
+            if row.full is not None or (row.kind, row.layer) in self.diff_scales:
                 self._refresh_channels(row)
 
     @property
@@ -791,6 +813,9 @@ class SceneGraph:
             heat_rgb = np.column_stack([
                 (20 + 235 * t), (30 + 110 * t), (20 + 20 * t),
             ]).astype(np.uint8)
+            if self.word_shown:
+                heat_rgb = (24 + t[:, None] * (np.array(WORD_COLORS[row.kind]) - 24)
+                            ).astype(np.uint8)
             out[:, :3] = np.repeat(heat_rgb, self.template_size, axis=0)
         lit = self.focus_lit.get((row.kind, row.layer))
         if lit is not None:
@@ -811,7 +836,7 @@ class SceneGraph:
 
         With ``layer``, only the latest token's arcs in that layer.
         """
-        if not self.show_arcs:
+        if not self.show_arcs or self.word_shown:
             return []
         shown = []
         for arc in self.arcs:

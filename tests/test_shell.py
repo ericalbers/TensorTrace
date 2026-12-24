@@ -574,6 +574,28 @@ space.dragged(QPointF(9, 9)); space.zoomed(120); space.canvas.grab()
 space.words.setPlainText(" , "); click(space.show_button)
 assert "empty" in space.message.text() and not shell.job_running
 
+# a word lit up in the 3-D scene, from the tab or the box above the scene
+light, graph = shell.word_light, shell.graph
+space.edit_a.setText("ab"); click(space.model_button); drawn()
+assert shell.tabs.currentWidget() is shell.viewport and light.on and graph.word_shown
+assert light.found.word == "ab" and light.list.count() and graph.drawn_arcs() == []
+assert "ab" in shell.color_combo.currentText()
+kind, layer, index = light.list.item(0).data(Qt.ItemDataRole.UserRole)
+light._clicked(light.list.item(0))
+assert shell.inspector.current_hit.layer == layer
+assert shell.inspector.current_hit.index[0] == index
+usual = light.found.usual
+light.edit.setText(" cd "); light.edit.returnPressed.emit(); drawn()
+assert light.found.word == "cd" and light.found.usual is usual
+shown = {k: v.copy() for k, v in graph.diff_values.items()}
+shell._seek(3); shell._seek(9); shell._clear_scene()     # it outlives moments and runs
+assert graph.word_shown and all(np.array_equal(v, shown[k])
+                                for k, v in graph.diff_values.items())
+light.clear_action.trigger()
+assert not light.on and not graph.word_shown and not graph.diff_mode
+shell.color_combo.setCurrentIndex(shell.color_combo.findData("word"))
+assert light.on and graph.word_shown
+
 # anything that moves the camera comes back to the model
 shell._visit(1, "ffn", 0, 3)
 assert shell.tabs.currentIndex() == 0 and not shell.renderer.paused

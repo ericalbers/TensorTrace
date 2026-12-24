@@ -91,12 +91,14 @@ tensortrace/
 │   ├── compare.py          # RecordingDiff
 │   ├── surgeon.py          # Tensor Surgeon: study, find writers, try out
 │   ├── words.py, latent.py # word vectors and projections
+│   ├── activity.py         # which neurons and heads write a word's vector
 │   ├── probe.py, ablation.py        # the probe and ablate commands
 │   └── intervention_log.py
 ├── ui/
 │   ├── shell.py            # main window and ExecutionController
 │   ├── views.py            # Vectors, Words by layer, Attention
 │   ├── latent_space.py, surgeon.py  # the two tabs with their own data
+│   ├── word_light.py       # lighting up a word in the scene
 │   ├── inspector.py        # the Inspector and edit bar
 │   └── token_strip.py, scope_selector.py, ledger_view.py (empty)
 └── util/                   # NaN and divergence checks

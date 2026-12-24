@@ -129,6 +129,9 @@ Click a sphere to see its value, what feeds it, what it feeds and the tensors be
 an arc to see which token reads which, in which layer and head, and with what share of
 attention. Press **F** to fly to the object and show only what is connected to it.
 
+A word such as *Plant* can also be **lit up**: the neurons, heads and channels that make up its
+vector shine in every layer, without running a prompt.
+
 ### 2.6 Recording, Replay and Comparison
 
 Every run is recorded and can be replayed without computing it again. Two recordings can be

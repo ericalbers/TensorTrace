@@ -635,6 +635,29 @@ usually close, since they are used in the same places.
 Weight edits made in the Tensor Surgeon count; press **Show these** after changing them.
 Edits to activations do not. Mixture-of-experts models show embeddings only.
 
+#### Lighting up a word in the 3-D scene
+
+Type a word in **Light up a word** above the scene and press Enter, or press **Light up in
+the 3-D model** in the Latent space tab. No run is needed. In every layer, brighter and
+larger means a larger part of the word's vector there:
+
+- **orange neurons** and **purple heads** write it: the ten strongest neurons and two
+  strongest heads of each layer are fully bright
+- **blue channels** are where the vector lies
+
+The **Word** panel, behind the Inspector, lists the strongest neurons and heads. The
+percentage is the part of the vector, as it leaves that layer, that this one neuron or head
+adds. After a neuron come the starter words that move it the same way and at least half as
+far, which hints at what it responds to. Click a line to fly there.
+
+The colors stay while you step or replay; the run's arcs and flow lines are hidden
+meanwhile. **Clear**, or *values* in the Color list, brings the run back.
+
+The word is read and compared with the average starter word as in the Latent space tab, so
+capitals matter: *Plant* and *plant* differ. The vector is spread over many neurons, and one
+neuron serves many words, so this shows what takes part, not a single "plant neuron". To
+test one, zero it and see what changes. Mixture-of-experts models are not supported here.
+
 ### 5.11 Editing weights and activations (Part II)
 
 The edit layer overlays the read path without touching the model file.

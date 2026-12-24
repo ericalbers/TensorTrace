@@ -102,6 +102,7 @@ inside the function, to avoid a circular import.
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
 | the window, buttons and threads | `ui/shell.py` |
 | a tab | `ui/views.py`, `ui/latent_space.py`, `ui/surgeon.py` |
+| lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
 | the command line | `cli.py` |
 
 ## 4. One token through the model
