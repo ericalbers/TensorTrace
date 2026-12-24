@@ -485,8 +485,8 @@ def tab(name):
 def job():
     wait(lambda: not shell.job_running, "job did not end")
 
-assert [shell.tabs.tabText(i) for i in range(5)] == [
-    "Model", "Vectors", "Words by layer", "Attention", "Tensor Surgeon"]
+assert [shell.tabs.tabText(i) for i in range(6)] == [
+    "Model", "Vectors", "Words by layer", "Attention", "Latent space", "Tensor Surgeon"]
 for name in ("Vectors", "Words by layer", "Attention", "Model"):
     tab(name)                                   # nothing has run yet
 shell.generate_spin.setValue(0)
@@ -532,6 +532,47 @@ assert np.allclose(np.nansum(view.maps, axis=2), 1, atol=1e-5)
 view.clicked(view._boxes[2].center()); view.canvas.grab()
 assert view.head == 2 and "head 2" in view.describe(view._boxes[0].center())
 view.clicked(QPointF(2, 2)); assert view.head is None
+
+# latent space: opens with the starter list; own lists, files, comparing
+tab("Latent space")
+space = shell.latent
+def drawn():
+    # a real event loop: qWait keeps the GIL from the worker's many short steps
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop, timer, end = QEventLoop(), QTimer(), time.monotonic() + 20
+    timer.timeout.connect(lambda: loop.quit() if not shell.job_running
+                          or time.monotonic() > end else None)
+    timer.start(5); loop.exec(); timer.stop()
+    assert not shell.job_running and len(space._points) == len(space.found.words)
+    space.canvas.grab()
+drawn()
+assert "wide" in space.found.words and "food" in space.found.words
+space.edit_a.setText("wide"); space.edit_b.setText("food")
+click(space.compare_button)
+assert "closeness" in space.result.text() and space.table.rowCount() == 50
+import pathlib
+listed = pathlib.Path(sys.argv[2]) / "mine.txt"
+listed.write_text("x: ab, ba, aab\\ny: cd, dc, ccd, hot dog\\n", encoding="utf-8")
+space.load(str(listed)); drawn()
+assert space.found.words == ["ab", "ba", "aab", "cd", "dc", "ccd", "hot dog"]
+assert space.groups.count() == 2 and space.word_a == ""
+spot = QPointF(*space._spots[3])
+space.clicked(spot)
+assert space.word_a == "cd" and "similar" not in space.describe(QPointF(-99, -99))
+assert space.describe(spot).startswith("cd  (y)")
+space.table.cellClicked.emit(0, 0)
+assert space.word_b == space.table.item(0, 0).text() and "similar" in space.result.text()
+space.edit_a.setText("ab"); space.edit_b.setText("new")      # not in the list yet
+click(space.compare_button); drawn()
+assert space.found.words[-1] == "new" and (space.word_a, space.word_b) == ("ab", "new")
+assert "added: new" in space.words.toPlainText()
+space.layer.setValue(0); space.refresh(); drawn()
+assert 0 in space._maps
+space.color.setCurrentIndex(1); space.mode.setCurrentIndex(1); drawn()
+assert space._points.shape == (8, 3)
+space.dragged(QPointF(9, 9)); space.zoomed(120); space.canvas.grab()
+space.words.setPlainText(" , "); click(space.show_button)
+assert "empty" in space.message.text() and not shell.job_running
 
 # anything that moves the camera comes back to the model
 shell._visit(1, "ffn", 0, 3)

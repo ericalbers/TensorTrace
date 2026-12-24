@@ -68,6 +68,7 @@ try:
     )
 
     from .flow_panels import OperationBar, PredictionPanel
+    from .latent_space import LatentSpace
     from .recordings import ChainPanel, RecordingsPanel, Timeline
     from .surgeon import SurgeonDesk
     from .token_strip import TokenStrip, chip_text
@@ -484,12 +485,16 @@ class TensorTraceShell(QObject):
         self.attention = AttentionView()
         self.vectors.words = self._word_directions
         self.surgeon = SurgeonDesk(self)
+        self.latent = LatentSpace(self)
         for title, view, tip in (
                 ("Vectors", self.vectors, "each token's hidden state as a vector"),
                 ("Words by layer", self.words, "what each layer would predict"),
                 ("Attention", self.attention, "which tokens every head reads")):
             view.on_seek = self._seek_to
             self.tabs.setTabToolTip(self.tabs.addTab(view.widget, title), tip)
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.latent.widget, "Latent space"),
+            "lists of words as vectors: which are close, and how they group")
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.surgeon.panel.widget, "Tensor Surgeon"),
             "compare two sets of prompts and edit the weights behind the difference")
@@ -735,6 +740,8 @@ class TensorTraceShell(QObject):
             else:
                 self.renderer.update()
             self._focus_viewport()
+        elif self.tabs.currentWidget() is self.latent.widget:
+            self.latent.opened()
         else:
             self._sync_views()
 
@@ -827,6 +834,8 @@ class TensorTraceShell(QObject):
         self._status(f"{self._job_title}: {text}")
         if self.tabs.currentWidget() is self.surgeon.panel.widget:
             self.surgeon.say(text)
+        elif self.tabs.currentWidget() is self.latent.widget:
+            self.latent.say(f"{self._job_title}: {text}")
 
     def _on_job_done(self, result, error: str) -> None:
         done, self._job_done = self._job_done, None
@@ -834,10 +843,11 @@ class TensorTraceShell(QObject):
             self._status(error or "ready")
         done(result, error)
         self.surgeon.sync()
+        self.latent.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:
-            self._status(f"still {self._job_title}: wait, or stop it in the Tensor Surgeon tab")
+            self._status(f"still {self._job_title}: wait, or press Stop in the tab that started it")
         return self.job_running
 
     def show_comparison(self, diff: RecordingDiff) -> None:

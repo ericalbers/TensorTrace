@@ -574,8 +574,8 @@ tensortrace compare france.ttrec germany.ttrec
 
 #### The tabs above the scene
 
-All of them follow the timeline, the chips and a comparison, and work on live runs and
-on recordings. Clicking in one goes to that token and layer in all of them.
+All but the last two follow the timeline, the chips and a comparison, and work on live
+runs and on recordings. Clicking in one goes to that token and layer in all of them.
 
 - **Model** — the 3-D scene.
 - **Vectors** — each token's hidden state as a vector, flattened to three dimensions
@@ -592,7 +592,40 @@ on recordings. Clicking in one goes to that token and layer in all of them.
   nothing meaningful.
 - **Attention** — which tokens every head of the current layer reads; click a head to
   enlarge it.
+- **Latent space** — a list of words as vectors, described below. It does not follow
+  the timeline.
 - **Tensor Surgeon** — section 5.14.
+
+#### Latent space: how close are two words?
+
+The tab opens with a starter list of about 150 words in 12 groups.
+
+- **Compare two words**: type them (say *wide* and *food*) and press **Compare**, or click
+  one word and Shift-click another. Words that are not in the list are added to it. You get
+  their similarity and how the second ranks among all words by closeness to the first. The
+  table lists the closest words; click one to compare it, double-click to go to it.
+- **Your own words**: edit the list and press **Show these**, or **Load file...** (`.txt`,
+  `.csv`, `.tsv`). Separate words by lines, commas, semicolons or tabs; phrases may contain
+  spaces. `name: a, b, c` puts words in a named group. Up to 2,000 words are shown. On
+  Qwen3-0.6B the starter list takes a few seconds and 2,000 words about half a minute.
+- **Show**: *Map of neighbors* (t-SNE) puts similar words together; the gaps between groups
+  mean little, so use the similarity numbers for those. *3-D picture* shows the three main
+  directions, and usually keeps only a small part of the differences. Drag to move or turn,
+  use the wheel to zoom; more labels appear as you zoom in.
+- **Color**: the groups in your list, or groups the program finds by similarity alone, named
+  after their most typical word. Click a group to pick it out.
+- **Layers passed**: how deep in the model to look. 0 is the embedding.
+
+How a word is read: the model reads "This is about *word*", and the state at the word's
+last token is taken (at 0 layers, the average of its tokens' embeddings). A word on its own
+would be the first token, whose state is nearly the same for every word. The average of the
+starter words is then subtracted, because all states share a large common part. Similarity
+is the cosine of what is left: 1 is the same direction, 0 is no more alike than any two
+words, and negative is less alike than that. Opposites such as *wide* and *narrow* are
+usually close, since they are used in the same places.
+
+Weight edits made in the Tensor Surgeon count; press **Show these** after changing them.
+Edits to activations do not. Mixture-of-experts models show embeddings only.
 
 ### 5.11 Editing weights and activations (Part II)
 

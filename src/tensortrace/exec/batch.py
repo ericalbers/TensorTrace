@@ -83,15 +83,20 @@ class BatchRunner:
         self.lengths: list[int] = []
         self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
 
-    def begin(self, prompts: list[list[int]], on_layer=None) -> np.ndarray:
-        """Run whole prompts (token ids); returns each one's next-token scores."""
+    def begin(self, prompts: list[list[int]], on_layer=None,
+              scores: bool = True) -> np.ndarray | None:
+        """Run whole prompts (token ids); returns each one's next-token scores.
+
+        ``scores=False`` skips working those out, for callers of ``on_layer``.
+        """
         if not prompts or not all(prompts):
             raise ValueError("every prompt needs at least one token")
         self.lengths = [0] * len(prompts)
         self._cache = [{} for _ in prompts]
-        return self.extend(list(range(len(prompts))), prompts, on_layer)
+        return self.extend(list(range(len(prompts))), prompts, on_layer, scores)
 
-    def extend(self, which: list[int], new: list[list[int]], on_layer=None) -> np.ndarray:
+    def extend(self, which: list[int], new: list[list[int]], on_layer=None,
+               scores: bool = True) -> np.ndarray | None:
         """Append ``new[i]`` to prompt ``which[i]``; returns their next-token scores."""
         read, model, project = self.stepper.read, self.model, self._project
         for p, ids in zip(which, new):
@@ -132,11 +137,11 @@ class BatchRunner:
                 self._cache[p][roles.index] = (keys, values)
                 keys = ops.repeat_kv(keys, model.n_kv_repeat)
                 values = ops.repeat_kv(values, model.n_kv_repeat)
-                scores = q[:, span] @ keys.transpose(0, 2, 1) / np.sqrt(np.float32(head_dim))
-                queries, seen = scores.shape[1:]
+                match = q[:, span] @ keys.transpose(0, 2, 1) / np.sqrt(np.float32(head_dim))
+                queries, seen = match.shape[1:]
                 future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
-                scores[:, future] = -np.inf
-                mixed[span] = (ops.softmax(scores) @ values).transpose(1, 0, 2)
+                match[:, future] = -np.inf
+                mixed[span] = (ops.softmax(match) @ values).transpose(1, 0, 2)
             x = x + project(roles.attn_o, mixed.reshape(len(x), -1))
 
             h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
@@ -149,6 +154,8 @@ class BatchRunner:
 
         for p, ids in zip(which, new):
             self.lengths[p] += len(ids)
+        if not scores:
+            return None
         h = ops.rms_norm(x[last], read(model.output_norm), model.norm_eps, axis=-1)
         return project(model.output or model.token_embd, h, self.stepper.logits_chunk)
 
