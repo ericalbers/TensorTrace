@@ -63,9 +63,7 @@ def test_controller_breakpoint_and_continue(llama_model_path: Path) -> None:
 
 
 def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
-    """Construction-only smoke: catches missing-import NameErrors (e.g. the
-    QComboBox bug) on GL-less CI. No processEvents/render — the offscreen
-    platform has no OpenGL widget, so rendering hard-aborts."""
+    """Construction smoke test: catches missing imports (e.g. QComboBox)."""
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
@@ -80,3 +78,163 @@ def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
         assert shell.rule_op.count() == len(EditOp)
     finally:
         shell.close()
+
+
+def _controller(path: Path):
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    gguf = GGUFFile(path)
+    controller = ExecutionController(gguf, CharTokenizer(VOCAB))
+    events: list = []
+    idles: list = []
+    controller.event_ready.connect(events.append)
+    controller.idle.connect(idles.append)
+    return gguf, controller, events, idles
+
+
+def test_run_commands_emit_every_event(llama_model_path: Path) -> None:
+    gguf, controller, events, idles = _controller(llama_model_path)
+    controller._dispatch("start", ("abc", 0))
+    controller._dispatch("step_out")
+    controller._dispatch("run_to_token", 2)
+    assert events[-1].point.token_pos == 2
+    assert events[-1].point.op == OpType.EMBED_LOOKUP
+    controller._dispatch("continue_until")
+    assert idles == ["", "", "", ""]  # exactly one per command
+
+    from tensortrace.exec import ExecutionStepper
+    expected = [ev.point for ev in
+                ExecutionStepper(gguf, CharTokenizer(VOCAB)).run("abc")]
+    assert [ev.point for ev in events] == expected
+    gguf.close()
+
+
+def test_play_stops_once_on_entering_a_breakpoint(llama_model_path: Path) -> None:
+    gguf, controller, events, idles = _controller(llama_model_path)
+    controller._dispatch("add_breakpoint", {"layer": 1})
+    controller._dispatch("start", ("ab", 0))
+    while events[-1].point.layer != 1:
+        controller._dispatch("play_step")
+    assert "layer=1" in idles[-1]
+    controller._dispatch("play_step")  # still in layer 1: keeps playing
+    assert events[-1].point.layer == 1 and idles[-1] == ""
+    gguf.close()
+
+
+def test_interrupt_stops_a_long_run(llama_model_path: Path) -> None:
+    gguf, controller, events, idles = _controller(llama_model_path)
+    controller._dispatch("start", ("ab", 0))
+    controller.event_ready.connect(
+        lambda ev: controller.interrupt.set() if len(events) == 5 else None)
+    controller._dispatch("continue_until")
+    assert len(events) == 5 and len(idles) == 2
+    gguf.close()
+
+
+_SHELL_SCRIPT = """
+import os, sys, time
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from tensortrace.ui.shell import TensorTraceShell
+
+app = QApplication([])
+shell = TensorTraceShell(sys.argv[1], prompt="a", tokenizer_choice="char")
+shell.show()
+# scene updates must happen on the UI thread, never the worker
+import threading
+on_event = shell.graph.on_event
+threads = set()
+shell.graph.on_event = lambda ev: (threads.add(threading.current_thread()), on_event(ev))
+draws = []
+update = shell.renderer.update
+shell.renderer.update = lambda: (draws.append(shell.step_count), update())
+
+def wait(done, what):
+    end = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < end, what
+        QTest.qWait(5)
+
+def settle():
+    wait(lambda: not shell._pending, "command never went idle")
+
+def click(button):
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+# text entry -> chips, nothing executed yet
+shell.prompt_edit.setText("ab&c")
+click(shell.tokenize_button)
+assert len(shell.tokens) == 4 and shell.step_count == 0
+assert shell.tokens._chips[2].text().startswith("&&\\n")
+
+# single steps
+shell.generate_spin.setValue(2)
+click(shell.start_button); settle()
+assert shell.step_count == 1 and shell.tokens.current == 0
+click(shell.over_button); settle()
+assert shell.step_count == 2
+click(shell.out_button); settle()
+assert shell.last_point.layer == 1
+click(shell.token_button); settle()
+assert (shell.tokens.current, shell.last_point.layer) == (1, -1)
+
+# a chip runs forward to its token; an earlier one does nothing
+click(shell.tokens._chips[3]); settle()
+assert shell.tokens.current == 3
+steps = shell.step_count
+click(shell.tokens._chips[0]); settle()
+assert shell.step_count == steps
+
+# play draws every step, and pause really pauses
+shell.speed_slider.setValue(30)
+draws.clear()
+click(shell.play_button)
+wait(lambda: shell.step_count >= steps + 5, "play did not advance")
+assert "Pause" in shell.play_button.text()
+click(shell.play_button); settle()
+assert draws == list(range(steps + 1, shell.step_count + 1)), draws
+paused = shell.step_count
+QTest.qWait(150)
+assert shell.step_count == paused and "Play" in shell.play_button.text()
+
+# continue to the end: generated tokens get chips too
+click(shell.continue_button)
+wait(lambda: shell._finished, "run did not finish"); settle()
+assert len(shell.tokens) in (4, 5, 6)  # fewer if the toy model emits EOS
+assert shell.tokens.current == len(shell.tokens) - 1
+total = shell.step_count
+click(shell.over_button); settle()
+assert shell.step_count == total
+
+# Tokenize during a run abandons it; its late events are ignored
+click(shell.start_button)
+click(shell.continue_button)
+shell.prompt_edit.setText("xy")
+click(shell.tokenize_button)
+settle(); QTest.qWait(50)
+assert len(shell.tokens) == 2 and shell.tokens.current == -1
+
+# Play from there starts the new prompt from a clean scene
+click(shell.play_button)
+wait(lambda: shell.step_count >= 3 and shell.tokens.current == 0, "play did not start")
+shell._stop_play(); settle()
+assert len(shell.graph.token_ids) == 1
+assert threads == {threading.main_thread()}, threads
+print("SHELL-OK", flush=True)
+os._exit(0)  # skip GL teardown, which is unreliable without a real display
+"""
+
+
+def test_shell_end_to_end(llama_model_path: Path) -> None:
+    """Drive the real window with mouse clicks, worker thread included."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", _SHELL_SCRIPT, str(llama_model_path)],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True, text=True, timeout=60)
+    assert "SHELL-OK" in result.stdout, result.stderr[-3000:]
+    assert "Traceback" not in result.stderr, result.stderr[-3000:]

@@ -233,14 +233,36 @@ class SceneGraph:
 
     def _set_row_values(self, row: SphereRow, values: Float32Array) -> None:
         values = np.asarray(values, dtype=np.float32).reshape(-1)
-        n = len(row.centers)
-        out = np.zeros(n, dtype=np.float32)
-        count = min(n, len(values))
-        if count:
-            out[:count] = values[:count]
+        out = self._sample(row, values)
         row.values = out
         row.vmax = max(row.vmax, float(np.max(np.abs(out))) + 1e-6)
         self._recolor(row)
+
+    @staticmethod
+    def _sample(row: SphereRow, values: Float32Array) -> Float32Array:
+        """The value of each sphere's own source channel (rows are subsampled)."""
+        out = np.zeros(len(row.centers), dtype=np.float32)
+        present = row.source_indices < len(values)
+        out[present] = values[row.source_indices[present]]
+        return out
+
+    def reset(self) -> None:
+        """Forget the previous run's activity; geometry and edit badges stay."""
+        for (kind, _), row in self.rows.items():
+            row.values = np.zeros(len(row.centers), dtype=np.float32)
+            row.vmax = 1.0
+            if kind == RowKind.TOKEN:
+                row.radii[:] = 0.06
+                row.colors[:] = np.array([60, 60, 60, 255], dtype=np.uint8)
+            else:
+                self._recolor(row)
+        self.arcs.clear()
+        self.arcs_dirty = True
+        self.token_ids.clear()
+        self.active_token = -1
+        self.column_x = 0.0
+        self.column_dirty = True
+        self.clear_diff()
 
     def _recolor(self, row: SphereRow) -> None:
         norm = np.clip(row.values / max(row.vmax, 1e-6), -1.0, 1.0) * 0.5 + 0.5
@@ -342,7 +364,8 @@ class SceneGraph:
                 self._set_row_values(row, ev.values)
         elif op in (OpType.FFN_GATE, OpType.FFN_UP, OpType.ACTIVATION) and ev.values is not None:
             row = self.rows.get((RowKind.FFN, layer))
-            if row is not None:
+            # Step Into yields partial row chunks; only full vectors fit the row
+            if row is not None and ev.values.size > row.source_indices[-1]:
                 self._set_row_values(row, ev.values)
         elif op == OpType.ATTN_SOFTMAX and ev.attention_weights is not None:
             w = ev.attention_weights                    # (n_heads, n_pos)
@@ -417,10 +440,7 @@ class SceneGraph:
         if self.diff_mode and row.kind == RowKind.RESIDUAL:
             diff = self.diff_values.get(row.layer)
             if diff is not None:
-                n = len(row.centers)
-                heat = np.zeros(n, dtype=np.float32)
-                count = min(n, len(diff))
-                heat[:count] = diff[:count]
+                heat = self._sample(row, diff)
                 peak = max(float(heat.max()), 1e-12)
                 t = (heat / peak) ** 0.5
                 heat_rgb = np.column_stack([

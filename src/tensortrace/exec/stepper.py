@@ -122,6 +122,11 @@ class ExecutionStepper:
     def kv_length(self) -> int:
         return self._kv_len
 
+    @property
+    def kv_capacity(self) -> int:
+        """The most tokens one run can hold."""
+        return self._kv_capacity
+
     def _reset_kv(self) -> None:
         n_kv = self.model.n_kv_heads
         head_dim = self.model.head_dim

@@ -142,3 +142,35 @@ def test_lookup_resolves_spheres(llama_model_path: Path) -> None:
 
     assert graph.lookup(RowKind.RESIDUAL, 0, 9999) is None
     assert graph.lookup(RowKind.RESIDUAL, 42, 0) is None
+
+
+def test_subsampled_rows_show_their_own_channels(llama_model_path) -> None:
+    """A sphere labelled channel i must show channel i, not the i-th sphere's."""
+    import numpy as np
+
+    from tensortrace.exec import ModelDesc
+    from tensortrace.exec.events import ExecPoint, OpType, StepEvent
+    from tensortrace.gguf import GGUFFile
+    from tensortrace.scene import RowKind, SceneGraph
+
+    with GGUFFile(llama_model_path) as gguf:
+        desc = ModelDesc.from_gguf(gguf)
+    graph = SceneGraph(desc, max_per_row=7, max_tokens=8)
+
+    def send(op, values):
+        graph.on_event(StepEvent(ExecPoint(0, op, 0), "t",
+                                 values=np.asarray(values, dtype=np.float32)))
+
+    residual = graph.rows[(RowKind.RESIDUAL, 0)]
+    send(OpType.RESIDUAL_ADD, np.arange(desc.hidden_dim))
+    np.testing.assert_array_equal(residual.values, residual.source_indices)
+    hit = graph.lookup(RowKind.RESIDUAL, 0, 3)
+    assert hit.value == hit.index[0]
+
+    ffn = graph.rows[(RowKind.FFN, 0)]
+    send(OpType.FFN_UP, np.arange(desc.intermediate_dim))
+    send(OpType.FFN_UP, np.full(4, 99.0))  # a Step Into chunk is not a full row
+    np.testing.assert_array_equal(ffn.values, ffn.source_indices)
+
+    graph.reset()
+    assert not residual.values.any() and not graph.token_ids and not graph.arcs

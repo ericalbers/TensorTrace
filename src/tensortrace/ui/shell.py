@@ -11,11 +11,17 @@ wraps it in a desktop-debugger layout:
   commands through a queued signal and receives one ``StepEvent`` at a time,
   at the user's pace (spec section 6: the UI pulls, never the executor)
 
-Keyboard: **F10** step over, **F11** step into, **Shift+F11** step out,
-**F5** continue, plus the WASD/EQ fly keys in the viewport.
+Keyboard: **F10** step over, **F11** step into, **Shift+F11** next layer,
+**F8** next token, **F6** play/pause, **F5** continue, plus the WASD/EQ fly
+keys in the viewport.
 """
 
 from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
 
 from tensortrace.exec import (
     Breakpoint,
@@ -43,12 +49,13 @@ from tensortrace.scene import SceneGraph, SceneRenderer, SpherePicker
 from .inspector import InspectorPanel, build_edit
 
 try:
-    from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+    from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QDockWidget, QHBoxLayout, QLabel, QLineEdit,
-        QListWidget,
-        QMainWindow, QPushButton, QVBoxLayout, QWidget,
+        QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
     )
+
+    from .token_strip import TokenStrip
     _QT_AVAILABLE = True
 except ImportError:  # pragma: no cover - Qt is optional at import time
     _QT_AVAILABLE = False
@@ -57,15 +64,21 @@ except ImportError:  # pragma: no cover - Qt is optional at import time
 class ExecutionController(QObject):
     """Worker-thread side of the executor.
 
-    Move it to a ``QThread`` and send commands via :attr:`command`; it pulls
-    exactly the events the UI asked for — the stepper never runs ahead of the
-    viewer.
+    Move it to a ``QThread`` and send commands via :attr:`command`. Commands
+    in :data:`ADVANCING` move execution: each emits every event it passes, in
+    order, and then exactly one :attr:`idle`. Set :attr:`interrupt` from any
+    thread to stop a long one between two operations.
     """
+
+    ADVANCING = frozenset({"start", "step_over", "play_step", "step_into", "step_out",
+                           "run_to_token", "continue_until"})
 
     event_ready = Signal(object)
     stream_finished = Signal()
     error = Signal(str)
     checkpoint_ready = Signal(object)
+    run_started = Signal(int)   # the run id passed with "start"
+    idle = Signal(str)          # why it stopped early: a breakpoint, or ""
     command = Signal(str, object)
 
     def __init__(self, gguf: GGUFFile, tokenizer,
@@ -75,31 +88,18 @@ class ExecutionController(QObject):
         self.stepper = ExecutionStepper(gguf, tokenizer, patch_table=patch_table,
                                         rule_engine=rule_engine)
         self.breakpoints = BreakpointManager()
+        self.interrupt = threading.Event()
+        self._matched: Breakpoint | None = None  # breakpoint the last event matched
         self.command.connect(self._dispatch)
 
     # ------------------------------------------------------------ commands
 
     @Slot(str, object)
     def _dispatch(self, name: str, payload=None) -> None:
+        reason = ""
         try:
-            if name == "start":
-                prompt, max_new_tokens = payload
-                self.stepper.start(str(prompt), max_new_tokens=int(max_new_tokens))
-                self._emit_next()
-            elif name == "step_over":
-                self._emit_next()
-            elif name == "step_into":
-                events = self.stepper.step_into()
-                if not events:
-                    self.stream_finished.emit()
-                for ev in events:
-                    self.event_ready.emit(ev)
-            elif name == "step_out":
-                ev = self.stepper.step_out()
-                self.event_ready.emit(ev) if ev is not None else self.stream_finished.emit()
-            elif name == "continue_until":
-                ev = self.stepper.continue_until(self.breakpoints)
-                self.event_ready.emit(ev) if ev is not None else self.stream_finished.emit()
+            if name in self.ADVANCING:
+                reason = self._advance(name, payload)
             elif name == "add_breakpoint":
                 self.breakpoints.add(Breakpoint(
                     layer=payload.get("layer"),
@@ -119,14 +119,83 @@ class ExecutionController(QObject):
                 self.error.emit(f"unknown command {name!r}")
         except Exception as exc:
             self.error.emit(str(exc))
+        if name in self.ADVANCING:
+            self.idle.emit(reason)
 
-    def _emit_next(self) -> None:
+    def _advance(self, name: str, payload) -> str:
+        """Run one advancing command; returns the breakpoint hit, or ""."""
+        if name == "start":
+            prompt, max_new_tokens, *run_id = payload
+            self.interrupt.clear()
+            self._matched = None
+            self.stepper.start(str(prompt), max_new_tokens=int(max_new_tokens))
+            self.run_started.emit(run_id[0] if run_id else 0)
+            self._emit_next()
+        elif name == "step_over":
+            self._emit_next()
+        elif name == "play_step":
+            return self._run_until(lambda ev: True)
+        elif name == "step_into":
+            events = self.stepper.step_into()
+            if not events:
+                self.stream_finished.emit()
+                return ""
+            whole = self.stepper.current_event
+            self._matched = self.breakpoints.check(whole)
+            if events[0] is not whole:
+                self.event_ready.emit(whole)  # the full result, then its chunks
+            for ev in events:
+                self.event_ready.emit(ev)
+        elif name == "step_out":
+            current = self.stepper.current_event
+            layer = current.point.layer if current is not None else None
+            return self._run_until(lambda ev: ev.point.layer != layer)
+        elif name == "run_to_token":
+            return self._run_until(lambda ev: ev.point.token_pos >= payload)
+        elif name == "continue_until":
+            return self._run_until(lambda ev: False, every_match=True)
+        return ""
+
+    def _emit_next(self) -> StepEvent | None:
         ev = self.stepper.step_over()
-        self.event_ready.emit(ev) if ev is not None else self.stream_finished.emit()
+        if ev is None:
+            self.stream_finished.emit()
+            return None
+        self._matched = self.breakpoints.check(ev)
+        self.event_ready.emit(ev)
+        return ev
+
+    def _run_until(self, done, every_match: bool = False) -> str:
+        """Emit events until ``done(event)``, a breakpoint, or an interrupt.
+
+        A layer breakpoint matches every operation in that layer. Continue
+        stops at each of them (``every_match``); the other commands stop only
+        on entering a match, so they can move on through the layer.
+        """
+        while not self.interrupt.is_set():
+            previous = self._matched
+            ev = self._emit_next()
+            if ev is None:
+                return ""
+            hit = self._matched
+            if hit is not None and (every_match or hit is not previous):
+                return hit.describe()
+            if done(ev):
+                return ""
+        return ""
 
 
-class TensorTraceShell:
-    """The main Qt window."""
+_PLAY_TEXT = "▶ Play (F6)"
+_PAUSE_TEXT = "❚❚ Pause (F6)"
+
+
+class TensorTraceShell(QObject):
+    """The main Qt window.
+
+    A QObject so that Qt delivers the worker's signals on the UI thread. For
+    a plain Python receiver, PySide runs the handler on the sender's thread,
+    even with a queued connection.
+    """
 
     def __init__(self, model_path: str, prompt: str = "",
                  tokenizer_choice: str = "auto") -> None:
@@ -135,6 +204,7 @@ class TensorTraceShell:
                               "pip install 'tensortrace[viz]'")
 
         self.app = QApplication.instance() or QApplication([])
+        super().__init__()
         self.gguf = GGUFFile(model_path)
         from tensortrace.exec import ModelDesc
         self.desc = ModelDesc.from_gguf(self.gguf)
@@ -184,26 +254,62 @@ class TensorTraceShell:
         prompt_row = QHBoxLayout()
         prompt_row.addWidget(QLabel("Prompt:"))
         self.prompt_edit = QLineEdit(prompt)
-        self.prompt_edit.setPlaceholderText("enter text, then press Start")
+        self.prompt_edit.setPlaceholderText("enter text, then press Tokenize or Start")
+        self.prompt_edit.returnPressed.connect(self._tokenize)
         prompt_row.addWidget(self.prompt_edit)
+        self.tokenize_button = QPushButton("Tokenize")
+        self.tokenize_button.clicked.connect(self._tokenize)
+        prompt_row.addWidget(self.tokenize_button)
+        prompt_row.addWidget(QLabel("then generate:"))
+        self.generate_spin = QSpinBox()
+        self.generate_spin.setRange(0, 999)
+        self.generate_spin.setValue(5)
+        self.generate_spin.setToolTip("tokens to generate after the prompt")
+        prompt_row.addWidget(self.generate_spin)
         self.start_button = QPushButton("Start")
         self.start_button.clicked.connect(self._start)
         prompt_row.addWidget(self.start_button)
         layout.addLayout(prompt_row)
+        self.tokens = TokenStrip(self._run_to_token)
+        layout.addWidget(self.tokens.widget)
 
         step_row = QHBoxLayout()
         self.over_button = QPushButton("Step Over (F10)")
         self.into_button = QPushButton("Step Into (F11)")
-        self.out_button = QPushButton("Step Out (Shift+F11)")
+        self.out_button = QPushButton("Next Layer (Shift+F11)")
+        self.token_button = QPushButton("Next Token (F8)")
+        self.play_button = QPushButton(_PLAY_TEXT)
         self.continue_button = QPushButton("Continue (F5)")
         for button in (self.over_button, self.into_button,
-                       self.out_button, self.continue_button):
+                       self.out_button, self.token_button,
+                       self.continue_button, self.play_button):
             step_row.addWidget(button)
+        for button in (self.tokenize_button, self.start_button, self.over_button,
+                       self.into_button, self.out_button, self.token_button,
+                       self.continue_button, self.play_button):
+            # clicking a control must not take the fly keys from the viewport
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        step_row.addWidget(QLabel("speed:"))
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(1, 30)
+        self.speed_slider.setValue(8)
+        self.speed_slider.setMaximumWidth(140)
+        self.speed_slider.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.speed_label = QLabel("8 steps/s")
+        self.speed_slider.valueChanged.connect(
+            lambda v: self.speed_label.setText(f"{v} steps/s"))
+        step_row.addWidget(self.speed_slider)
+        step_row.addWidget(self.speed_label)
+        self.token_button.clicked.connect(self._next_token)
+        self.play_button.clicked.connect(self._toggle_play)
         self.over_button.clicked.connect(self._step_over)
         self.into_button.clicked.connect(self._step_into)
         self.out_button.clicked.connect(self._step_out)
         self.continue_button.clicked.connect(self._continue)
         layout.addLayout(step_row)
+        self.position_label = QLabel("enter a prompt to begin")
+        self.position_label.setStyleSheet("font-family: monospace;")
+        layout.addWidget(self.position_label)
 
         bp_row = QHBoxLayout()
         self.bp_layer = QLineEdit(); self.bp_layer.setPlaceholderText("layer")
@@ -237,7 +343,7 @@ class TensorTraceShell:
         clear_chain_button = QPushButton("Clear")
         clear_chain_button.clicked.connect(self._clear_chain)
         chain_row.addWidget(clear_chain_button)
-        replay_button = QPushButton("Replay & diff")
+        replay_button = QPushButton("Replay && diff")
         replay_button.clicked.connect(self._replay_diff)
         chain_row.addWidget(replay_button)
         layout.addLayout(chain_row)
@@ -267,25 +373,24 @@ class TensorTraceShell:
         rule_row.addWidget(add_rule)
         layout.addLayout(rule_row)
 
-        self.token_strip = QLabel("token strip: —")
-        self.token_strip.setStyleSheet("font-family: monospace;")
-        layout.addWidget(self.token_strip)
 
         controls_dock = QDockWidget("Controls", self._window)
         controls_dock.setWidget(controls)
         self._window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, controls_dock)
 
         # -- worker thread --------------------------------------------------------
-        self.thread = QThread()
+        self.worker_thread = QThread()
         self.controller = ExecutionController(self.gguf, self.tokenizer,
                                               patch_table=self.patch_table,
                                               rule_engine=self.rule_engine)
-        self.controller.moveToThread(self.thread)
+        self.controller.moveToThread(self.worker_thread)
         self.controller.event_ready.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
         self.controller.stream_finished.connect(self._on_finished, Qt.ConnectionType.QueuedConnection)
         self.controller.error.connect(self._on_error, Qt.ConnectionType.QueuedConnection)
+        self.controller.run_started.connect(self._on_run_started, Qt.ConnectionType.QueuedConnection)
+        self.controller.idle.connect(self._on_idle, Qt.ConnectionType.QueuedConnection)
         self.controller.checkpoint_ready.connect(self._on_checkpoint, Qt.ConnectionType.QueuedConnection)
-        self.thread.start()
+        self.worker_thread.start()
 
         self._window.setWindowTitle(f"TensorTrace — {self.gguf.name}")
         self._window.resize(1500, 950)
@@ -293,8 +398,29 @@ class TensorTraceShell:
             f"loaded {model_path} · {self.desc.n_layers} layers · "
             f"{self.desc.n_heads} heads ({self.desc.n_kv_heads} kv)")
         self.step_count = 0
-        self.token_count = 0
+
+        # -- run state (UI thread only) -------------------------------------------
+        self._run_id = 0
+        self._active = False     # events of the current run are being shown
+        self._finished = False
+        self._pending = 0        # advancing commands sent but not yet idle
+        self._long_run = False   # one of them may pass many operations
+        self._playing = False
+        self._last_step = 0.0
+        self._last_tensor = ""
+        self._next_id: int | None = None  # greedy choice from the last logits
+        self._play_timer = QTimer(self._window)
+        self._play_timer.setSingleShot(True)
+        self._play_timer.timeout.connect(self._play_step)
+        # Long runs deliver events faster than the scene draws: coalesce them.
+        self._redraw_timer = QTimer(self._window)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.setInterval(30)
+        self._redraw_timer.timeout.connect(self._redraw)
+
         self._wire_shortcuts()
+        if prompt.strip():
+            self._tokenize()
 
     # ------------------------------------------------------------ setup
 
@@ -320,6 +446,8 @@ class TensorTraceShell:
         QShortcut(QKeySequence("F10"), self._window, activated=self._step_over)
         QShortcut(QKeySequence("F11"), self._window, activated=self._step_into)
         QShortcut(QKeySequence("Shift+F11"), self._window, activated=self._step_out)
+        QShortcut(QKeySequence("F8"), self._window, activated=self._next_token)
+        QShortcut(QKeySequence("F6"), self._window, activated=self._toggle_play)
         QShortcut(QKeySequence("F5"), self._window, activated=self._continue)
         QShortcut(QKeySequence("Esc"), self._window, activated=self._focus_viewport)
         QShortcut(QKeySequence("Ctrl+Z"), self._window, activated=self._undo_edit)
@@ -334,26 +462,121 @@ class TensorTraceShell:
     def _send(self, name: str, payload=None) -> None:
         self.controller.command.emit(name, payload)
 
-    def _start(self) -> None:
-        prompt = self.prompt_edit.text()
-        if not prompt.strip():
+    def _tokenize(self) -> bool:
+        """Show the prompt's tokens without running anything."""
+        text = self.prompt_edit.text()
+        if not text.strip():
             self._status("enter a prompt first")
+            return False
+        try:
+            ids = self.tokenizer.encode(text)
+            tokens = [(i, self.tokenizer.decode([i])) for i in ids]
+        except Exception as exc:
+            self._on_error(str(exc))
+            return False
+        # The strip now describes a new prompt, so leave the old run behind.
+        self._stop_play()
+        self._active = False
+        self._run_id += 1  # a start still in flight must not come back to life
+        self._redraw_timer.stop()
+        if self._pending:
+            self.controller.interrupt.set()
+        self.tokens.set_tokens(tokens)
+        self.position_label.setText(f"{len(tokens)} tokens, not started")
+        self._status(f"{len(tokens)} tokens: press Start, Play, or click a token")
+        return True
+
+    def _start(self) -> bool:
+        """Begin a new run and stop at its first operation."""
+        if not self._tokenize():
+            return False
+        needed = len(self.tokens) + self.generate_spin.value()
+        capacity = self.controller.stepper.kv_capacity
+        if needed > capacity:
+            self._status(f"error: {needed} tokens needed, but a run holds at most {capacity}")
+            return False
+        self._run_id += 1
+        self._advance("start", (self.prompt_edit.text(), self.generate_spin.value(),
+                                self._run_id))
+        self._focus_viewport()
+        return True
+
+    def _advance(self, name: str, payload=None, long: bool = False) -> None:
+        self._pending += 1
+        self._long_run = long
+        self._sync_play_button()
+        self._send(name, payload)
+
+    def _request(self, name: str, payload=None, long: bool = False) -> None:
+        """A step control was used: start a run if needed, then advance."""
+        self._stop_play()
+        if self._pending:
+            self._status("still running: press F6 to pause")
             return
-        self.step_count = 0
-        self.token_count = 0
-        self._send("start", (prompt, 0))
+        if self._active and self._finished:
+            self._status("this run is finished: press Start to run it again")
+            return
+        if not self._active:
+            if not self._start() or name in ("step_over", "step_into"):
+                return  # starting already shows the first operation
+        else:
+            self.controller.interrupt.clear()
+        self._advance(name, payload, long)
 
     def _step_over(self) -> None:
-        self._send("step_over")
+        self._request("step_over")
 
     def _step_into(self) -> None:
-        self._send("step_into")
+        self._request("step_into")
 
     def _step_out(self) -> None:
-        self._send("step_out")
+        self._request("step_out", long=True)
+
+    def _next_token(self) -> None:
+        self._request("run_to_token", max(0, self.tokens.current) + 1, long=True)
 
     def _continue(self) -> None:
-        self._send("continue_until")
+        self._request("continue_until", long=True)
+
+    def _run_to_token(self, position: int) -> None:
+        if self._active and position <= self.tokens.current:
+            self._status("already at or past that token: press Start to run it again")
+            return
+        self._request("run_to_token", position, long=True)
+
+    # ------------------------------------------------------------ playing
+
+    def _toggle_play(self) -> None:
+        if self._playing or self._long_run:
+            self._stop_play()
+            self.controller.interrupt.set()
+            self._status("paused")
+            return
+        if self._active and self._finished:
+            self._status("this run is finished: press Start to run it again")
+            return
+        if not self._active and not self._start():
+            return
+        self._playing = True
+        self._sync_play_button()
+        if not self._pending:
+            self._play_step()  # otherwise _on_idle schedules it
+
+    def _play_step(self) -> None:
+        if self._playing and self._active and not self._pending:
+            self._last_step = time.monotonic()
+            self.controller.interrupt.clear()
+            self._advance("play_step")
+
+    def _stop_play(self) -> None:
+        self._playing = False
+        self._play_timer.stop()
+        self._sync_play_button()
+
+    def _sync_play_button(self) -> None:
+        text = _PAUSE_TEXT if self._playing or self._long_run else _PLAY_TEXT
+        if self.play_button.text() != text:
+            self.play_button.setText(text)
 
     def _add_breakpoint(self) -> None:
         spec: dict = {}
@@ -466,6 +689,7 @@ class TensorTraceShell:
         self._status(f"rule added: {condition}")
 
     def _replay_diff(self) -> None:
+        self._stop_play()
         self._send("snapshot")
 
     def _on_checkpoint(self, checkpoint) -> None:
@@ -494,7 +718,7 @@ class TensorTraceShell:
             summary = diff.summarize().replace("\n", " | ")
             self._status(summary[:600])
             if diff.clean_text or diff.edited_text:
-                self.token_strip.setText(
+                self.position_label.setText(
                     f"clean {diff.clean_text!r}  ->  edited {diff.edited_text!r}")
         except Exception as exc:
             self._on_error(str(exc))
@@ -504,23 +728,80 @@ class TensorTraceShell:
     def _on_pick(self, hit) -> None:
         self.inspector.show_hit(hit)
 
+    def _on_run_started(self, run_id: int) -> None:
+        if run_id != self._run_id:
+            return  # superseded before it began
+        self._active = True
+        self._finished = False
+        self._next_id = None
+        self.step_count = 0
+        self.graph.reset()
+        self.renderer.hud.reset()
+
     def _on_event(self, ev: StepEvent) -> None:
+        if not self._active:
+            return  # left over from a run that was replaced
         self.step_count += 1
-        self.token_count = max(self.token_count, ev.point.token_pos + 1)
         self.last_point = ev.point
+        self._last_tensor = ev.tensor
         self.graph.on_event(ev)
         self.renderer.hud.on_event(ev)
+
+        position = ev.point.token_pos
+        if ev.point.op == OpType.LOGITS and ev.values.size == self.desc.vocab_size:
+            self._next_id = int(np.argmax(ev.values))
+        if position == len(self.tokens) and self._next_id is not None:
+            self.tokens.append(self._next_id, self.tokenizer.decode([self._next_id]),
+                               generated=True)
+        self.tokens.set_current(position)
+        if not self._redraw_timer.isActive():
+            self._redraw_timer.start()
+
+    def _redraw(self) -> None:
+        """Draw the scene and the progress text for the latest event."""
+        began = time.monotonic()
         self.renderer.update()
-        self.token_strip.setText(
-            f"token {ev.point.token_pos + 1}/{self.token_count} · "
-            f"layer {ev.point.layer} · {ev.point.op.name} · {ev.tensor}")
-        self._status(f"step {self.step_count} · [tok {ev.point.token_pos}] "
-                     f"layer={ev.point.layer} op={ev.point.op.name}")
+        point = self.last_point
+        self.position_label.setText(
+            f"token {point.token_pos + 1}/{len(self.tokens)} · "
+            f"layer {point.layer} · {point.op.name} · {self._last_tensor}")
+        self._status(f"step {self.step_count} · [tok {point.token_pos}] "
+                     f"layer={point.layer} op={point.op.name}")
+        # Drawing holds the GIL, which stalls the worker: during long runs,
+        # leave it most of the time however slow this machine draws.
+        cost_ms = (time.monotonic() - began) * 1000
+        self._redraw_timer.setInterval(int(min(1000, max(30, 6 * cost_ms))))
+
+    def _on_idle(self, reason: str) -> None:
+        """An advancing command ended (see ExecutionController.idle)."""
+        self._pending -= 1
+        if self._pending:
+            return
+        self._long_run = False
+        if self._redraw_timer.isActive():
+            self._redraw_timer.stop()
+            self._redraw()
+        if reason and self._active:
+            self._stop_play()
+            self._status(f"stopped at {reason}")
+        elif self._playing and self._active:
+            # The next step is requested only now that this one is on screen.
+            wait = 1.0 / self.speed_slider.value() - (time.monotonic() - self._last_step)
+            self._play_timer.start(max(0, int(wait * 1000)))
+        self._sync_play_button()
 
     def _on_finished(self) -> None:
-        self._status("stream complete")
+        if not self._active:
+            return
+        self._finished = True
+        self._stop_play()
+        if self._redraw_timer.isActive():
+            self._redraw_timer.stop()
+            self._redraw()
+        self._status(f"finished: {len(self.tokens)} tokens, {self.step_count} steps")
 
     def _on_error(self, message: str) -> None:
+        self._stop_play()
         self._status(f"error: {message}")
 
     def _status(self, text: str) -> None:
@@ -533,8 +814,11 @@ class TensorTraceShell:
         self._focus_viewport()
 
     def close(self) -> None:
-        self.thread.quit()
-        self.thread.wait(2000)
+        self._stop_play()
+        self._redraw_timer.stop()
+        self.controller.interrupt.set()
+        self.worker_thread.quit()
+        self.worker_thread.wait(2000)
         if len(self.intervention_log):
             self.intervention_log.write("tensortrace-interventions.json")
         self.renderer.close()

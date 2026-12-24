@@ -250,6 +250,13 @@ class Hud:
         self.last_event = ev
         self.token_count = max(self.token_count, ev.point.token_pos + 1)
 
+    def reset(self) -> None:
+        """Start counting a new run."""
+        self.step_index = 0
+        self.last_event = None
+        self.token_count = 0
+        self.selection = None
+
     def set_picked(self, hit: SphereHit | None) -> None:
         self.selection = hit
 

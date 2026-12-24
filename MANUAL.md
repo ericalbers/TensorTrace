@@ -438,19 +438,43 @@ Layout and controls:
   contribution to the residual stream (|value|, stream L2 norm, share).
   Below the report is the **edit bar** (section 5.11): pick an operation,
   a value, and a lifetime, then Apply; Undo/Redo/Revert-all sit next to it.
-- **Controls dock (bottom)** — prompt box + Start; **Step Over**,
-  **Step Into**, **Step Out**, **Continue**; a breakpoint editor
-  (layer / tensor regex / token / condition, e.g. `values.max() > 0.3`) with
-  an active-breakpoint list; and the token strip showing
-  `token N/M · layer L · OP · tensor`.
+- **Controls dock (bottom)** — the prompt and token strip, the step controls,
+  a breakpoint editor (layer / tensor regex / token / condition, e.g.
+  `values.max() > 0.3`) with an active-breakpoint list, and the chain and rule
+  rows (section 5.12).
 
-Keyboard equivalents: **F10** step over, **F11** step into, **Shift+F11**
-step out, **F5** continue.
+**Stepping through your own text:**
 
-The stepper lives in a worker thread: the UI sends one command at a time and
-receives one `StepEvent` back, so stepping is always at *your* pace — this is
-the UI-pulls-executor contract from spec section 6. The same loop works
-headless in tests via `ExecutionController`.
+1. Type a prompt and press **Tokenize** (or Enter). Each token appears as a
+   chip with its text and id; spaces show as `·`. Nothing has run yet.
+2. Set how many tokens to generate after the prompt, then press **Start**. The
+   run stops at its first operation.
+3. Move through it with the controls below. Finished tokens are shaded, the
+   current one is highlighted, and generated tokens are added with a dashed
+   border.
+
+| Control | Key | Action |
+|---|---|---|
+| Step Over | **F10** | run one operation |
+| Step Into | **F11** | run one operation and show its row chunks |
+| Next Layer | **Shift+F11** | run to the next layer |
+| Next Token | **F8** | run to the next token |
+| Continue | **F5** | run to the next breakpoint, or the end |
+| Play / Pause | **F6** | step automatically at the chosen speed; also pauses the long runs above |
+| click a token chip | | run forward to that token |
+
+Every operation passed on the way is shown in the scene, not only the last.
+Runs only go forward: to revisit an earlier token, press Start again. Pressing
+Tokenize during a run abandons it.
+
+Breakpoints stop all of the running controls. Continue stops at every matching
+operation; the others stop when a match begins, so Play can carry on through a
+layer that has a breakpoint.
+
+The stepper lives in a worker thread. Play requests each step only after the
+previous one has been drawn; long runs redraw the scene as often as the
+machine allows without slowing the model down. The same commands work headless
+through `ExecutionController`.
 
 ### 5.11 Editing weights and activations (Part II)
 
