@@ -28,18 +28,21 @@ class SpherePicker:
 
     def enable(self) -> None:
         self.renderer.plotter.enable_point_picking(
-            callback=self._handle, show_message=False, left_clicking=True)
+            callback=self._handle, show_message=False, left_clicking=True,
+            use_picker=True)
 
-    def _handle(self, picker, event_id) -> None:
-        actor = getattr(picker, "actor", None)
-        point_id = getattr(picker, "point_id", -1)
-        if actor is None:
+    def _handle(self, point, picker) -> None:
+        """PyVista callback: the picked position and the VTK point picker."""
+        actor = picker.GetActor()
+        vertex_id = picker.GetPointId()
+        if actor is None or vertex_id < 0:
             return
         key = self.renderer._actor_rows.get(id(actor))
         if key is None:
             return
         kind, layer = key
-        hit = self.graph.lookup(kind, layer, point_id)
+        # Each sphere is drawn as template_size consecutive mesh vertices.
+        hit = self.graph.lookup(kind, layer, vertex_id // self.graph.template_size)
         if hit is None:
             return
         self.last_hit = hit

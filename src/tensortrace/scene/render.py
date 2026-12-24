@@ -10,6 +10,7 @@ frame-rate tricks (spec section 6).
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -22,8 +23,12 @@ _FLY_KEYS = ("w", "a", "s", "d", "e", "q")
 
 
 def _is_qt_plotter(plotter) -> bool:
-    """True for pyvistaqt.QtInteractor (a QWidget with a QTimer callback API)."""
-    return hasattr(plotter, "add_callback") and hasattr(plotter, "installEventFilter")
+    """True for plotters that are Qt widgets (pyvistaqt.QtInteractor)."""
+    try:
+        from PySide6.QtWidgets import QWidget
+    except ImportError:
+        return False
+    return isinstance(plotter, QWidget)
 
 
 def _qt_key_name(key) -> str:
@@ -58,37 +63,51 @@ except ImportError:  # pragma: no cover - Qt optional
 class _QtKeyFilter(_QObject if _QObject is not None else object):
     """Application-level key filter for the fly controls.
 
-    A Qt event filter only sees events sent to the exact object it is
-    installed on. Under pyvistaqt, keyboard events actually go to the
-    QtInteractor's *inner* native OpenGL child widget, so the filter is
-    installed on the QApplication and matched by widget ancestry instead.
+    Installed on the QApplication and matched by widget ancestry, so it works
+    whether the viewport or one of its children has focus. Fly keys are
+    consumed: VTK and PyVista bind some of the same keys (wireframe, quit,
+    line width). Parented to the viewport so it dies with it.
     """
 
     def __init__(self, owner, viewport) -> None:
-        super().__init__()
+        super().__init__(viewport)
         self.owner = owner
         self.viewport = viewport
 
     def eventFilter(self, obj, event):  # noqa: N802
-        from PySide6.QtCore import QEvent
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtWidgets import QWidget
 
         etype = event.type()
-        if etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
-            if obj is self.viewport or self.viewport.isAncestorOf(obj):
-                self.owner._qt_key(event, pressed=etype == QEvent.Type.KeyPress)
-        return False  # let Qt/VTK see the event too
+        if etype not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
+                         QEvent.Type.FocusOut):
+            return False
+        # The application also delivers events to QWindow objects, which
+        # isAncestorOf() rejects with a TypeError.
+        if not isinstance(obj, QWidget):
+            return False
+        if obj is not self.viewport and not self.viewport.isAncestorOf(obj):
+            return False
+        if etype == QEvent.Type.FocusOut:
+            self.owner.release_all()  # the key releases will go elsewhere
+            return False
+        if not _qt_key_name(event.key()):
+            return False
+        pressed = etype == QEvent.Type.KeyPress
+        command = (Qt.KeyboardModifier.ControlModifier
+                   | Qt.KeyboardModifier.AltModifier
+                   | Qt.KeyboardModifier.MetaModifier)
+        if pressed and event.modifiers() & command:
+            return False  # leave Ctrl/Alt shortcuts alone
+        # X11 auto-repeat sends release/press pairs while a key is held.
+        if not event.isAutoRepeat():
+            self.owner._qt_key(event, pressed=pressed)
+        return True
 
 
 def focus_qt_viewport(viewport) -> None:
-    """Give the fly keys a target: focus the viewport and its inner GL child."""
+    """Give the viewport keyboard focus so the fly keys reach it."""
     viewport.setFocus()
-    try:
-        from PySide6.QtWidgets import QOpenGLWidget
-        for child in viewport.findChildren(QOpenGLWidget):
-            child.setFocus()
-            break
-    except Exception:
-        pass
 
 
 def fly_move(
@@ -155,15 +174,17 @@ class FlyControls:
     - Mouse — left-drag to look around (PyVista's default trackball)
 
     Motion is applied by a 33 ms timer, so holding a key flies smoothly and
-    frame-rate independently. Key releases are tracked through VTK's
-    ``KeyReleaseEvent``.
+    frame-rate independently. In a Qt window, keys come from an application
+    event filter and motion from a QTimer; in a plain PyVista window both
+    come from VTK interactor events.
     """
 
     def __init__(self, renderer: "SceneRenderer", speed: float | None = None) -> None:
         self.renderer = renderer
         self.plotter = renderer.plotter
         zmax = renderer.graph.model.n_layers * renderer.graph.layer_gap
-        self.speed = speed if speed is not None else max(1.0, 0.06 * zmax)
+        self.speed = speed if speed is not None else max(1.0, 0.5 * zmax)
+        self._max_speed = max(64.0, 8.0 * self.speed)
         self.pressed: set[str] = set()
         self._shift = False
         self._last = time.monotonic()
@@ -172,40 +193,69 @@ class FlyControls:
     # -------------------------------------------------------------- wiring
 
     def _wire(self) -> None:
-        # Qt interactors (pyvistaqt): drive keys through a Qt event filter on
-        # the widget itself and use the QTimer-based add_callback. The VTK
-        # KeyPressEvent path is unreliable under Qt (focus and adapter
-        # quirks), so we bypass it entirely there.
+        self._qt_filter = None
+        self._qt_timer = None
         if _is_qt_plotter(self.plotter):
             self._wire_qt()
             return
         for key in _FLY_KEYS:
-            self.plotter.add_key_event(key, lambda k=key: self.pressed.add(k))
-        self.plotter.add_key_event("Shift_L", lambda: self._on_shift_down())
-        self.plotter.add_key_event("Shift_R", lambda: self._on_shift_down())
-        self.plotter.add_key_event("minus", lambda: self._scale_speed(0.5))
-        self.plotter.add_key_event("plus", lambda: self._scale_speed(2.0))
-        self.plotter.add_key_event("equal", lambda: self._scale_speed(2.0))
+            # With Shift held, VTK reports the upper-case key symbol.
+            self._bind_key(key, lambda k=key: self.pressed.add(k))
+            self._bind_key(key.upper(), lambda k=key: self.pressed.add(k))
+        self._bind_key("Shift_L", self._on_shift_down)
+        self._bind_key("Shift_R", self._on_shift_down)
+        self._bind_key("minus", lambda: self._scale_speed(0.5))
+        self._bind_key("plus", lambda: self._scale_speed(2.0))
+        self._bind_key("equal", lambda: self._scale_speed(2.0))
         try:
             self.plotter.iren.add_observer("KeyReleaseEvent", self._on_release)
         except Exception:
             pass  # off-screen/headless interactors may not support observers
-        self.plotter.add_timer_event(None, 33, lambda step: self._tick())
+        # PyVista compares the step count with max_steps, so None would raise.
+        self.plotter.add_timer_event(sys.maxsize, 33, lambda step: self._tick())
+
+    def _bind_key(self, key: str, callback) -> None:
+        """Bind a key in a plain PyVista window, replacing built-in actions."""
+        iren = self.plotter.iren
+
+        def handler() -> None:
+            callback()
+            # VTK's own shortcuts (e = exit, w = wireframe) run on the
+            # CharEvent that follows; blanking the key code disables them.
+            iren.interactor.SetKeyCode("\0")
+
+        iren.clear_events_for_key(key)  # e.g. PyVista's q = close window
+        self.plotter.add_key_event(key, handler)
 
     def _wire_qt(self) -> None:
-        from PySide6.QtCore import Qt
+        from PySide6.QtCore import Qt, QTimer
         from PySide6.QtWidgets import QApplication
 
         self._qt_filter = _QtKeyFilter(self, self.plotter)
-        app = QApplication.instance()
-        if app is not None:
-            # Application level: the key events go to the interactor's inner
-            # native OpenGL child, which a per-widget filter never sees.
-            app.installEventFilter(self._qt_filter)
-        else:  # pragma: no cover - defensive
-            self.plotter.installEventFilter(self._qt_filter)
+        QApplication.instance().installEventFilter(self._qt_filter)
         self.plotter.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.plotter.add_callback(lambda: self._tick(), interval=33)
+        self._qt_timer = QTimer(self.plotter)
+        self._qt_timer.timeout.connect(self._tick)
+        self._qt_timer.start(33)
+
+    def close(self) -> None:
+        """Detach from Qt (a no-op for plain PyVista windows)."""
+        self.release_all()
+        if self._qt_timer is not None:
+            self._qt_timer.stop()
+            self._qt_timer = None
+        if self._qt_filter is not None:
+            from PySide6.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self._qt_filter)
+            self._qt_filter = None
+
+    def release_all(self) -> None:
+        """Forget every held key (focus loss, shutdown)."""
+        self.pressed.clear()
+        self._shift = False
 
     def _qt_key(self, event, pressed: bool) -> None:
         from PySide6.QtCore import Qt
@@ -223,7 +273,7 @@ class FlyControls:
         self._shift = True
 
     def _scale_speed(self, factor: float) -> None:
-        self.speed = min(64.0, max(0.05, self.speed * factor))
+        self.speed = min(self._max_speed, max(0.05, self.speed * factor))
 
     def _on_release(self, obj, event) -> None:
         sym = getattr(obj, "GetKeySym", lambda: "")()
@@ -239,6 +289,8 @@ class FlyControls:
         now = time.monotonic()
         dt = min(now - self._last, 0.1)
         self._last = now
+        if not self.pressed:
+            return
         speed = self.speed * (3.0 if self._shift else 1.0)
         cam = self.plotter.camera
         position, focal = fly_move(
@@ -296,16 +348,20 @@ class SceneRenderer:
 
         self._meshes: dict[tuple[RowKind, int], object] = {}
         self._actor_rows: dict[int, tuple[RowKind, int]] = {}
+        # Keeps the Python actor wrappers alive: _actor_rows is keyed by id(),
+        # and VTK hands the picker a new wrapper once the old one is collected.
+        self._row_actors: list[object] = []
         for (kind, layer), row in graph.rows.items():
             self._add_row(kind, layer, row)
 
         self._arcs_actor = None
         self._column_mesh = pv.PolyData(np.zeros((2, 3), dtype=np.float32))
         self.plotter.add_mesh(self._column_mesh, color="white", opacity=0.2,
-                              line_width=2, lighting=False)
+                              line_width=2, lighting=False, pickable=False)
         self._ghost_meshes: dict[tuple[RowKind, int], object] = {}
         self._tint_meshes: dict[int, object] = {}
         self.hud = None
+        self.fly_controls: FlyControls | None = None
 
         self._set_camera()
 
@@ -318,6 +374,7 @@ class SceneRenderer:
         mesh.set_active_scalars("RGBA")
         actor = self.plotter.add_mesh(mesh, scalars="RGBA", rgba=True, lighting=False)
         self._meshes[(kind, layer)] = mesh
+        self._row_actors.append(actor)
         self._actor_rows[id(actor)] = (kind, layer)
 
     def _ensure_ghost_mesh(self, key: tuple[RowKind, int], n_points: int) -> object:
@@ -327,7 +384,8 @@ class SceneRenderer:
             mesh.point_data["RGBA"] = np.zeros((n_points, 4), dtype=np.uint8)
             mesh.set_active_scalars("RGBA")
             self.plotter.add_mesh(mesh, scalars="RGBA", rgba=True,
-                                  lighting=False, opacity=0.55)
+                                  lighting=False, opacity=0.55,
+                                  pickable=False)
             self._ghost_meshes[key] = mesh
         return mesh
 
@@ -345,7 +403,8 @@ class SceneRenderer:
                 plane = self.pv.Plane(center=(0.0, 0.0, z), direction=(0, 0, 1),
                                       i_size=span, j_size=span)
                 actor = self.plotter.add_mesh(plane, color="#3a8bdc",
-                                              opacity=0.07, lighting=False)
+                                              opacity=0.07, lighting=False,
+                                              pickable=False)
                 self._tint_meshes[layer] = actor
 
     def _set_camera(self) -> None:
@@ -422,7 +481,7 @@ class SceneRenderer:
         mesh.set_active_scalars("RGBA", preference="cell")
         self._arcs_actor = self.plotter.add_mesh(
             mesh, scalars="RGBA", rgba=True, preference="cell",
-            line_width=4, lighting=False)
+            line_width=4, lighting=False, pickable=False)
 
     # -------------------------------------------------------------- output
 
@@ -455,4 +514,6 @@ class SceneRenderer:
         return self.hud
 
     def close(self) -> None:
+        if self.fly_controls is not None:
+            self.fly_controls.close()
         self.plotter.close()

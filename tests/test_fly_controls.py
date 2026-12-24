@@ -168,3 +168,96 @@ def test_qt_key_filter_sees_child_widget_events() -> None:
         assert len(owner.events) == before
     finally:
         app.removeEventFilter(filt)
+
+
+def test_plain_window_timer_and_shortcuts(offscreen_renderer) -> None:
+    renderer = offscreen_renderer
+    controls = FlyControls(renderer, speed=2.0)
+    iren = renderer.plotter.iren
+    timer = iren._timer
+    assert timer.step < timer.max_steps  # None here raised on every tick
+
+    # Shift+E arrives as "E"; VTK must not see the key as its exit shortcut
+    iren.interactor.SetKeyCode("E")
+    iren.interactor.SetKeySym("E")
+    iren.interactor.InvokeEvent("KeyPressEvent")
+    assert controls.pressed == {"e"}
+    assert iren.interactor.GetKeyCode() == "\0"
+    # PyVista's own q = close-window callback is replaced, not kept alongside
+    assert len(iren._key_press_event_callbacks["q"]) == 1
+
+
+_QT_FLY_SCRIPT = """
+import os, sys
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLineEdit, QMainWindow, QVBoxLayout, QWidget
+from pyvistaqt import QtInteractor
+from tensortrace.exec import ModelDesc
+from tensortrace.gguf import GGUFFile
+from tensortrace.scene import SceneGraph, SceneRenderer
+from tensortrace.scene.render import focus_qt_viewport
+
+app = QApplication([])
+window = QMainWindow()
+body = QWidget()
+layout = QVBoxLayout(body)
+view = QtInteractor(body)
+edit = QLineEdit()
+layout.addWidget(view)
+layout.addWidget(edit)
+window.setCentralWidget(body)
+with GGUFFile(sys.argv[1]) as gguf:
+    graph = SceneGraph(ModelDesc.from_gguf(gguf), max_tokens=16)
+renderer = SceneRenderer(graph, plotter=view, off_screen=False)
+fly = renderer.enable_fly_controls()
+window.show()
+focus_qt_viewport(view)
+QTest.qWait(100)
+handle = window.windowHandle()  # real key events enter through the QWindow
+
+axes = {"W": (1, 1), "S": (1, -1), "D": (0, 1), "A": (0, -1), "E": (2, 1), "Q": (2, -1)}
+for name, (axis, sign) in axes.items():
+    key = getattr(Qt.Key, "Key_" + name)
+    before = np.array(view.camera.position)
+    QTest.keyPress(handle, key)
+    QTest.qWait(150)
+    QTest.keyRelease(handle, key)
+    delta = np.array(view.camera.position) - before
+    assert delta[axis] * sign > 0.01, (name, delta)
+    assert np.allclose(np.delete(delta, axis), 0, atol=1e-6), (name, delta)
+    assert not fly.pressed, name
+    after = np.array(view.camera.position)
+    QTest.qWait(80)
+    assert np.array_equal(after, view.camera.position), name
+
+# moving focus mid-press releases the key, and typing does not fly
+QTest.keyPress(handle, Qt.Key.Key_W)
+assert fly.pressed == {"w"}
+edit.setFocus()
+assert not fly.pressed
+before = np.array(view.camera.position)
+QTest.keyClicks(edit, "wasdeq")
+QTest.qWait(80)
+assert edit.text() == "wasdeq"
+assert np.array_equal(before, view.camera.position)
+print("FLY-OK", flush=True)
+os._exit(0)  # skip GL teardown, which is unreliable without a real display
+"""
+
+
+def test_qt_keys_move_the_camera(llama_model_path) -> None:
+    """Real key events, a real QtInteractor, and the real timer."""
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("pyvistaqt")
+    pytest.importorskip("PySide6")
+    result = subprocess.run(
+        [sys.executable, "-c", _QT_FLY_SCRIPT, str(llama_model_path)],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        capture_output=True, text=True, timeout=60)
+    assert "FLY-OK" in result.stdout, result.stderr[-3000:]
+    assert "Traceback" not in result.stderr, result.stderr[-3000:]

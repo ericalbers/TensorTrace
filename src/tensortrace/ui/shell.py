@@ -321,8 +321,13 @@ class TensorTraceShell:
         QShortcut(QKeySequence("F11"), self._window, activated=self._step_into)
         QShortcut(QKeySequence("Shift+F11"), self._window, activated=self._step_out)
         QShortcut(QKeySequence("F5"), self._window, activated=self._continue)
+        QShortcut(QKeySequence("Esc"), self._window, activated=self._focus_viewport)
         QShortcut(QKeySequence("Ctrl+Z"), self._window, activated=self._undo_edit)
         QShortcut(QKeySequence("Ctrl+Y"), self._window, activated=self._redo_edit)
+
+    def _focus_viewport(self) -> None:
+        from tensortrace.scene.render import focus_qt_viewport
+        focus_qt_viewport(self.viewport)  # fly keys go to the viewport
 
     # ------------------------------------------------------------ actions
 
@@ -525,8 +530,7 @@ class TensorTraceShell:
 
     def show(self) -> None:
         self._window.show()
-        from tensortrace.scene.render import focus_qt_viewport
-        focus_qt_viewport(self.viewport)  # fly keys go to the viewport
+        self._focus_viewport()
 
     def close(self) -> None:
         self.thread.quit()

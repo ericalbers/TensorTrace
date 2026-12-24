@@ -24,9 +24,9 @@ VOCAB = 64
 
 
 def test_controller_drives_stepper_one_event_at_a_time(llama_model_path: Path) -> None:
-    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QApplication
 
-    app = QCoreApplication.instance() or QCoreApplication([])
+    app = QApplication.instance() or QApplication([])
     gguf = GGUFFile(llama_model_path)
     controller = ExecutionController(gguf, CharTokenizer(VOCAB))
     events: list = []
@@ -47,9 +47,9 @@ def test_controller_drives_stepper_one_event_at_a_time(llama_model_path: Path) -
 
 
 def test_controller_breakpoint_and_continue(llama_model_path: Path) -> None:
-    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QApplication
 
-    QCoreApplication.instance() or QCoreApplication([])
+    QApplication.instance() or QApplication([])
     gguf = GGUFFile(llama_model_path)
     controller = ExecutionController(gguf, CharTokenizer(VOCAB))
     events: list = []
