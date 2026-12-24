@@ -19,7 +19,7 @@ Execution model (Llama/Qwen2-family, dense or MoE-aggregate):
 
 from __future__ import annotations
 
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
 from numpy.typing import NDArray
@@ -30,6 +30,9 @@ from . import ops
 from .events import ExecPoint, OpType, StepEvent
 from .model import LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
+
+if TYPE_CHECKING:
+    from .breakpoints import Breakpoint, BreakpointManager
 
 Float32Array = NDArray[np.float32]
 
@@ -75,6 +78,10 @@ class ExecutionStepper:
         self.divergence_events: list = []
         self.diverged_layers: set[int] = set()
         self.model = ModelDesc.from_gguf(gguf)
+        if any("_shexp." in name for name in gguf.tensor_infos):
+            raise ValueError(
+                f"cannot execute {self.model.architecture}: its shared expert is not "
+                "implemented, and the results would be wrong without it")
         self.chunk_size = chunk_size
         self.logits_chunk = logits_chunk
         # Preallocating the full context length can be gigabytes (e.g. Qwen3's
@@ -241,6 +248,22 @@ class ExecutionStepper:
             return self.patch_table.apply_write(tensor, values, layer=layer)
         return values
 
+    def _attend(self, layer: int, scores: Float32Array) -> Float32Array:
+        """Attention shares, with masked tokens left out (MASK edits).
+
+        The rest of a head's attention is shared among what it may still read;
+        a head with nothing left reads nothing.
+        """
+        if self.patch_table is None:
+            return ops.softmax(scores)
+        masked = self.patch_table.mask_attention(layer, scores)
+        blind = np.isneginf(masked).all(axis=-1)
+        if blind.any():
+            masked[blind] = 0.0
+        probs = ops.softmax(masked)
+        probs[blind] = 0.0
+        return probs
+
     def _matvec(self, weight_name: str, x: Float32Array) -> Float32Array:
         """``W @ x`` with W read in row chunks (each through the choke point)."""
         info = self.gguf.tensor_infos[weight_name]
@@ -406,7 +429,6 @@ class ExecutionStepper:
 
     def _forward_token(self, token_id: int, position: int, token_idx: int) -> Iterator[StepEvent]:
         model = self.model
-        dim = model.hidden_dim
         self.token_ids.append(token_id)
 
         x = self.read(model.token_embd, (token_id,)).reshape(-1)
@@ -455,7 +477,7 @@ class ExecutionStepper:
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
                             lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
 
-            probs = ops.softmax(scores)
+            probs = self._attend(lr.index, scores)
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SOFTMAX, token_idx),
                             lr.attn_q, attention_weights=probs.copy())
 
@@ -533,9 +555,9 @@ class ExecutionStepper:
 
         Spec Part II section 17: expert internals stay aggregate in the
         initial release. Gate/up/down of the selected experts are computed per
-        expert and combined with renormalized router weights (llama-style);
-        qwen's masked-softmax variant will be reconciled during the phase 5
-        parity pass against a real MoE model.
+        expert and combined with renormalized router weights. Mixtral and
+        Qwen3 MoE work this way (tests/test_moe_parity.py compares with
+        llama.cpp); Qwen2 MoE does not, and is refused in ``__init__``.
         """
         router = self._proj(lr.router, h, OpType.ROUTER)
         k = max(1, min(self.model.n_experts_used or 2, self.model.n_experts or 2))

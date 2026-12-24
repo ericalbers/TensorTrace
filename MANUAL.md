@@ -600,7 +600,11 @@ Apply. The edit changes the object you clicked, where the model computes it:
 |---|---|---|
 | neuron | its activation in that layer | Set, Zero, Scale, Add, Clamp |
 | residual channel | the stream leaving that layer | the same, plus Freeze (pins the channel in **every** layer) |
-| attention head | its whole output in that layer | Zero, Scale |
+| attention head | its whole output in that layer | Zero, Scale, Mask (the head can no longer read the token number you enter) |
+
+A masked head shares its attention among the tokens it may still read; with none left it
+reads nothing. In scripts, `MASK` works on `act.blk.N.attention`, indexed by head and token
+position from 0; slices cover several heads or tokens. It is refused on anything else.
 
 Tokens and the neurons of mixture-of-experts layers cannot be edited. If the
 layer has already run for the current token, the status bar says when the edit

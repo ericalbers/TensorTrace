@@ -114,10 +114,9 @@ def test_apply_read_slice_mapping_and_exactness() -> None:
     assert chunk[0, 0] == 4.0
 
 
-def test_apply_ignores_mask_and_freeze() -> None:
+def test_apply_ignores_freeze() -> None:
     values = np.ones((2, 2), dtype=np.float32)
     table = PatchTable()
-    table.put(_rec(index=(0, 0), op=EditOp.MASK, value=0.0))
     table.put(_rec(index=(1, 1), op=EditOp.FREEZE, value=9.0))
     out = table.apply("t.weight", values, (slice(None), slice(None)))
     assert np.all(out == 1.0)

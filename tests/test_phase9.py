@@ -6,7 +6,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from tensortrace.analysis import ProbeReport, ablation_rule, collect_residuals
 from tensortrace.edits import (

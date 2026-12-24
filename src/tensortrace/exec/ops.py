@@ -38,7 +38,8 @@ def rms_norm(x: Float32Array, weight: Float32Array, eps: float,
 def silu(x: NDArray[np.float32]) -> Float32Array:
     """SwiGLU activation: ``x * sigmoid(x)``."""
     x = np.asarray(x, dtype=np.float32)
-    return (x / (1.0 + np.exp(-x, dtype=np.float32))).astype(np.float32)
+    # exp overflows float32 above 88.7; there the result is 0 to 36 decimals
+    return (x / (1.0 + np.exp(-np.maximum(x, -88.0), dtype=np.float32))).astype(np.float32)
 
 
 def softmax(x: NDArray[np.float32], axis: int = -1) -> Float32Array:

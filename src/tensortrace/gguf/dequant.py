@@ -120,7 +120,6 @@ def _dequantize_q4_0(blocks: UInt8Array) -> Float32Array:
 
 
 def _dequantize_q8_0(blocks: UInt8Array) -> Float32Array:
-    n = blocks.shape[0]
     d = _fp16_column(blocks, slice(0, 2))
     qs = blocks[:, 2:].view(np.int8).astype(np.float32)
     return qs * d

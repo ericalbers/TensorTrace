@@ -72,3 +72,13 @@ def test_repeat_kv() -> None:
     np.testing.assert_array_equal(out[2], out[3])
     np.testing.assert_array_equal(out[0], x[0])
     np.testing.assert_array_equal(out[2], x[1])
+
+
+def test_silu_is_quiet_and_exact_at_the_extremes() -> None:
+    x = np.array([-1e30, -500, -88, -20, -1, 0, 1, 500, 1e30], dtype=np.float32)
+    with np.errstate(all="raise", under="ignore"):
+        ours = ops.silu(x)
+    wide = np.clip(x.astype(np.float64), -700, 700)
+    np.testing.assert_allclose(ours[1:-1], (wide / (1 + np.exp(-wide)))[1:-1],
+                               rtol=1e-6, atol=1e-30)
+    assert abs(ours[0]) < 1e-7 and ours[-1] == x[-1]

@@ -174,6 +174,9 @@ def test_patch_table_hook_overrides_embedding(llama_model_path: Path) -> None:
         def baked_bytes(self, tensor):
             return {}
 
+        def mask_attention(self, layer, scores):
+            return scores
+
     clean_events, _ = _run_stepper(llama_model_path, "a")
     patch = FakePatch()
     patched_events, _ = _run_stepper(llama_model_path, "a", patch_table=patch)

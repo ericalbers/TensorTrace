@@ -76,7 +76,7 @@ def test_editable_ops_and_labels() -> None:
     from tensortrace.ui.inspector import editable_ops
     head = SphereHit(RowKind.HEAD, 3, "", (4,), 0.5, 4)
     neuron = SphereHit(RowKind.FFN, 3, "", (1724,), 0.5, 4)
-    assert editable_ops(head) == (EditOp.ZERO, EditOp.SCALE)
+    assert editable_ops(head) == (EditOp.ZERO, EditOp.SCALE, EditOp.MASK)
     assert editable_ops(neuron, moe=True) == ()
     assert editable_ops(SphereHit(RowKind.TOKEN, -1, "", (0,), 1.0, 0)) == ()
     with pytest.raises(ValueError):

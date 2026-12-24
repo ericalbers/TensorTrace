@@ -110,7 +110,9 @@ class FlowTracer:
         for out in outputs:
             terms = self._row(tensor, int(out)) * inputs
             for i in _top(terms, self.inputs):
-                src.append(i); dst.append(out); weight.append(terms[i])
+                src.append(i)
+                dst.append(out)
+                weight.append(terms[i])
         return [_edges(stage, layer, src_kind, layer, dst_kind, src, dst, weight)]
 
     def _attention(self, layer: int, roles, output: np.ndarray) -> list[FlowEdges]:
@@ -122,7 +124,9 @@ class FlowTracer:
             per_head = (terms * self._mixed).sum(axis=1)
             busy += np.abs(per_head)
             for head in _top(per_head, self.inputs):
-                src.append(head); dst.append(channel); weight.append(per_head[head])
+                src.append(head)
+                dst.append(channel)
+                weight.append(per_head[head])
         found = [_edges("attend", layer, "head", layer, "residual", src, dst, weight)]
 
         if layer > 0 and self._normed is not None:
@@ -133,7 +137,9 @@ class FlowTracer:
                 # a head reads each channel into head_dim outputs: use their norm
                 strength = np.linalg.norm(rows, axis=0) * np.abs(self._normed)
                 for channel in _top(strength, self.inputs):
-                    src.append(channel); dst.append(head); weight.append(strength[channel])
+                    src.append(channel)
+                    dst.append(head)
+                    weight.append(strength[channel])
             found.append(_edges("query", layer, "residual", layer - 1, "head",
                                 src, dst, weight))
         return found

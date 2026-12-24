@@ -67,7 +67,7 @@ def test_degenerate_forward_is_safe() -> None:
 
 @pytest.fixture()
 def offscreen_renderer(llama_model_path):
-    pv = pytest.importorskip("pyvista")
+    pytest.importorskip("pyvista")
     from tensortrace.exec import ModelDesc
     from tensortrace.gguf import GGUFFile
     from tensortrace.scene import SceneGraph, SceneRenderer

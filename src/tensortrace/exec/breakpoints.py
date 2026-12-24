@@ -19,7 +19,7 @@ debugger), so no sandboxing beyond a restricted builtins table.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 

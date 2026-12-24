@@ -14,6 +14,7 @@ table is shared between the UI thread (ledger) and the executor thread.
 
 from __future__ import annotations
 
+import re
 import threading
 from typing import TYPE_CHECKING, Iterator
 
@@ -27,6 +28,9 @@ from .surgery import Surgery
 
 if TYPE_CHECKING:
     from tensortrace.exec.events import ExecPoint
+
+#: The stream MASK edits act on: (head, position) of one layer.
+_ATTENTION = re.compile(r"act\.blk\.(\d+)\.attention$")
 
 IndexEntry = int | slice
 Index = tuple[IndexEntry, ...]
@@ -131,8 +135,14 @@ class PatchTable:
 
         Replacing an edit with the same footprint drops the OLD record from
         the apply order too — otherwise both would apply (a SCALE 2 followed
-        by a SCALE 3 on the same slice would compound into 6x).
+        by a SCALE 3 on the same slice would compound into 6x). A MASK
+        anywhere but on attention would do nothing, so it is refused.
         """
+        masks = record.op == EditOp.MASK
+        if masks != bool(_ATTENTION.match(record.tensor)):
+            raise ValueError(
+                f"cannot {record.op.name} {record.tensor}: MASK works on "
+                "act.blk.N.attention[head, position], and nothing else does")
         with self._lock:
             if _is_exact(record.index):
                 key = (record.tensor, record.index)
@@ -270,8 +280,8 @@ class PatchTable:
 
         This is the override-after-dequantize step. SET/ZERO replace the
         dequantized value exactly; SCALE/ADD/CLAMP derive the override from
-        the dequantized value; MASK and FREEZE are consumed by the executor
-        at the attention-mask and write paths respectively, not here.
+        the dequantized value; MASK (:meth:`mask_attention`) and FREEZE
+        (:meth:`apply_write`) act on activations, not here.
         Quantized block bytes are never modified by this method.
         """
         with self._lock:
@@ -300,6 +310,20 @@ class PatchTable:
         if not records:
             return values
         return apply_many(records, values, index)
+
+    def mask_attention(self, layer: int, scores: NDArray[np.float32]
+                       ) -> NDArray[np.float32]:
+        """Set masked entries of one token's ``(heads, positions)`` scores to -inf."""
+        with self._lock:
+            records = [r for r in self._order if r.op == EditOp.MASK
+                       and r.tensor == f"act.blk.{layer}.attention"]
+        if not records:
+            return scores
+        scores = scores.copy()
+        for record in records:      # slices, as positions may not exist yet
+            scores[tuple(slice(e, e + 1) if isinstance(e, int) else e
+                         for e in record.index)] = -np.inf
+        return scores
 
     def apply_freeze(self, tensor: str, values: NDArray[np.float32]) -> NDArray[np.float32]:
         """Write-path application for FREEZE records on 1-D activation streams.
@@ -337,7 +361,7 @@ class PatchTable:
         and tamped activations apply exactly where the stream is written.
         Records with a ``dynamic`` payload compute their value at apply time
         from the stream being written (and the writing layer). MASK records
-        are consumed by the attention path, not here.
+        never name such a stream; see :meth:`mask_attention`.
         """
         from dataclasses import replace
 
@@ -351,8 +375,6 @@ class PatchTable:
                 if not out.flags.writeable:
                     out = out.copy()
                 self._freeze_one(record, out)
-            elif record.op == EditOp.MASK:
-                continue
             else:
                 if record.dynamic is not None:
                     computed = record.dynamic(out, layer)

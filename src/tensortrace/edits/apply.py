@@ -12,8 +12,8 @@ executor used to obtain ``values``) is done here, once, correctly:
 
 Semantics (Part II section 10.1): SET/ZERO substitute the override exactly,
 after dequantization; SCALE/ADD/CLAMP derive the override from the
-dequantized value; MASK and FREEZE are consumed by the executor at the
-attention-mask and write paths respectively, so they are skipped here.
+dequantized value. MASK and FREEZE act on activations
+(``PatchTable.mask_attention`` and ``apply_write``) and are skipped here.
 """
 
 from __future__ import annotations

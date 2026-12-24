@@ -425,7 +425,10 @@ class SceneGraph:
         if record.scope == EditScope.ACTIVATION:
             stream = {RowKind.RESIDUAL: "residual", RowKind.HEAD: "head",
                       RowKind.FFN: "ffn"}[row.kind]
-            if record.tensor != f"act.blk.{row.layer}.{stream}" and not (
+            streams = {f"act.blk.{row.layer}.{stream}"}
+            if row.kind == RowKind.HEAD:
+                streams.add(f"act.blk.{row.layer}.attention")
+            if record.tensor not in streams and not (
                     record.tensor == "residual" == stream):
                 return None
         else:

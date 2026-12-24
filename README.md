@@ -183,6 +183,7 @@ The result is a tool that may take **seconds or tens of seconds per token** on a
 - **Speed.** The tool is deliberately slow and is not suitable for interactive text generation or production inference.
 - **Architecture coverage.** While the tensor loader is generic, the scene arrangement and operation semantics are architecture-aware. Unrecognized architectures fall back to a declaration-order display, which is less informative.
 - **MoE visualization.** Router logits and expert selections are surfaced as step events, but the full expert computation is not decomposed into per-expert sub-steps in the initial release; the user sees *which* experts fired and *their aggregate contribution*, not the internal computation of each expert.
+- **MoE coverage.** Mixtral-style and Qwen3 MoE gating (softmax, top-k, renormalized) is implemented; Qwen3 MoE is checked against `llama.cpp` on a small random model, not yet on a released one. **Qwen2 MoE is not supported**: it adds a shared expert and does not renormalize, so TensorTrace refuses to run it. The Tensor Surgeon does not support any MoE model.
 - **GGUF only.** The initial release targets GGUF files. Support for other formats (safetensors, PyTorch checkpoints) is out of scope for the first version, because the GGUF block-quantization structure is central to the tool's dequantization-on-demand design.
 
 ---

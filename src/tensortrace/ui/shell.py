@@ -387,9 +387,12 @@ class TensorTraceShell(QObject):
         layout = QVBoxLayout(tools)
         layout.addWidget(QLabel("<b>Breakpoints</b>"))
         bp_row = QHBoxLayout()
-        self.bp_layer = QLineEdit(); self.bp_layer.setPlaceholderText("layer")
-        self.bp_tensor = QLineEdit(); self.bp_tensor.setPlaceholderText("tensor regex")
-        self.bp_token = QLineEdit(); self.bp_token.setPlaceholderText("token")
+        self.bp_layer = QLineEdit()
+        self.bp_layer.setPlaceholderText("layer")
+        self.bp_tensor = QLineEdit()
+        self.bp_tensor.setPlaceholderText("tensor regex")
+        self.bp_token = QLineEdit()
+        self.bp_token.setPlaceholderText("token")
         self.bp_condition = QLineEdit()
         self.bp_condition.setPlaceholderText("condition, e.g. values.max() > 0.3")
         for widget in (self.bp_layer, self.bp_tensor, self.bp_token, self.bp_condition):
@@ -434,6 +437,8 @@ class TensorTraceShell(QObject):
             'condition, e.g. point.op.name == "ATTN_SCORES"')
         self.rule_op = QComboBox()
         for op in EditOp:
+            if op == EditOp.MASK:
+                continue        # rules act on the stream; masks on attention
             self.rule_op.addItem(op.name.title(), op)
         self.rule_value = QLineEdit()
         self.rule_value.setPlaceholderText("value")

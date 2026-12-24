@@ -17,7 +17,6 @@ from tensortrace.edits.rules import RuleEngine
 if TYPE_CHECKING:
     from tensortrace.exec.checkpoint import Checkpoint
     from tensortrace.exec.events import StepEvent
-    from tensortrace.exec.stepper import ExecutionStepper
     from tensortrace.gguf import GGUFFile
 
 

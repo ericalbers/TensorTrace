@@ -12,6 +12,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -19,6 +20,9 @@ from tensortrace.exec.trace import ATTENDS
 
 from .picking import MouseControls, orbit
 from .scene_graph import RowKind, SceneGraph, SphereRow
+
+if TYPE_CHECKING:
+    from .hud import Hud
 
 #: Ball shading for sphere sprites: discard outside the disc, darken the rim.
 _BALL_SHADER = """//VTK::Color::Impl
@@ -279,7 +283,6 @@ class FlyControls:
         self._shift = False
 
     def _qt_key(self, event, pressed: bool) -> None:
-        from PySide6.QtCore import Qt
 
         name = _qt_key_name(event.key())
         if name in _FLY_KEYS:

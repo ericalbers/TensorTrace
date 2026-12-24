@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from tensortrace.exec import (
-    CharTokenizer, ExecutionStepper, OpType, PassRecorder, trace_object,
+    CharTokenizer, ExecutionStepper, PassRecorder, trace_object,
 )
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import RowKind, SceneGraph
@@ -118,7 +118,8 @@ def test_focus_centers_the_object_with_every_link_in_view(ran, kind, name, index
         np.testing.assert_allclose(focal, center, atol=1e-5)
 
         forward = (focal - position) / np.linalg.norm(focal - position)
-        right = np.cross(forward, cam.up); right /= np.linalg.norm(right)
+        right = np.cross(forward, cam.up)
+        right /= np.linalg.norm(right)
         up = np.cross(right, forward)
         offsets = graph.focus_segments()[0] - position
         depth = offsets @ forward

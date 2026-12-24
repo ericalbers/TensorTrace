@@ -8,7 +8,7 @@ import pytest
 from tensortrace.analysis import RecordingDiff, align
 from tensortrace.edits import EditOp, Lifetime, PatchTable
 from tensortrace.exec import (
-    CharTokenizer, ExecutionStepper, Explainer, OpType, Recording, chain_text,
+    CharTokenizer, ExecutionStepper, Explainer, Recording, chain_text,
 )
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import RowKind, SceneGraph, SphereHit
@@ -156,7 +156,9 @@ def test_hops_match_a_small_nudge(llama_model_path) -> None:
     toward = rng.standard_normal(model.hidden_dim).astype(np.float32)
     nudge = rng.standard_normal(model.hidden_dim)
     roles, run = model.layers[1], passes[2][1]
-    read = lambda name: stepper.read(name).astype(np.float64)
+
+    def read(name):
+        return stepper.read(name).astype(np.float64)
 
     # neuron 5 of layer 1, its normalization held
     neuron = int(np.argmax(np.abs(run.neurons)))

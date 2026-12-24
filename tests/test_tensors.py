@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from gguf.constants import GGMLQuantizationType as Q
 
 from tensortrace.gguf import GGUFFile, normalize_index
 

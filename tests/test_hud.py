@@ -77,7 +77,7 @@ def _event(op=OpType.ATTN_SOFTMAX, layer=3, token=1, tensor="blk.3.attn_q.weight
 
 @pytest.fixture()
 def hud(llama_model_path: Path):
-    pv = pytest.importorskip("pyvista")
+    pytest.importorskip("pyvista")
     from tensortrace.exec import ModelDesc
     from tensortrace.gguf import GGUFFile
     from tensortrace.scene import SceneGraph, SceneRenderer

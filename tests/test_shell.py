@@ -26,7 +26,7 @@ VOCAB = 64
 def test_controller_drives_stepper_one_event_at_a_time(llama_model_path: Path) -> None:
     from PySide6.QtWidgets import QApplication
 
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])  # noqa: F841 - kept alive
     gguf = GGUFFile(llama_model_path)
     controller = ExecutionController(gguf, CharTokenizer(VOCAB))
     events: list = []
@@ -66,7 +66,7 @@ def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
     """Construction smoke test: catches missing imports (e.g. QComboBox)."""
     from PySide6.QtWidgets import QApplication
 
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])  # noqa: F841 - kept alive
     shell = TensorTraceShell(str(llama_model_path), prompt="a",
                              tokenizer_choice="char")
     try:
@@ -75,7 +75,7 @@ def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
         assert shell.inspector is not None
         assert shell.bp_list.count() == 0
         # the rule row's combo box exists (the QComboBox import bug)
-        assert shell.rule_op.count() == len(EditOp)
+        assert shell.rule_op.count() == len(EditOp) - 1   # all but Mask
     finally:
         shell.close()
 

@@ -12,7 +12,7 @@ so the dock can show everything the spec asks for.
 from __future__ import annotations
 
 from .patch_table import PatchTable
-from .records import EditOp, EditRecord, Lifetime
+from .records import EditOp, EditRecord
 
 
 def describe(record: EditRecord) -> str:

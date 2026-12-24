@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from tensortrace.exec.events import StepEvent
-    from tensortrace.exec.stepper import ExecutionStepper
     from tensortrace.gguf import GGUFFile
 
 

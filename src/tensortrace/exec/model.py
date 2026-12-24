@@ -355,7 +355,7 @@ class ModelDesc:
             f"heads:          {self.n_heads} (kv: {self.n_kv_heads}, head_dim: {self.head_dim})",
             f"hidden:         {self.hidden_dim}",
             f"ffn:            {self.intermediate_dim}"
-            + (f" (gated)" if self.ffn_gated else " (non-gated)")
+            + (" (gated)" if self.ffn_gated else " (non-gated)")
             + (f", experts {self.n_experts_used}/{self.n_experts}" if self.n_experts else ""),
             f"vocab:          {self.vocab_size}",
             f"context:        {self.context_length}",

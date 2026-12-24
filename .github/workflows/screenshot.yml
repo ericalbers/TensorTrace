@@ -1,0 +1,41 @@
+# Renders the README picture from the real model, to notice when that breaks.
+# The result is an artifact to look at; docs/screenshot.png is not replaced.
+name: Screenshot
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          xvfb libgl1 libgl1-mesa-dri libegl1 libopengl0 libxrender1 libfontconfig1
+      - run: >
+          pip install -e ".[viz,tokenizer]"
+          --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+      - uses: actions/cache@v4
+        id: model
+        with:
+          path: models
+          key: Qwen3-0.6B-Q4_K_M
+      - if: steps.model.outputs.cache-hit != 'true'
+        run: >
+          curl -fL --create-dirs -o models/Qwen3-0.6B-Q4_K_M.gguf
+          https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf
+      - run: xvfb-run -a python scripts/screenshot.py models/Qwen3-0.6B-Q4_K_M.gguf screenshot.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshot
+          path: screenshot.png

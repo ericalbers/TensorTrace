@@ -166,15 +166,24 @@ def parse_edit_value(text: str, op: EditOp) -> float | tuple[float, ...]:
     if op == EditOp.CLAMP:
         lo, hi = (part.strip() for part in stripped.split(","))
         return (float(lo), float(hi))
-    if op in (EditOp.ZERO, EditOp.MASK):
+    if op == EditOp.ZERO:
         return 0.0
+    if op == EditOp.MASK:
+        number = int(stripped)      # the token to hide, counted from 1
+        if number < 1:
+            raise ValueError("tokens are counted from 1")
+        return float(number)
     return float(stripped)
+
+
+_VALUE_HINTS = {EditOp.CLAMP: "low,high", EditOp.MASK: "token number",
+                EditOp.ZERO: "no value needed"}
 
 
 def editable_ops(hit: SphereHit, moe: bool = False) -> tuple[EditOp, ...]:
     """The edits that make sense for an object (``moe``: in an expert layer)."""
     if hit.kind == RowKind.HEAD:
-        return (EditOp.ZERO, EditOp.SCALE)   # a whole output vector, not a number
+        return (EditOp.ZERO, EditOp.SCALE, EditOp.MASK)   # a whole output vector, not a number
     if hit.kind == RowKind.TOKEN or (hit.kind == RowKind.FFN and moe):
         return ()   # expert neurons are only reported in aggregate
     ops = (EditOp.SET, EditOp.ZERO, EditOp.SCALE, EditOp.ADD, EditOp.CLAMP)
@@ -193,13 +202,18 @@ def build_edit(
 
     It applies where the executor writes the object: one neuron's activation,
     one head's output, or one channel of the stream leaving that layer. FREEZE
-    pins the channel in every layer, at both of each layer's writes.
+    pins the channel in every layer, at both of each layer's writes. MASK stops
+    a head from reading token number ``value``.
     """
     if op not in editable_ops(hit):
         raise ValueError(f"cannot {op.name.lower()} {hit.name}")
     number = int(hit.index[0])
     if op == EditOp.FREEZE:
         tensor, index = "residual", (number,)
+    elif op == EditOp.MASK:
+        token = int(value)
+        tensor, index = f"act.blk.{hit.layer}.attention", (number, token - 1)
+        value, label = 0.0, label or f"Mask token {token} from {hit.name}"
     elif hit.kind == RowKind.HEAD:
         tensor, index = f"act.blk.{hit.layer}.head", (number, slice(None))
     else:
@@ -263,8 +277,11 @@ class InspectorPanel:
         # edit bar
         self._edit_row = QHBoxLayout()
         self.op_combo = QComboBox()
+        self.op_combo.currentIndexChanged.connect(
+            lambda: self.value_edit.setPlaceholderText(_VALUE_HINTS.get(
+                self.op_combo.currentData(), "value")))
         self.value_edit = QLineEdit()
-        self.value_edit.setPlaceholderText("value (lo,hi for clamp)")
+        self.value_edit.setPlaceholderText("value")
         self.value_edit.setMinimumWidth(80)
         self.value_edit.setMaximumWidth(140)
         from .scope_selector import LifetimeSelector

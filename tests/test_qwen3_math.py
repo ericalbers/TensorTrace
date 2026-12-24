@@ -80,6 +80,7 @@ QWEN3_SKIP = pytest.mark.skipif(
 
 @QWEN3_SKIP
 def test_qwen3_capital_of_france_predicts_paris() -> None:
+    pytest.importorskip("llama_cpp")
     from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer
     from tensortrace.gguf import GGUFFile
 
@@ -96,6 +97,7 @@ def test_qwen3_capital_of_france_predicts_paris() -> None:
 
 @QWEN3_SKIP
 def test_qwen3_logits_match_llamacpp_within_parity_tolerance() -> None:
+    pytest.importorskip("llama_cpp")
     from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer
     from tensortrace.gguf import GGUFFile
 
