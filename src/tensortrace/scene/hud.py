@@ -3,7 +3,7 @@
 The HUD overlays the 3D viewport with text panels that follow a small design
 system:
 
-- **Panels** — translucent dark-slate backgrounds, thin muted borders,
+- **Panels** — translucent dark-slate backgrounds,
   monospace type for aligned columns, one leading/trailing space of padding.
 - **Hierarchy** — title in bright white-bold; section headers in a cool
   accent; keys dim gray; values bright; the current operation is tinted by
@@ -14,9 +14,9 @@ system:
   top-right; controls hint bottom-left; live stats bottom-right. Nothing
   overlaps the scene's center of attention.
 
-Every panel is a stack of one-line :class:`~pyvista.Text` actors with fixed
-normalized positions, so updates are cheap ``set_text`` calls — the HUD never
-rebuilds actors while stepping.
+Every panel is a stack of one-line text actors laid out in pixels from the
+window's corners, so lines never overlap however small the viewport is.
+Updates are cheap text changes — the HUD never rebuilds actors while stepping.
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 
 PANEL_BG = (0.05, 0.06, 0.08)
 PANEL_BG_ALPHA = 0.78
-PANEL_BORDER = (0.28, 0.34, 0.45)
 TITLE_FG = (0.96, 0.97, 1.0)
 HEADER_FG = (0.55, 0.78, 0.94)
 KEY_FG = (0.52, 0.55, 0.61)
@@ -70,8 +69,8 @@ _OP_COLORS = {
 @dataclass
 class _Row:
     actor: object
-    x: float                      # normalized from the left
-    y_top: float                  # normalized from the top
+    x: int                        # pixels from the left (negative: from the right)
+    line: int                     # text line from the top (negative: from the bottom)
     text: str = ""
     color: tuple[float, float, float] = VALUE_FG
 
@@ -80,9 +79,6 @@ def _apply_panel_style(prop) -> None:
     prop.SetFontFamilyToCourier()
     prop.SetBackgroundColor(*PANEL_BG)
     prop.SetBackgroundOpacity(PANEL_BG_ALPHA)
-    prop.SetFrame(1)
-    prop.SetFrameColor(*PANEL_BORDER)
-    prop.SetFrameWidth(1)
 
 
 def progress_bar(done: int, total: int, width: int = 12) -> str:
@@ -130,7 +126,8 @@ class Hud:
         gguf: "GGUFFile | None" = None,
         *,
         font_size: int = 13,
-        margin: float = 0.012,
+        margin: int = 10,
+        show_selection: bool = True,
     ) -> None:
         self.renderer = renderer
         self.plotter = renderer.plotter
@@ -138,6 +135,7 @@ class Hud:
         self.gguf = gguf
         self.font_size = font_size
         self.margin = margin
+        self.show_selection = show_selection
 
         self.step_index = 0
         self.last_event: StepEvent | None = None
@@ -147,99 +145,83 @@ class Hud:
         self._fps = 0.0
         self._elapsed = 0.0
 
-        w, h = self.plotter.window_size
-        if h < 10:  # window not realized yet (e.g. Qt shell before show())
-            w, h = 1600, 1000
-        self._line_h = (font_size + 4) / h
-        self._char_w = (0.55 * font_size) / w
+        self._line_px = font_size + 6
+        self._char_px = 0.62 * font_size
         self._rows: dict[str, _Row] = {}
         self._build_actors()
 
     # -------------------------------------------------------------- layout
 
-    def _add_row(self, key: str, x: float, y_top: float, text: str = "",
-                 color=VALUE_FG, bold: bool = False, size: int | None = None,
-                 panel: bool = True) -> None:
-        """Add one HUD text row.
-
-        ``x`` is normalized from the left, ``y_top`` normalized from the top
-        of the window. Raw ``vtkTextActor``s are used because pyvista's
-        ``add_text`` positions misrender for the upper part of off-screen
-        windows; pixel positions are recomputed on every refresh so the HUD
-        follows window resizes.
-        """
+    def _add_row(self, key: str, x: int, line: int, text: str = "",
+                 color=VALUE_FG, bold: bool = False, size: int | None = None) -> None:
+        """Add one HUD text row at a pixel column and a text line."""
         import vtk
 
         actor = vtk.vtkTextActor()
         actor.SetInput(text or " ")
         actor.GetPositionCoordinate().SetCoordinateSystemToDisplay()
-        actor.SetPosition(0, 0)
         prop = actor.GetTextProperty()
         prop.SetFontFamilyToCourier()
         prop.SetFontSize(size or self.font_size)
         prop.SetColor(*color)
         if bold:
             prop.SetBold(1)
-        if panel:
-            _apply_panel_style(prop)
-        self.plotter.add_actor(actor)
-        self._rows[key] = _Row(actor, x, y_top, text, color)
+        _apply_panel_style(prop)
+        actor.SetVisibility(bool(text.strip()))
+        self.plotter.add_actor(actor, pickable=False)
+        self._rows[key] = _Row(actor, x, line, text, color)
 
-    def _right_x(self, n_chars: int) -> float:
-        return max(0.40, 1.0 - self.margin - n_chars * self._char_w)
+    def _place_rows(self) -> None:
+        """Position every row for the current window size.
+
+        VTK display coordinates start at the bottom-left corner.
+        """
+        w, h = self.plotter.window_size
+        for row in self._rows.values():
+            x = row.x if row.x >= 0 else w + row.x
+            if row.line >= 0:
+                y = h - self.margin - (row.line + 1) * self._line_px
+            else:
+                y = self.margin + (-row.line - 1) * self._line_px
+            row.actor.SetPosition(x, y)
+
+    def _right(self, n_chars: int) -> int:
+        return -int(self.margin + n_chars * self._char_px)
 
     def _build_actors(self) -> None:
-        fs = self.font_size
-        m = self.margin
-        x_left = m
-        y = m  # measured from the TOP of the window
+        left = self.margin
 
         # -- title + execution state (top-left) ---------------------------
         model_name, arch = "model", ""
         if self.gguf is not None:
             model_name, arch = self.gguf.name, f" · {self.gguf.architecture}"
-        self._add_row("title", x_left, y,
-                      f"TENSORTRACE  {model_name}{arch}",
-                      color=TITLE_FG, bold=True, size=fs + 2)
-        y += self._line_h * 2.2
-        self._add_row("state_header", x_left, y, "» FORWARD PASS", color=HEADER_FG, bold=True)
-        y += self._line_h
-        self._add_row("state_token", x_left, y, "token    - / -")
-        y += self._line_h
-        self._add_row("state_layer", x_left, y, "layer    -")
-        y += self._line_h
-        self._add_row("state_op", x_left, y, "op       -")
-        y += self._line_h
-        self._add_row("state_tensor", x_left, y, "tensor   -")
+        self._add_row("title", left, 0, f"TENSORTRACE  {model_name}{arch}",
+                      color=TITLE_FG, bold=True, size=self.font_size + 2)
+        self._add_row("state_header", left, 2, "» FORWARD PASS", color=HEADER_FG, bold=True)
+        for line, key in enumerate(("state_token", "state_layer", "state_op",
+                                    "state_tensor"), start=3):
+            self._add_row(key, left, line)
 
         # -- selection / inspector (top-right) -----------------------------
-        sel_cols = 44
-        x_right = self._right_x(sel_cols)
-        y = m
-        self._add_row("sel_header", x_right, y, "» SELECTION", color=HEADER_FG, bold=True)
-        y += self._line_h
-        for key in ("sel_hint", "sel_kind", "sel_quant", "sel_shape",
-                    "sel_index", "sel_value", "sel_arc", "sel_pad"):
-            self._add_row(key, x_right, y, " " * (sel_cols - 2))
-            y += self._line_h
+        if self.show_selection:
+            right = self._right(44)
+            self._add_row("sel_header", right, 0, "» SELECTION", color=HEADER_FG, bold=True)
+            for line, key in enumerate(("sel_hint", "sel_kind", "sel_quant", "sel_shape",
+                                        "sel_index", "sel_value"), start=1):
+                self._add_row(key, right, line)
 
         # -- controls hint (bottom-left) -----------------------------------
-        y = 1.0 - m - self._line_h * 1.4
-        self._add_row("controls", x_left, y,
+        self._add_row("controls", left, -1,
                       "W A S D move · E up / Q down · Shift fast · - / + speed · "
-                      "left-drag look · click a sphere to inspect",
-                      color=DIM_FG, panel=True)
+                      "left-drag look · click a sphere to inspect", color=DIM_FG)
 
-        # -- stats (bottom-right) ------------------------------------------
-        stats_cols = 34
-        x_right = self._right_x(stats_cols)
-        y = 1.0 - m - self._line_h * (1.4 + 7)
-        self._add_row("stats_header", x_right, y, "» STATUS", color=HEADER_FG, bold=True)
-        y += self._line_h
-        for key in ("stats_step", "stats_token", "stats_scene",
-                    "stats_kv", "stats_edits", "stats_fps", "stats_pad"):
-            self._add_row(key, x_right, y, " " * (stats_cols - 2))
-            y += self._line_h
+        # -- stats (bottom-right, above the hint) --------------------------
+        right = self._right(36)
+        keys = ("stats_header", "stats_step", "stats_token", "stats_scene",
+                "stats_kv", "stats_edits", "stats_fps")
+        for i, key in enumerate(keys):
+            self._add_row(key, right, -(len(keys) + 1 - i))
+        self._set("stats_header", "» STATUS", HEADER_FG)
 
         self.refresh()
 
@@ -272,13 +254,11 @@ class Hud:
         self._elapsed += dt
         self._fps = 0.85 * self._fps + 0.15 * (1.0 / dt)
 
-        w, h = self.plotter.window_size
-        if h >= 10:
-            for row in self._rows.values():
-                row.actor.SetPosition(row.x * w, row.y_top * h)
+        self._place_rows()
 
         self._refresh_state()
-        self._refresh_selection()
+        if self.show_selection:
+            self._refresh_selection()
         self._refresh_stats()
 
     def _set(self, key: str, text: str, color=VALUE_FG) -> None:
@@ -286,6 +266,7 @@ class Hud:
         if row.text != text:
             row.actor.SetInput(text)
             row.text = text
+            row.actor.SetVisibility(bool(text.strip()))
         if row.color != color:
             row.actor.GetTextProperty().SetColor(*color)
             row.color = color
@@ -313,9 +294,8 @@ class Hud:
         hit = self.selection
         if hit is None:
             self._set("sel_hint", " click a sphere to inspect it", KEY_FG)
-            for key in ("sel_kind", "sel_quant", "sel_shape", "sel_index",
-                        "sel_value", "sel_arc", "sel_pad"):
-                self._set(key, " " * 42, KEY_FG)
+            for key in ("sel_kind", "sel_quant", "sel_shape", "sel_index", "sel_value"):
+                self._set(key, " ", KEY_FG)
             return
 
         kind = {"RESIDUAL": "residual channel", "FFN": "ffn activation",
@@ -334,8 +314,6 @@ class Hud:
         self._set("sel_index", " index    " + str(hit.index).ljust(34))
         color = POS_FG if hit.value >= 0 else NEG_FG
         self._set("sel_value", " value    " + fmt_value(hit.value), color)
-        self._set("sel_arc", " ", KEY_FG)
-        self._set("sel_pad", " ", KEY_FG)
 
     def _refresh_stats(self) -> None:
         self._set("stats_step", f" step     {self.step_index:>7d}")
@@ -349,4 +327,4 @@ class Hud:
         self._set("stats_edits", f" edits    {edits:>7d}", edits_color)
         fps_color = OK_FG if self._fps > 20 else (POS_FG if self._fps > 8 else DIM_FG)
         self._set("stats_fps", f" fps      {self._fps:6.1f}", fps_color)
-        self._set("stats_pad", " ", KEY_FG)
+

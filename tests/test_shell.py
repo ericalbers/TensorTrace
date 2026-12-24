@@ -180,6 +180,31 @@ assert shell.last_point.layer == 1
 click(shell.token_button); settle()
 assert (shell.tokens.current, shell.last_point.layer) == (1, -1)
 
+assert shell.operations.current == 0                 # Embed
+assert len(shell.predictions.top) == 5
+assert shell.predictions.top[0][1] >= shell.predictions.top[4][1]
+
+# views, follow, flow lines and highlights
+for action in shell.view_actions.values():
+    action.trigger()
+shell.follow_action.trigger()
+click(shell.out_button); settle()
+assert shell.renderer._shown_layer == 0
+click(shell.out_button); settle()
+assert shell.renderer._shown_layer == 1
+assert shell.renderer._flow_actor is not None
+shell.flow_action.trigger()
+assert shell.renderer._flow_actor is None
+shell.flow_action.trigger()
+click(shell.token_button); settle()   # a finished pass has several highlights
+shell.interesting_action.trigger()
+first = shell.highlight_label.text()
+assert "1/" in first and not shell.follow_action.isChecked()
+shell.interesting_action.trigger()
+assert "2/" in shell.highlight_label.text()
+shell.view_actions["overview"].trigger()
+assert shell.renderer._shown_layer is None
+
 # a chip runs forward to its token; an earlier one does nothing
 click(shell.tokens._chips[3]); settle()
 assert shell.tokens.current == 3

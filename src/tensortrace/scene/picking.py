@@ -41,8 +41,7 @@ class SpherePicker:
         if key is None:
             return
         kind, layer = key
-        # Each sphere is drawn as template_size consecutive mesh vertices.
-        hit = self.graph.lookup(kind, layer, vertex_id // self.graph.template_size)
+        hit = self.graph.lookup(kind, layer, vertex_id)  # one vertex per sphere
         if hit is None:
             return
         self.last_hit = hit

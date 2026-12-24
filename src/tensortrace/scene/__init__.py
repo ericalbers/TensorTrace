@@ -14,11 +14,11 @@ imports the executor.
 from .diff import BranchDiff, TokenDiff, compute_diff
 from .hud import Hud
 from .picking import SpherePicker
-from .render import FlyControls, SceneRenderer, fly_move
+from .render import VIEWS, FlyControls, SceneRenderer, fly_move
 from .scene_graph import Arc, RowKind, SceneGraph, SphereHit, SphereRow
 
 __all__ = [
     "Arc", "RowKind", "SceneGraph", "SphereHit", "SphereRow",
-    "SceneRenderer", "SpherePicker", "FlyControls", "fly_move", "Hud",
+    "VIEWS", "SceneRenderer", "SpherePicker", "FlyControls", "fly_move", "Hud",
     "BranchDiff", "TokenDiff", "compute_diff",
 ]

@@ -1,11 +1,10 @@
 """PyVista rendering and camera management (phase 6).
 
-One actor per sphere row; geometry updates happen **in place** — each step
-writes new glyph points and RGBA into the existing meshes, so stepping never
-rebuilds actors. The only rebuilt geometry is the attention-arc mesh, and only
-when the scene graph marks it dirty (an attention event happened). Rendering
-is conservative: unlit, flat colors favor correctness and clarity over
-frame-rate tricks (spec section 6).
+One actor per sphere row, one mesh point per sphere: the GPU draws each point
+as a shaded ball of the right radius. Updates happen **in place** — each step
+writes new radii and RGBA into the existing meshes, so stepping never rebuilds
+the rows. Only the attention arcs and flow lines are rebuilt, and only when
+the scene graph marks them dirty.
 """
 
 from __future__ import annotations
@@ -17,6 +16,18 @@ from pathlib import Path
 import numpy as np
 
 from .scene_graph import RowKind, SceneGraph, SphereRow
+
+#: Ball shading for sphere sprites: discard outside the disc, darken the rim.
+_BALL_SHADER = """//VTK::Color::Impl
+float dist = dot(offsetVCVSOutput.xy, offsetVCVSOutput.xy);
+if (dist > 1.0) { discard; }
+float shade = 0.35 + 0.65 * (1.0 - dist);
+ambientColor *= shade;
+diffuseColor *= shade;
+"""
+
+#: Camera presets offered by :meth:`SceneRenderer.view`.
+VIEWS = ("overview", "front", "side", "layer", "tokens", "output")
 
 #: Keys that move the camera (game-style fly controls).
 _FLY_KEYS = ("w", "a", "s", "d", "e", "q")
@@ -350,13 +361,24 @@ class SceneRenderer:
         self._actor_rows: dict[int, tuple[RowKind, int]] = {}
         # Keeps the Python actor wrappers alive: _actor_rows is keyed by id(),
         # and VTK hands the picker a new wrapper once the old one is collected.
-        self._row_actors: list[object] = []
+        self._row_actors: dict[tuple[RowKind, int], object] = {}
+        self._shown_layer: int | None = None   # None shows the whole model
+        self.show_flow = True
         for (kind, layer), row in graph.rows.items():
             self._add_row(kind, layer, row)
 
         self._arcs_actor = None
-        self._column_mesh = pv.PolyData(np.zeros((2, 3), dtype=np.float32))
-        self.plotter.add_mesh(self._column_mesh, color="white", opacity=0.2,
+        self._flow_actor = None
+        self._label_actor = None
+        self._outline_mesh = pv.PolyData(np.zeros((4, 3), dtype=np.float32),
+                                         lines=[5, 0, 1, 2, 3, 0])
+        self._outline_actor = self.plotter.add_mesh(
+            self._outline_mesh, color="#ffd24a", line_width=2, lighting=False,
+            pickable=False)
+        self._outline_actor.SetVisibility(False)
+        self._column_mesh = pv.PolyData(np.zeros((2, 3), dtype=np.float32),
+                                        lines=[2, 0, 1])
+        self._column_actor = self.plotter.add_mesh(self._column_mesh, color="white", opacity=0.2,
                               line_width=2, lighting=False, pickable=False)
         self._ghost_meshes: dict[tuple[RowKind, int], object] = {}
         self._tint_meshes: dict[int, object] = {}
@@ -367,27 +389,57 @@ class SceneRenderer:
 
     # ------------------------------------------------------------- building
 
-    def _add_row(self, kind: RowKind, layer: int, row: SphereRow) -> None:
-        n_points = len(row.centers) * self.graph.template_size
-        mesh = self.pv.PolyData(np.zeros((n_points, 3), dtype=np.float32))
-        mesh.point_data["RGBA"] = np.zeros((n_points, 4), dtype=np.uint8)
+    def _add_balls(self, centers: np.ndarray, **kwargs) -> tuple[object, object]:
+        """Mesh and actor for sprites whose size comes from a "radius" array."""
+        mesh = self.pv.PolyData(np.asarray(centers, dtype=np.float32))
+        mesh.point_data["radius"] = np.zeros(len(centers), dtype=np.float32)
+        mesh.point_data["RGBA"] = np.zeros((len(centers), 4), dtype=np.uint8)
         mesh.set_active_scalars("RGBA")
-        actor = self.plotter.add_mesh(mesh, scalars="RGBA", rgba=True, lighting=False)
+        actor = self.plotter.add_mesh(
+            mesh, scalars="RGBA", rgba=True, style="points_gaussian",
+            emissive=False, render_points_as_spheres=True, lighting=False, **kwargs)
+        actor.mapper.SetScaleFactor(1.0)
+        actor.mapper.SetScaleArray("radius")
+        actor.mapper.SetSplatShaderCode(_BALL_SHADER)
+        return mesh, actor
+
+    def _add_row(self, kind: RowKind, layer: int, row: SphereRow) -> None:
+        mesh, actor = self._add_balls(row.centers)
         self._meshes[(kind, layer)] = mesh
-        self._row_actors.append(actor)
+        self._row_actors[(kind, layer)] = actor
         self._actor_rows[id(actor)] = (kind, layer)
 
-    def _ensure_ghost_mesh(self, key: tuple[RowKind, int], n_points: int) -> object:
+    def _ensure_ghost_mesh(self, key: tuple[RowKind, int], row: SphereRow) -> object:
         mesh = self._ghost_meshes.get(key)
         if mesh is None:
-            mesh = self.pv.PolyData(np.zeros((n_points, 3), dtype=np.float32))
-            mesh.point_data["RGBA"] = np.zeros((n_points, 4), dtype=np.uint8)
-            mesh.set_active_scalars("RGBA")
-            self.plotter.add_mesh(mesh, scalars="RGBA", rgba=True,
-                                  lighting=False, opacity=0.55,
-                                  pickable=False)
+            mesh, _ = self._add_balls(row.centers, opacity=0.55, pickable=False)
             self._ghost_meshes[key] = mesh
         return mesh
+
+    def _sync_outline(self) -> None:
+        """Frame the layer being computed."""
+        layer = self.graph.active_layer
+        visible = 0 <= layer < self.graph.model.n_layers
+        self._outline_actor.SetVisibility(visible)
+        if visible:
+            self._outline_mesh.points = self.graph.layer_corners(layer)
+
+    def _rebuild_flow(self) -> None:
+        if self._flow_actor is not None:
+            self.plotter.remove_actor(self._flow_actor, render=False)
+            self._flow_actor = None
+        if not self.show_flow:
+            return
+        points, rgba = self.graph.flow_segments(self._shown_layer)
+        n = len(rgba)
+        if n == 0:
+            return
+        ids = np.arange(2 * n, dtype=np.int64).reshape(n, 2)
+        mesh = self.pv.PolyData(points, lines=np.hstack([np.full((n, 1), 2), ids]))
+        mesh.cell_data["RGBA"] = rgba
+        self._flow_actor = self.plotter.add_mesh(
+            mesh, scalars="RGBA", rgba=True, preference="cell", line_width=2,
+            lighting=False, pickable=False, reset_camera=False, render=False)
 
     def _sync_tint_planes(self) -> None:
         want = self.graph.tinted_layers
@@ -395,55 +447,142 @@ class SceneRenderer:
         for layer in have - want:
             self.plotter.remove_actor(self._tint_meshes.pop(layer))
         if want - have:
-            zmax = self.graph.model.n_layers * self.graph.layer_gap
-            span = max(1.0, len(self.graph.rows[(RowKind.RESIDUAL, 0)].centers)
-                       * self.graph.sphere_spacing) * 0.6
+            corners = self.graph.layer_corners(0)
+            width, depth, _ = np.ptp(corners, axis=0)
+            y = float(corners[:, 1].mean())
             for layer in want - have:
                 z = layer * self.graph.layer_gap
-                plane = self.pv.Plane(center=(0.0, 0.0, z), direction=(0, 0, 1),
-                                      i_size=span, j_size=span)
+                plane = self.pv.Plane(center=(0.0, y, z), direction=(0, 0, 1),
+                                      i_size=width, j_size=depth)
                 actor = self.plotter.add_mesh(plane, color="#3a8bdc",
                                               opacity=0.07, lighting=False,
                                               pickable=False)
                 self._tint_meshes[layer] = actor
 
     def _set_camera(self) -> None:
-        zmax = self.graph.model.n_layers * self.graph.layer_gap
-        distance = max(8.0, 1.9 * zmax)
-        self.plotter.camera.position = (0.0, -distance, 0.5 * zmax)
-        self.plotter.camera.focal_point = (0.0, 0.0, 0.5 * zmax)
-        self.plotter.camera.up = (0.0, 0.0, 1.0)
-        self.plotter.camera.roll = 0.0
+        self.plotter.camera.view_angle = 30.0
+        self.view("overview")
+
+    # --------------------------------------------------------------- views
+
+    def frame(self, points: np.ndarray, toward: tuple[float, float, float],
+              up: tuple[float, float, float] = (0.0, 0.0, 1.0),
+              margin: float = 1.12) -> None:
+        """Aim along ``toward`` from where every point is in view."""
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        forward = np.asarray(toward, dtype=np.float64)
+        forward /= np.linalg.norm(forward)
+        right = np.cross(forward, np.asarray(up, dtype=np.float64))
+        right /= np.linalg.norm(right)
+        true_up = np.cross(right, forward)
+
+        basis = np.stack([right, true_up, forward])
+        local = points @ basis.T
+        middle = (local.min(axis=0) + local.max(axis=0)) / 2
+        x, y, depth = np.abs(local - middle).T * [[1], [1], [0]] + [[0], [0], [1]] * (
+            local - middle).T
+        width, height = self.plotter.window_size
+        aspect = width / height if height >= 10 else 1.6
+        tan = np.tan(np.radians(self.plotter.camera.view_angle) / 2)
+        # every point must fit where it is, nearer points needing more room
+        distance = float(np.max(np.maximum(y, x / aspect) * margin / tan - depth))
+        distance = max(distance, 2.5 - float(depth.min()))
+
+        focal = middle @ basis
+        self.plotter.camera.focal_point = focal
+        self.plotter.camera.position = focal - forward * distance
+        # world up, not the tilted screen up: the fly controls climb along it
+        self.plotter.camera.up = up
         self.plotter.reset_camera_clipping_range()
+
+    def show_layer(self, layer: int | None) -> None:
+        """Show one layer and the residual stream it reads (``None``: everything)."""
+        self._shown_layer = layer
+        for (kind, row_layer), actor in self._row_actors.items():
+            actor.SetVisibility(
+                layer is None or row_layer == layer
+                or (kind == RowKind.RESIDUAL and row_layer == layer - 1))
+        self._column_actor.SetVisibility(layer is None)
+        self.graph.flows_dirty = self.graph.arcs_dirty = True
+
+    def view(self, name: str, layer: int | None = None) -> None:
+        """Jump to a preset from :data:`VIEWS`; the caller redraws.
+
+        ``layer`` applies to the "layer" view and defaults to the active one.
+        """
+        graph = self.graph
+        last = graph.model.n_layers - 1
+        self.clear_label()
+        if name == "layer":
+            if layer is None:
+                layer = graph.active_layer
+            layer = min(max(layer, 0), last)
+            self.show_layer(layer)
+            self.frame(graph.layer_corners(layer), (0.0, 0.62, -0.78), margin=1.05)
+            return
+        self.show_layer(None)
+        stack = np.vstack([graph.layer_corners(0), graph.layer_corners(last)])
+        if name == "overview":
+            self.frame(stack, (-0.55, 0.80, -0.22))
+        elif name == "front":
+            self.frame(stack, (0.0, 1.0, -0.06))
+        elif name == "side":
+            self.frame(stack, (-1.0, 0.0, -0.04))
+        elif name == "tokens":
+            n = max(graph.active_token + 1, 12)
+            strip = graph.rows[(RowKind.TOKEN, -1)].centers[:n]
+            above = strip + [0.0, 0.0, 1.2 * graph.layer_gap]
+            self.frame(np.vstack([strip, above]), (0.0, 1.0, -0.12), margin=1.3)
+        elif name == "output":
+            self.frame(np.vstack([graph.layer_corners(last),
+                                  graph.layer_corners(max(0, last - 2))]),
+                       (-0.35, 0.80, -0.48))
+        else:
+            raise ValueError(f"unknown view {name!r}; choose from {VIEWS}")
+
+    def show_highlight(self, highlight) -> None:
+        """Bring a :class:`~.scene_graph.Highlight` into view and label it."""
+        layer = highlight.layer
+        self.show_layer(layer)
+        points = np.vstack([highlight.points, highlight.anchor[None]])
+        self.frame(points, (0.0, 0.62, -0.78), margin=1.25)
+        self.clear_label()
+        self._label_actor = self.plotter.add_point_labels(
+            highlight.anchor[None].astype(float), [highlight.title.split(":")[0]],
+            font_size=15, text_color="#ffd24a", shape_color="black", shape_opacity=0.7,
+            show_points=False, always_visible=True, pickable=False,
+            reset_camera=False, render=False)
+
+    def clear_label(self) -> None:
+        if self._label_actor is not None:
+            self.plotter.remove_actor(self._label_actor, render=False)
+            self._label_actor = None
 
     # -------------------------------------------------------------- updates
 
     def update(self) -> None:
         """Push the scene graph's current state into the VTK actors (in place)."""
         for (kind, layer), row in self.graph.rows.items():
-            mesh = self._meshes[(kind, layer)]
-            mesh.points = self.graph.glyph_points(row)
-            mesh.point_data["RGBA"][:] = self.graph.glyph_colors(row)
+            key = (kind, layer)
+            mesh = self._meshes[key]
+            stride = self.graph.template_size
+            mesh.point_data["radius"][:] = row.radii
+            mesh.point_data["RGBA"][:] = self.graph.glyph_colors(row)[::stride]
+            mesh.Modified()
 
             ghost_radii = self.graph.ghost_radii(row)
-            key = (kind, layer)
             if ghost_radii.any() or key in self._ghost_meshes:
-                n_points = len(row.centers) * self.graph.template_size
-                ghost = self._ensure_ghost_mesh(key, n_points)
-                ghost.points = (row.centers[:, None, :]
-                                + ghost_radii[:, None, None]
-                                * self.graph.unit_sphere[None, :, :]).reshape(-1, 3)
-                alpha = np.where(
-                    np.repeat(ghost_radii > 0, self.graph.template_size),
-                    120, 0).astype(np.uint8)
-                ghost.point_data["RGBA"][:] = np.column_stack([
-                    np.full(n_points, 235, dtype=np.uint8),
-                    np.full(n_points, 235, dtype=np.uint8),
-                    np.full(n_points, 235, dtype=np.uint8),
-                    alpha,
-                ])
+                ghost = self._ensure_ghost_mesh(key, row)
+                ghost.point_data["radius"][:] = ghost_radii
+                ghost.point_data["RGBA"][:] = np.where(
+                    ghost_radii[:, None] > 0, [235, 235, 235, 120], 0).astype(np.uint8)
+                ghost.Modified()
 
         self._sync_tint_planes()
+        self._sync_outline()
+        if self.graph.flows_dirty:
+            self._rebuild_flow()
+            self.graph.flows_dirty = False
 
         if self.graph.arcs_dirty:
             self._rebuild_arcs()
@@ -462,16 +601,14 @@ class SceneRenderer:
         if self._arcs_actor is not None:
             self.plotter.remove_actor(self._arcs_actor)
             self._arcs_actor = None
-        segments = self.graph.arc_polylines()
+        segments = self.graph.arc_polylines(self._shown_layer)
         if not segments:
             return
         per = len(segments[0][0])
         points = np.vstack([seg[0] for seg in segments])
-        lines = np.column_stack([
-            np.full(len(segments), 2, dtype=np.int64),
-            np.arange(len(segments), dtype=np.int64) * per,
-            np.arange(len(segments), dtype=np.int64) * per + (per - 1),
-        ])  # (n_cells, 3) vtk/pyvista line-cell format
+        starts = np.arange(len(segments), dtype=np.int64)[:, None] * per
+        lines = np.hstack([np.full((len(segments), 1), per, dtype=np.int64),
+                           starts + np.arange(per)])  # one polyline per arc
         rgba = np.zeros((len(segments), 4), dtype=np.uint8)
         for i, (_, alpha, color) in enumerate(segments):
             rgba[i, :3] = color
@@ -481,7 +618,7 @@ class SceneRenderer:
         mesh.set_active_scalars("RGBA", preference="cell")
         self._arcs_actor = self.plotter.add_mesh(
             mesh, scalars="RGBA", rgba=True, preference="cell",
-            line_width=4, lighting=False, pickable=False)
+            line_width=3, lighting=False, pickable=False)
 
     # -------------------------------------------------------------- output
 
@@ -505,11 +642,11 @@ class SceneRenderer:
                 position="lower_left", font_size=10, color="lightgray")
         return self.fly_controls
 
-    def enable_hud(self, gguf=None) -> "Hud":
+    def enable_hud(self, gguf=None, show_selection: bool = True) -> "Hud":
         """Attach the heads-up display (state, stats, selection panels)."""
         from .hud import Hud
 
-        self.hud = Hud(self, gguf=gguf)
+        self.hud = Hud(self, gguf=gguf, show_selection=show_selection)
         self.update()
         return self.hud
 

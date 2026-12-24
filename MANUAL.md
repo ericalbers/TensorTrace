@@ -302,18 +302,30 @@ frame    2: event   200 [tok 0] layer=15 op=ATTN_SOFTMAX   -> frame_0002.png
 7 frames written to frames/
 ```
 
-Each frame shows the scene described in the spec (README section 2.3):
+Each frame shows the scene:
 
-- one horizontal plane of spheres per layer, stacked vertically in execution order
-- sphere **color** encodes the activation value (blue = negative/cool,
-  red = positive/warm), sphere **radius** encodes magnitude
-- three rows per layer: residual-stream channels (middle), one sphere per
-  attention head (above, encoding how much each head reaches back to earlier
-  tokens), and FFN activations (below)
-- a translucent **residual-stream column** tracking the active token
-- a **token strip** below the stack (one sphere per processed token)
-- **attention arcs** in the current layer plane from attended earlier tokens
-  to the query token — width/opacity by weight, color by head, fading with age
+- one horizontal plane per layer, stacked vertically in execution order; the
+  layer being computed is outlined in yellow
+- three rows per plane: FFN neurons (front), residual-stream channels (middle),
+  one sphere per attention head (back, encoding how much it reaches back to
+  earlier tokens)
+- sphere **color**: dark = near zero, blue to cyan = negative, red to yellow =
+  positive; **size** follows magnitude. Each row is scaled to its own 99th
+  percentile, so a few huge channels do not hide the rest
+- long rows show a limited number of spheres; each stands for a group of
+  neighbouring channels and shows the strongest one, which is also what a click
+  reports
+- a **token strip** below the stack, a **column** above the active token, and
+  **attention arcs** at the back of each plane from attended earlier tokens
+  (color by head, fading with age)
+- **flow lines** between spheres, described below
+
+**Flow lines** show the largest `weight x input` terms of the current token's
+pass: residual -> neuron, neuron -> residual, head -> residual, and residual ->
+head (what the busiest heads' queries read). Orange adds to its target, blue
+subtracts, and gray marks strong channels carried up from the layer below. They
+cover the six strongest outputs of each step and three inputs for each, not
+every connection. Mixture-of-experts layers show attention lines only.
 
 Options: `--every N` (frame every N events), `--max-tokens N`, `--max-per-row N`
 (cap channel-row spheres), `--size WxH`, `--tokenizer`, `--out DIR`,
@@ -326,7 +338,8 @@ The frames include a **HUD overlay** (disable with `--no-hud`):
 - top-left: the title, model name, and the live **execution state** — token,
   layer with a progress bar, current operation (tinted by category:
   attention cyan, FFN amber, norms gray, output green), and tensor
-- top-right: the **selection panel** — what you clicked: tensor, quantization
+- top-right: the **selection panel** (not in `tensortrace ui`, where the
+  Inspector covers it) — what you clicked: tensor, quantization
   type, shape, index, and the exact value (tinted by sign); shows a hint
   until you click something
 - bottom-left: the controls hint
@@ -438,10 +451,10 @@ Layout and controls:
   contribution to the residual stream (|value|, stream L2 norm, share).
   Below the report is the **edit bar** (section 5.11): pick an operation,
   a value, and a lifetime, then Apply; Undo/Redo/Revert-all sit next to it.
-- **Controls dock (bottom)** — the prompt and token strip, the step controls,
-  a breakpoint editor (layer / tensor regex / token / condition, e.g.
-  `values.max() > 0.3`) with an active-breakpoint list, and the chain and rule
-  rows (section 5.12).
+- **Breakpoints & edits (tab behind the Inspector)** — a breakpoint editor
+  (layer / tensor regex / token / condition, e.g. `values.max() > 0.3`), and the
+  chain and rule tools (section 5.12).
+- **Controls dock (bottom)** — the prompt and token strip, and the step controls.
 
 **Stepping through your own text:**
 
@@ -466,6 +479,23 @@ Layout and controls:
 Every operation passed on the way is shown in the scene, not only the last.
 Runs only go forward: to revisit an earlier token, press Start again. Pressing
 Tokenize during a run abandons it.
+
+**Views and highlights** (toolbar above the scene):
+
+- **Overview, Front, Side** show the whole model; **Layer** isolates the current
+  layer and the stream it reads; **Tokens** and **Output** go to either end.
+- **Follow layer** keeps the Layer view on whatever is being computed, which
+  works well with Play.
+- **Interesting bits (F7)** visits the current token's strongest attention to an
+  earlier token (ignoring the first token, where heads park unused attention),
+  its most extreme neurons, and the layers that changed the residual stream the
+  most. Press again for the next one.
+- **Flow lines** turns the lines described in section 5.7 on or off.
+
+The bar under the step buttons shows which operation of the layer is running.
+**Next token** (right) lists the five likeliest next tokens each time a token
+finishes. Breakpoints, edit chains, and rules are in the tab behind the
+Inspector.
 
 Breakpoints stop all of the running controls. Continue stops at every matching
 operation; the others stop when a match begins, so Play can carry on through a

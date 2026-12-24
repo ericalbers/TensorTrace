@@ -16,6 +16,7 @@ from .branch import Branch, run_branch
 from .breakpoints import Breakpoint, BreakpointManager
 from .checkpoint import Checkpoint
 from .events import ExecPoint, OpType, StepEvent
+from .flow import FlowEdges, FlowTracer
 from .model import LayerRoles, ModelDesc, Role
 from .stepper import ExecutionStepper
 from .tokenizer import CharTokenizer, LlamaCppTokenizer, Tokenizer
@@ -26,6 +27,7 @@ __all__ = [
     "Branch", "run_branch", "Checkpoint",
     "Breakpoint", "BreakpointManager",
     "ExecPoint", "OpType", "StepEvent",
+    "FlowEdges", "FlowTracer",
     "LayerRoles", "ModelDesc", "Role",
     "ExecutionStepper",
     "CharTokenizer", "LlamaCppTokenizer", "Tokenizer",

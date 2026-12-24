@@ -126,3 +126,20 @@ def test_hud_renders_offscreen(hud, tmp_path: Path) -> None:
     path = tmp_path / "hud.png"
     hud_obj.renderer.screenshot(path)
     assert path.exists() and path.stat().st_size > 500
+
+
+def test_hud_lines_are_upright_and_do_not_overlap(hud) -> None:
+    hud_obj, _ = hud
+    hud_obj.on_event(_event())
+    hud_obj.refresh()
+    width, height = hud_obj.plotter.window_size
+    y = {key: row.actor.GetPosition()[1] for key, row in hud_obj._rows.items()}
+    # display coordinates grow upwards: the title is at the top, then the state
+    assert height - 40 < y["title"] < height
+    assert y["title"] > y["state_token"] > y["state_layer"] > y["state_op"]
+    assert y["controls"] < 40
+    columns: dict = {}
+    for key, row in hud_obj._rows.items():
+        columns.setdefault(row.actor.GetPosition()[0], []).append(y[key])
+    for ys in columns.values():
+        assert np.diff(sorted(ys)).min() >= hud_obj.font_size + 4

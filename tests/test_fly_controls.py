@@ -84,13 +84,17 @@ def test_fly_controls_wire_up_and_move_camera(offscreen_renderer) -> None:
     controls = FlyControls(renderer, speed=2.0)
     cam = renderer.plotter.camera
     before = np.asarray(cam.position).copy()
+    focal_before = np.asarray(cam.focal_point).copy()
 
     controls.pressed.add("e")
     controls.step(0.25)
     after = np.asarray(cam.position)
     assert after[2] > before[2]
     assert np.isclose(after[2] - before[2], 0.5, atol=1e-9)
-    assert np.allclose(np.asarray(cam.focal_point)[2] - before[2] + 28.0, 28.5, atol=1e-9)
+    # straight up, with the focal point riding along
+    np.testing.assert_allclose(after - before, [0, 0, 0.5], atol=1e-9)
+    np.testing.assert_allclose(np.asarray(cam.focal_point) - focal_before, [0, 0, 0.5],
+                               atol=1e-9)
 
     # release handling removes the key
     controls.pressed.discard("e")
@@ -215,6 +219,8 @@ fly = renderer.enable_fly_controls()
 window.show()
 focus_qt_viewport(view)
 QTest.qWait(100)
+view.camera.position = (0, -20, 3)   # level, so each key moves along one axis
+view.camera.focal_point = (0, 0, 3)
 handle = window.windowHandle()  # real key events enter through the QWindow
 
 axes = {"W": (1, 1), "S": (1, -1), "D": (0, 1), "A": (0, -1), "E": (2, 1), "Q": (2, -1)}

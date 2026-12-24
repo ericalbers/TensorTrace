@@ -53,3 +53,4 @@ class StepEvent:
     attention_weights: NDArray[np.float32] | None = None
     router_logits: NDArray[np.float32] | None = None
     selected_experts: tuple[int, ...] = ()
+    flow: tuple = ()                                   # FlowEdges, when traced (exec.flow)

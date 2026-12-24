@@ -252,6 +252,7 @@ class InspectorPanel:
             self.op_combo.addItem(op.name.title(), op)
         self.value_edit = QLineEdit()
         self.value_edit.setPlaceholderText("value (lo,hi for clamp)")
+        self.value_edit.setMinimumWidth(80)
         self.value_edit.setMaximumWidth(140)
         from .scope_selector import LifetimeSelector
         self.lifetime_selector = LifetimeSelector()

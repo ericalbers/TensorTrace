@@ -174,3 +174,26 @@ def test_subsampled_rows_show_their_own_channels(llama_model_path) -> None:
 
     graph.reset()
     assert not residual.values.any() and not graph.token_ids and not graph.arcs
+
+
+def test_groups_show_their_strongest_channel(llama_model_path) -> None:
+    from tensortrace.exec.events import ExecPoint, StepEvent
+
+    graph, _ = _build(llama_model_path, max_per_row=8)
+    values = np.full(32, 0.01, dtype=np.float32)
+    values[13] = -5.0   # evenly spaced sampling would miss this one
+    graph.on_event(StepEvent(ExecPoint(0, OpType.RESIDUAL_ADD, 0), "t", values=values))
+    row = graph.rows[(RowKind.RESIDUAL, 0)]
+    hit = graph.lookup(RowKind.RESIDUAL, 0, graph.sphere_of(row, 13))
+    assert hit.index == (13,) and hit.value == -5.0
+
+
+def test_quiet_spheres_are_dark_and_long_rows_wrap(llama_model_path) -> None:
+    graph, _ = _build(llama_model_path, lane_size=16)
+    row = graph.rows[(RowKind.FFN, 0)]
+    assert len(np.unique(row.centers[:, 1])) == 3      # 48 spheres in lanes of 16
+    assert len(np.unique(row.centers, axis=0)) == 48
+    assert row.colors[:, :3].max() < 80
+    graph.reset()
+    assert row.colors[:, :3].max() < 80
+    assert graph.cmap(np.array([0.5]))[0, :3].max() < 0.3

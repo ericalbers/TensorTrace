@@ -9,7 +9,10 @@ steps).
 
 Scene layout (spec README section 2.3):
 
-- One horizontal plane per layer, stacked along z.
+- One horizontal plane per layer, stacked along z. Long rows wrap into lanes
+  of ``lane_size`` spheres, so a plane is compact enough to read.
+- A sphere of a subsampled row stands for a group of neighbouring channels and
+  shows the strongest of them, so outliers are never skipped.
 - The **residual row** (subsampled hidden channels) sits at y = 0; its sphere
   color encodes the activation value (diverging colormap) and its radius the
   magnitude.
@@ -18,14 +21,16 @@ Scene layout (spec README section 2.3):
 - The **FFN row** (subsampled intermediate channels, y < 0) encodes the
   post-activation values.
 - A **token strip** below the stack (one sphere per processed token).
-- **Attention arcs** drawn in the current layer plane from each attended
-  earlier token to the query token; width/opacity encode the weight, color
+- **Attention arcs** drawn behind the head row of each layer, from each
+  attended earlier token to the query token; opacity encodes the weight, color
   encodes the head, and arcs fade with age.
+- **Flow lines** (when events carry them, see :mod:`tensortrace.exec.flow`)
+  join the spheres whose weight x input products contributed most.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Callable
 
@@ -33,9 +38,16 @@ import numpy as np
 from numpy.typing import NDArray
 
 from tensortrace.exec.events import OpType, StepEvent
+from tensortrace.exec.flow import FlowEdges
 from tensortrace.exec.model import ModelDesc
 
 from tensortrace.edits import EditOp, EditRecord
+
+_IDLE_COLOR = np.array([46, 50, 60, 255], dtype=np.uint8)
+_POSITIVE = (255, 150, 60)
+_NEGATIVE = (80, 160, 255)
+_CARRY = (170, 175, 190)
+_MAX_DRAWN_ARCS = 400
 
 Float32Array = NDArray[np.float32]
 Colormap = Callable[[NDArray[np.float32]], NDArray[np.float32]]
@@ -83,14 +95,28 @@ class SphereRow:
     values: Float32Array = None     # (n,) current scalar values  (set in __post_init__)
     radii: Float32Array = None      # (n,)
     colors: NDArray[np.uint8] = None  # (n, 4) RGBA
-    vmax: float = 1.0               # running |value| scale for color/radius
+    vmax: float = 1.0               # |value| scale for color/radius
+    n_source: int = 0               # channels the row stands for
+    full: Float32Array | None = None   # latest complete source vector
+    pins: dict[int, int] = field(default_factory=dict)  # sphere -> forced channel
 
     def __post_init__(self) -> None:
         n = len(self.centers)
         self.values = np.zeros(n, dtype=np.float32)
         self.radii = np.full(n, 0.03, dtype=np.float32)
         self.colors = np.zeros((n, 4), dtype=np.uint8)
-        self.colors[:, 3] = 255
+        self.colors[:] = _IDLE_COLOR
+        self.n_source = self.n_source or n
+
+
+@dataclass
+class Highlight:
+    """Something worth looking at in the current token's pass."""
+
+    title: str
+    layer: int
+    points: Float32Array            # (n, 3) positions to bring into view
+    anchor: Float32Array            # (3,) where to put the label
 
 
 @dataclass
@@ -112,17 +138,17 @@ def _subsample_indices(n: int, cap: int) -> NDArray[np.int64]:
 
 
 def _default_cmap() -> Colormap:
-    try:
-        from matplotlib import colormaps
-        return colormaps["RdBu_r"]
-    except Exception:
-        # Minimal blue->white->red fallback (returns RGBA in 0..1).
-        def fallback(x: NDArray[np.float32]) -> NDArray[np.float32]:
-            r = np.clip(x * 2.0 - 1.0, 0.0, 1.0)
-            b = np.clip(1.0 - x * 2.0, 0.0, 1.0)
-            g = np.clip(1.0 - np.abs(x - 0.5) * 2.0, 0.0, 1.0)
-            return np.stack([r, g, b, np.ones_like(x)], axis=-1)
-        return fallback
+    """Diverging colors for a black background: dark at zero, blue negative,
+    red to yellow positive. Input 0..1 with 0.5 meaning zero; RGBA out."""
+    stops = np.array([0.0, 0.2, 0.5, 0.8, 1.0])
+    colors = np.array([[0.65, 0.92, 1.0], [0.16, 0.45, 0.95], [0.15, 0.16, 0.20],
+                       [0.92, 0.26, 0.14], [1.0, 0.88, 0.45]])
+
+    def cmap(x: NDArray[np.float32]) -> NDArray[np.float32]:
+        rgb = [np.interp(x, stops, colors[:, c]) for c in range(3)]
+        return np.stack([*rgb, np.ones_like(x)], axis=-1)
+
+    return cmap
 
 
 # Edit-op badge colors (Part II section 12 visual feedback): scale blue,
@@ -137,6 +163,8 @@ EDIT_OP_COLORS: dict[EditOp, tuple[int, int, int]] = {
     EditOp.FREEZE: (57, 197, 207),
 }
 
+_FLOW_ROWS = {"residual": RowKind.RESIDUAL, "head": RowKind.HEAD, "ffn": RowKind.FFN}
+
 
 class SceneGraph:
     """NumPy-side state of the 3D scene; consumes StepEvents."""
@@ -147,10 +175,12 @@ class SceneGraph:
         *,
         max_per_row: int = 512,
         max_tokens: int = 512,
-        layer_gap: float = 2.0,
-        row_gap: float = 1.4,
-        sphere_spacing: float = 0.09,
-        token_spacing: float = 0.18,
+        layer_gap: float = 1.6,
+        row_gap: float = 1.8,
+        sphere_spacing: float = 0.16,
+        token_spacing: float = 0.8,
+        lane_size: int = 128,
+        lane_gap: float = 0.32,
         arc_threshold: float = 0.03,
         arc_fade: float = 0.85,
         cmap: Colormap | None = None,
@@ -162,6 +192,11 @@ class SceneGraph:
         self.row_gap = row_gap
         self.sphere_spacing = sphere_spacing
         self.token_spacing = token_spacing
+        self.lane_size = lane_size
+        self.lane_gap = lane_gap
+        widest = min(max(model.hidden_dim, model.intermediate_dim), max_per_row, lane_size)
+        self.plane_width = max(3.0, widest * sphere_spacing)
+        self.token_y = 2.0 * row_gap   # tokens and their arcs sit behind the heads
         self.arc_threshold = arc_threshold
         self.arc_fade = arc_fade
         self.cmap: Colormap = cmap if cmap is not None else _default_cmap()
@@ -178,6 +213,19 @@ class SceneGraph:
         self.column_x = 0.0
         self.column_dirty = True
 
+        self.flows: dict[tuple[int, str], FlowEdges] = {}
+        self.flows_dirty = True
+        self.active_layer = -1
+        # A token's lines and findings stay up until the next one computes.
+        self._pass_token = -1           # the token they describe
+        self._pass_over = False
+        self._stream: Float32Array | None = None
+        self._changes: list[tuple[float, int, str]] = []       # relative change, layer, part
+        self._attention: list[tuple[float, int, int, int]] = []  # weight, layer, head, key
+        self._spikes: list[tuple[float, int, int, float]] = []   # ratio, layer, neuron, value
+
+        self._edit_records: list[EditRecord] = []
+        self._edit_shapes: dict[str, tuple[int, ...]] = {}
         self.edit_flags: dict[tuple[RowKind, int], NDArray[np.int8]] = {}
         self.edit_originals: dict[tuple[RowKind, int], Float32Array] = {}
         self.tinted_layers: set[int] = set()
@@ -190,18 +238,27 @@ class SceneGraph:
     # ------------------------------------------------------------ geometry
 
     def _centers_along_x(self, n: int, y: float, z: float) -> Float32Array:
-        xs = (np.arange(n, dtype=np.float32) - (n - 1) / 2) * self.sphere_spacing
-        return np.stack([xs, np.full(n, y, dtype=np.float32),
-                         np.full(n, z, dtype=np.float32)], axis=1)
+        cols = max(1, min(n, self.lane_size))
+        i = np.arange(n)
+        xs = (i % cols - (cols - 1) / 2) * self.sphere_spacing
+        ys = y + (((n - 1) // cols) / 2 - i // cols) * self.lane_gap
+        return np.stack([xs, ys, np.full(n, z)], axis=1).astype(np.float32)
+
+    def _head_centers(self, z: float) -> Float32Array:
+        n = self.model.n_heads
+        spacing = min(0.7, self.plane_width / max(1, n))
+        xs = (np.arange(n) - (n - 1) / 2) * spacing
+        return np.stack([xs, np.full(n, self.row_gap), np.full(n, z)],
+                        axis=1).astype(np.float32)
 
     def _build_rows(self) -> None:
         n_tok = min(self.max_tokens, max(1, self.model.context_length))
         token_row = SphereRow(
             RowKind.TOKEN, -1, "token_stream",
-            self._centers_along_x(n_tok, 0.0, -self.layer_gap),
+            np.array([[self._token_x(t), self._token_y(t), -self.layer_gap]
+                      for t in range(n_tok)], dtype=np.float32),
             np.arange(n_tok, dtype=np.int64))
-        token_row.radii[:] = 0.06
-        token_row.colors[:] = np.array([60, 60, 60, 255], dtype=np.uint8)
+        token_row.radii[:] = 0.0   # tokens appear as they are processed
         self.rows[(RowKind.TOKEN, -1)] = token_row
 
         for layer in self.model.layers:
@@ -211,12 +268,12 @@ class SceneGraph:
             residual = SphereRow(
                 RowKind.RESIDUAL, layer.index, layer.attn_o or layer.attn_norm,
                 self._centers_along_x(len(residual_indices), 0.0, z),
-                residual_indices)
+                residual_indices, n_source=self.model.hidden_dim)
             self.rows[(RowKind.RESIDUAL, layer.index)] = residual
 
             head = SphereRow(
                 RowKind.HEAD, layer.index, layer.attn_q,
-                self._centers_along_x(self.model.n_heads, self.row_gap, z),
+                self._head_centers(z),
                 np.arange(self.model.n_heads, dtype=np.int64))
             head.radii[:] = 0.14
             self.rows[(RowKind.HEAD, layer.index)] = head
@@ -226,17 +283,41 @@ class SceneGraph:
                 RowKind.FFN, layer.index,
                 layer.ffn_gate or layer.ffn_up or layer.attn_norm,
                 self._centers_along_x(len(ffn_indices), -self.row_gap, z),
-                ffn_indices)
+                ffn_indices, n_source=self.model.intermediate_dim)
             self.rows[(RowKind.FFN, layer.index)] = ffn
 
     # -------------------------------------------------------- value updates
 
     def _set_row_values(self, row: SphereRow, values: Float32Array) -> None:
         values = np.asarray(values, dtype=np.float32).reshape(-1)
-        out = self._sample(row, values)
-        row.values = out
-        row.vmax = max(row.vmax, float(np.max(np.abs(out))) + 1e-6)
+        row.full = values
+        self._choose_channels(row)
+        row.values = self._sample(row, values)
+        # Scale to the 99th percentile: a few channels are hundreds of times
+        # larger than the rest and would otherwise flatten everything else.
+        row.vmax = max(float(np.percentile(np.abs(values), 99)), 1e-6)
         self._recolor(row)
+
+    def _choose_channels(self, row: SphereRow) -> None:
+        """Point each sphere of a subsampled row at its group's strongest channel."""
+        n, total = len(row.centers), row.n_source
+        if total <= n or row.full is None:
+            return
+        groups = np.arange(total) * n // total
+        order = np.lexsort((-np.abs(row.full[:total]), groups))
+        chosen = order[np.searchsorted(groups, np.arange(n))].astype(np.int64)
+        for sphere, channel in row.pins.items():
+            chosen[sphere] = channel
+        flags = self.edit_flags.get((row.kind, row.layer))
+        if flags is not None:  # an edited sphere keeps showing what was edited
+            chosen = np.where(flags != 0, row.source_indices, chosen)
+        row.source_indices = chosen
+        self._flag_row(row)
+
+    def sphere_of(self, row: SphereRow, channel: int) -> int:
+        """The sphere that stands for a source channel."""
+        n = len(row.centers)
+        return channel if row.n_source <= n else int(channel) * n // row.n_source
 
     @staticmethod
     def _sample(row: SphereRow, values: Float32Array) -> Float32Array:
@@ -251,26 +332,29 @@ class SceneGraph:
         for (kind, _), row in self.rows.items():
             row.values = np.zeros(len(row.centers), dtype=np.float32)
             row.vmax = 1.0
-            if kind == RowKind.TOKEN:
-                row.radii[:] = 0.06
-                row.colors[:] = np.array([60, 60, 60, 255], dtype=np.uint8)
-            else:
-                self._recolor(row)
+            row.full = None
+            row.pins.clear()
+            row.radii[:] = 0.0 if kind == RowKind.TOKEN else 0.04
+            row.colors[:] = _IDLE_COLOR
         self.arcs.clear()
         self.arcs_dirty = True
         self.token_ids.clear()
         self.active_token = -1
+        self.active_layer = -1
         self.column_x = 0.0
         self.column_dirty = True
+        self._begin_token(None)
         self.clear_diff()
 
     def _recolor(self, row: SphereRow) -> None:
-        norm = np.clip(row.values / max(row.vmax, 1e-6), -1.0, 1.0) * 0.5 + 0.5
+        scaled = row.values / max(row.vmax, 1e-6)
+        norm = np.clip(scaled, -1.0, 1.0) * 0.5 + 0.5
         rgba = self.cmap(norm.astype(np.float32))
         row.colors = (np.asarray(rgba, dtype=np.float64)[:, :4] * 255).astype(np.uint8)
         row.colors[:, 3] = 255
-        mag = np.abs(row.values) / max(row.vmax, 1e-6)
-        row.radii = (0.05 + 0.20 * mag).astype(np.float32)
+        # outliers beyond the color range still stand out by size
+        mag = np.minimum(np.abs(scaled), 1.8)
+        row.radii = (0.04 + 0.10 * mag).astype(np.float32)
 
     # ------------------------------------------------------------- edits
 
@@ -290,26 +374,35 @@ class SceneGraph:
             originals[:] = 0.0
         self.tinted_layers.clear()
         self.edit_count = len(records)
-        shapes = shapes or {}
+        self._edit_records = list(records)
+        self._edit_shapes = shapes or {}
 
         for record in records:
             self._tint_layer(record)
-            for (kind, layer), row in self.rows.items():
-                if row.tensor != record.tensor:
-                    continue
-                shape = shapes.get(row.tensor)
-                if shape is None or len(shape) != len(record.index):
-                    continue  # cannot map coordinates without the shape
-                covered = self._covered_flat(record, row.source_indices, shape)
-                if not covered.any():
-                    continue
-                key = (kind, layer)
-                if key not in self.edit_flags:
-                    self.edit_flags[key] = np.zeros(len(row.centers), dtype=np.int8)
-                    self.edit_originals[key] = np.zeros(len(row.centers), dtype=np.float32)
-                self.edit_flags[key][covered] = record.op.value
-                if record.original_value is not None:
-                    self.edit_originals[key][covered] = np.float32(record.original_value)
+        for row in self.rows.values():
+            self._flag_row(row)
+
+    def _flag_row(self, row: SphereRow) -> None:
+        """Badge the row's spheres that currently show an edited element."""
+        key = (row.kind, row.layer)
+        if key in self.edit_flags:
+            self.edit_flags[key][:] = 0
+            self.edit_originals[key][:] = 0.0
+        for record in self._edit_records:
+            if row.tensor != record.tensor:
+                continue
+            shape = self._edit_shapes.get(row.tensor)
+            if shape is None or len(shape) != len(record.index):
+                continue  # cannot map coordinates without the shape
+            covered = self._covered_flat(record, row.source_indices, shape)
+            if not covered.any():
+                continue
+            if key not in self.edit_flags:
+                self.edit_flags[key] = np.zeros(len(row.centers), dtype=np.int8)
+                self.edit_originals[key] = np.zeros(len(row.centers), dtype=np.float32)
+            self.edit_flags[key][covered] = record.op.value
+            if record.original_value is not None:
+                self.edit_originals[key][covered] = np.float32(record.original_value)
 
     def _covered_flat(self, record: EditRecord, source: NDArray[np.int64],
                       shape: tuple[int, ...]) -> NDArray[np.bool_]:
@@ -345,15 +438,24 @@ class SceneGraph:
         edited = np.abs(originals) > 0
         out = np.zeros(len(row.centers), dtype=np.float32)
         if edited.any():
-            mag = np.abs(originals) / max(row.vmax, 1e-6)
-            out[edited] = (0.05 + 0.20 * mag[edited]).astype(np.float32)
+            mag = np.minimum(np.abs(originals) / max(row.vmax, 1e-6), 1.8)
+            out[edited] = (0.06 + 0.10 * mag[edited]).astype(np.float32)
         return out
 
     def on_event(self, ev: StepEvent) -> None:
         """Fold one StepEvent into the scene (the UI pulls at its own pace)."""
         layer = ev.point.layer
         op = ev.point.op
+        if self._pass_over and layer >= 0:
+            self._begin_token(self._stream)
+        if layer != self.active_layer:
+            self.active_layer = layer
+            self.flows_dirty = True   # the active layer's lines are brighter
+        for edges in ev.flow:
+            self._add_flow(edges)
         if op == OpType.EMBED_LOOKUP and ev.values is not None:
+            self._pass_over = True
+            self._stream = ev.values
             self.active_token = ev.point.token_pos
             self._ensure_token(self.active_token)
             self.column_x = self._token_x(self.active_token)
@@ -362,11 +464,16 @@ class SceneGraph:
             row = self.rows.get((RowKind.RESIDUAL, layer))
             if row is not None:
                 self._set_row_values(row, ev.values)
+                self._note_change(ev)
         elif op in (OpType.FFN_GATE, OpType.FFN_UP, OpType.ACTIVATION) and ev.values is not None:
             row = self.rows.get((RowKind.FFN, layer))
             # Step Into yields partial row chunks; only full vectors fit the row
-            if row is not None and ev.values.size > row.source_indices[-1]:
+            if row is not None and ev.values.size >= row.n_source:
                 self._set_row_values(row, ev.values)
+                if op == OpType.ACTIVATION:
+                    top = int(np.argmax(np.abs(row.full[:row.n_source])))
+                    value = float(row.full[top])
+                    self._spikes.append((abs(value) / row.vmax, layer, top, value))
         elif op == OpType.ATTN_SOFTMAX and ev.attention_weights is not None:
             w = ev.attention_weights                    # (n_heads, n_pos)
             n_pos = w.shape[1]
@@ -377,6 +484,15 @@ class SceneGraph:
             row = self.rows.get((RowKind.HEAD, layer))
             if row is not None:
                 self._set_row_values(row, reach)
+                row.vmax = 1.0          # a share of attention: 0..1
+                self._recolor(row)
+            if n_pos > 2:
+                # Nearly every head parks attention on the first token, and on
+                # the token itself; look at the ones in between.
+                between = w[:, 1:-1]
+                head, key = np.unravel_index(int(np.argmax(between)), between.shape)
+                self._attention.append((float(between[head, key]), layer,
+                                        int(head), int(key) + 1))
             self._add_arcs(layer, ev.point.token_pos, w)
         elif op == OpType.LOGITS:
             self._age_arcs()
@@ -407,12 +523,20 @@ class SceneGraph:
         row = self.rows[(RowKind.TOKEN, -1)]
         if token_pos < len(row.centers):
             row.values[token_pos] = 1.0
-            row.radii[token_pos] = 0.16
+            row.radii[:token_pos + 1] = 0.2
+            row.colors[:token_pos] = np.array([120, 128, 145, 255], dtype=np.uint8)
             row.colors[token_pos] = np.array([255, 255, 255, 255], dtype=np.uint8)
 
     def _token_x(self, token_pos: int) -> float:
-        n = len(self.rows[(RowKind.TOKEN, -1)].centers)
-        return (token_pos - (n - 1) / 2) * self.token_spacing
+        """Tokens run left to right across the plane, wrapping at its edge."""
+        return (token_pos % self._tokens_per_line) * self.token_spacing - self.plane_width / 2
+
+    def _token_y(self, token_pos: int) -> float:
+        return self.token_y + (token_pos // self._tokens_per_line) * 0.3
+
+    @property
+    def _tokens_per_line(self) -> int:
+        return max(1, int(self.plane_width / self.token_spacing) + 1)
 
     def mark_token(self, token_pos: int, token_id: int) -> None:
         if token_pos < len(self.token_ids):
@@ -456,21 +580,31 @@ class SceneGraph:
                 out[mask, 3] = 255
         return out
 
-    def arc_polylines(self) -> list[tuple[Float32Array, float, tuple[int, int, int]]]:
-        """Arc geometry: (points (P,3), alpha, rgb color) per arc segment."""
+    def arc_polylines(self, layer: int | None = None
+                      ) -> list[tuple[Float32Array, float, tuple[int, int, int]]]:
+        """Arc geometry: (points (P,3), alpha, rgb color) per arc segment.
+
+        With ``layer``, only the latest token's arcs in that layer.
+        """
         out: list[tuple[Float32Array, float, tuple[int, int, int]]] = []
         n_heads = max(1, self.model.n_heads)
-        for arc in self.arcs:
-            alpha = float(arc.weight) * (self.arc_fade ** arc.age)
-            if alpha < 0.02:
-                continue
+        shown = [(float(arc.weight) * (self.arc_fade ** arc.age), arc) for arc in self.arcs
+                 if layer is None or (arc.layer == layer
+                                      and arc.query_token == self._pass_token)]
+        shown = [pair for pair in shown if pair[0] >= 0.02]
+        if len(shown) > _MAX_DRAWN_ARCS:
+            shown.sort(key=lambda pair: -pair[0])
+            del shown[_MAX_DRAWN_ARCS:]
+        for alpha, arc in shown:
             color = _hsv_to_rgb(arc.head / n_heads, 0.75, 1.0)
             x0 = self._token_x(arc.key_token)
             x1 = self._token_x(arc.query_token)
             z = arc.layer * self.layer_gap
             t = np.linspace(0.0, 1.0, 25)
-            sag = 0.35 * abs(x1 - x0) * np.sin(np.pi * t)
-            pts = np.stack([x0 + (x1 - x0) * t, sag, np.full_like(t, z)], axis=1)
+            y0, y1 = self._token_y(arc.key_token), self._token_y(arc.query_token)
+            bow = 0.35 * abs(x1 - x0) * np.sin(np.pi * t)
+            pts = np.stack([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + bow,
+                            np.full_like(t, z)], axis=1)
             out.append((pts.astype(np.float32), alpha, color))
         return out
 
@@ -478,8 +612,126 @@ class SceneGraph:
         """Translucent residual-stream column for the active token."""
         z0 = -self.layer_gap
         z1 = self.model.n_layers * self.layer_gap
-        return np.array([[self.column_x, 0.0, z0], [self.column_x, 0.0, z1]],
+        y = self._token_y(max(0, self.active_token))
+        return np.array([[self.column_x, y, z0], [self.column_x, y, z1]],
                         dtype=np.float32)
+
+    # --------------------------------------------------------------- flow
+
+    def _begin_token(self, embedding: Float32Array | None) -> None:
+        self._stream = embedding
+        self._pass_token = self.active_token
+        self._pass_over = False
+        self._changes.clear()
+        self._attention.clear()
+        self._spikes.clear()
+        self.flows.clear()
+        self.flows_dirty = True
+        for row in self.rows.values():
+            row.pins.clear()
+
+    def _note_change(self, ev: StepEvent) -> None:
+        """How much an attention or FFN block changed the residual stream."""
+        if self._stream is not None and ev.point.layer < len(self.model.layers):
+            before = float(np.linalg.norm(self._stream))
+            part = ("attention" if ev.tensor == self.model.layers[ev.point.layer].attn_o
+                    else "feed-forward")
+            change = float(np.linalg.norm(ev.values - self._stream)) / max(before, 1e-6)
+            if ev.point.layer > 0:   # layer 0 always dwarfs the small embedding
+                self._changes.append((change, ev.point.layer, part))
+        self._stream = ev.values
+
+    def _flow_row(self, kind: str, layer: int) -> SphereRow | None:
+        return self.rows.get((_FLOW_ROWS[kind], layer))
+
+    def _add_flow(self, edges: FlowEdges) -> None:
+        self.flows[(edges.layer, edges.stage)] = edges
+        self.flows_dirty = True
+        # The spheres at both ends must show the channels the lines are about.
+        for kind, layer, ids in ((edges.src_kind, edges.src_layer, edges.src),
+                                 (edges.dst_kind, edges.layer, edges.dst)):
+            row = self._flow_row(kind, layer)
+            if row is None or row.n_source <= len(row.centers):
+                continue
+            for channel in ids:
+                row.pins.setdefault(self.sphere_of(row, int(channel)), int(channel))
+            if row.full is not None:
+                self._choose_channels(row)
+                row.values = self._sample(row, row.full)
+                self._recolor(row)
+
+    def _flow_ends(self, edges: FlowEdges) -> tuple[Float32Array, Float32Array]:
+        ends = []
+        for kind, layer, ids in ((edges.src_kind, edges.src_layer, edges.src),
+                                 (edges.dst_kind, edges.layer, edges.dst)):
+            row = self._flow_row(kind, layer)
+            ends.append(row.centers[[self.sphere_of(row, int(i)) for i in ids]])
+        return ends[0], ends[1]
+
+    def flow_segments(self, layer: int | None = None
+                      ) -> tuple[Float32Array, NDArray[np.uint8]]:
+        """Flow lines as ``(points (2n, 3), rgba (n, 4))``, start before end.
+
+        Orange adds to its target, blue subtracts, gray is carried unchanged.
+        Opacity is the contribution relative to its stage's strongest.
+        """
+        points, colors = [], []
+        for edges in self.flows.values():
+            if not len(edges.weight) or (layer is not None and edges.layer != layer):
+                continue
+            start, end = self._flow_ends(edges)
+            points.append(np.stack([start, end], axis=1).reshape(-1, 3))
+            strength = np.abs(edges.weight) / max(float(np.abs(edges.weight).max()), 1e-12)
+            rgba = np.zeros((len(strength), 4), dtype=np.uint8)
+            rgba[:, :3] = (_CARRY if edges.stage == "carry" else
+                           np.where(edges.weight[:, None] >= 0, _POSITIVE, _NEGATIVE))
+            bright = 1.0 if edges.layer == self.active_layer else 0.45
+            rgba[:, 3] = (255 * bright * (0.25 + 0.75 * np.sqrt(strength))).astype(np.uint8)
+            colors.append(rgba)
+        if not points:
+            return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 4), dtype=np.uint8)
+        return np.vstack(points).astype(np.float32), np.vstack(colors)
+
+    def layer_corners(self, layer: int) -> Float32Array:
+        """Corners of a layer's plane, in outline order."""
+        x = self.plane_width / 2 + 0.3
+        y0, y1 = -self.row_gap - 0.7, self.token_y + 0.9
+        z = layer * self.layer_gap
+        return np.array([[-x, y0, z], [x, y0, z], [x, y1, z], [-x, y1, z]],
+                        dtype=np.float32)
+
+    def highlights(self, per_kind: int = 3) -> list[Highlight]:
+        """The current token's most notable moments, best of each kind first."""
+        def strongest(items):
+            return sorted(items, reverse=True)[:per_kind]
+
+        kinds: list[list[Highlight]] = [[], [], []]
+        for weight, layer, head, key in strongest(self._attention):
+            query = max(0, self._pass_token)
+            sphere = self.rows[(RowKind.HEAD, layer)].centers[head]
+            kinds[0].append(Highlight(
+                f"Layer {layer}, head {head}: {weight:.0%} of its attention goes from "
+                f"token {query + 1} back to token {key + 1}",
+                layer, self.layer_corners(layer), sphere))
+        for ratio, layer, neuron, value in strongest(self._spikes):
+            row = self.rows[(RowKind.FFN, layer)]
+            sphere = row.centers[self.sphere_of(row, neuron)]
+            points = [sphere[None]]
+            for stage in ("ffn_in", "ffn_out"):
+                edges = self.flows.get((layer, stage))
+                if edges is not None:
+                    start, end = self._flow_ends(edges)
+                    mine = (edges.dst if stage == "ffn_in" else edges.src) == neuron
+                    points += [start[mine], end[mine]]
+            kinds[1].append(Highlight(
+                f"Layer {layer}, neuron {neuron}: fires at {value:+.1f}, {ratio:.0f}x the "
+                "layer's 99th percentile", layer, np.vstack(points), sphere))
+        for change, layer, part in strongest(self._changes):
+            corners = self.layer_corners(layer)
+            kinds[2].append(Highlight(
+                f"Layer {layer}: {part} changed the residual stream by {change:.0%}",
+                layer, corners, corners[3]))
+        return [kind[i] for i in range(per_kind) for kind in kinds if i < len(kind)]
 
     # ------------------------------------------------------------- picking
 

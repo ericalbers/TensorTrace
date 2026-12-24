@@ -461,7 +461,9 @@ def cmd_render(args: argparse.Namespace) -> int:
     """Run the stepper into a SceneGraph, exporting off-screen PNG frames."""
     from pathlib import Path
 
-    from tensortrace.exec import CharTokenizer, ExecutionStepper, LlamaCppTokenizer, ModelDesc
+    from tensortrace.exec import (
+        CharTokenizer, ExecutionStepper, FlowTracer, LlamaCppTokenizer, ModelDesc,
+    )
     from tensortrace.scene import SceneGraph, SceneRenderer
 
     width, _, height = args.size.partition("x")
@@ -486,9 +488,11 @@ def cmd_render(args: argparse.Namespace) -> int:
         if not args.no_hud:
             renderer.enable_hud(gguf)
         stepper = ExecutionStepper(gguf, tokenizer)
+        tracer = FlowTracer(stepper)
 
         frame = 0
         for i, ev in enumerate(stepper.run(args.prompt, max_new_tokens=args.max_tokens)):
+            tracer.trace(ev)
             graph.on_event(ev)
             if renderer.hud is not None:
                 renderer.hud.on_event(ev)

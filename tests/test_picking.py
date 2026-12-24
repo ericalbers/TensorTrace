@@ -18,7 +18,6 @@ def test_click_resolves_to_clicked_sphere(llama_model_path, sphere) -> None:
         graph = SceneGraph(ModelDesc.from_gguf(gguf), max_tokens=16)
     row = graph.rows[(RowKind.RESIDUAL, 1)]
     row.values[:] = np.arange(len(row.values))
-    row.radii[:] = 0.05
     renderer = SceneRenderer(graph, off_screen=True, window_size=(640, 480))
     try:
         hits: list = []
@@ -29,7 +28,7 @@ def test_click_resolves_to_clicked_sphere(llama_model_path, sphere) -> None:
         # the window centre with no other row in front of it.
         center = row.centers[sphere].astype(float)
         plotter.camera.focal_point = center
-        plotter.camera.position = center + [0.0, 0.0, 1.0]
+        plotter.camera.position = center + [0.0, 0.0, graph.layer_gap / 2]
         plotter.camera.up = (0.0, 1.0, 0.0)
         plotter.reset_camera_clipping_range()
         plotter.render()

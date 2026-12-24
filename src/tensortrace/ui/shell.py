@@ -12,8 +12,8 @@ wraps it in a desktop-debugger layout:
   at the user's pace (spec section 6: the UI pulls, never the executor)
 
 Keyboard: **F10** step over, **F11** step into, **Shift+F11** next layer,
-**F8** next token, **F6** play/pause, **F5** continue, plus the WASD/EQ fly
-keys in the viewport.
+**F8** next token, **F6** play/pause, **F5** continue, **F7** interesting bits,
+plus the WASD/EQ fly keys in the viewport.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from tensortrace.exec import (
     BreakpointManager,
     CharTokenizer,
     ExecutionStepper,
+    FlowTracer,
     LlamaCppTokenizer,
 )
 from tensortrace.exec.events import ExecPoint, OpType, StepEvent
@@ -44,7 +45,7 @@ from tensortrace.edits import (
 )
 from tensortrace.analysis import InterventionLog
 from tensortrace.gguf import GGUFFile
-from tensortrace.scene import SceneGraph, SceneRenderer, SpherePicker
+from tensortrace.scene import VIEWS, SceneGraph, SceneRenderer, SpherePicker
 
 from .inspector import InspectorPanel, build_edit
 
@@ -52,9 +53,11 @@ try:
     from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QDockWidget, QHBoxLayout, QLabel, QLineEdit,
-        QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget,
+        QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QToolBar,
+        QVBoxLayout, QWidget,
     )
 
+    from .flow_panels import OperationBar, PredictionPanel
     from .token_strip import TokenStrip
     _QT_AVAILABLE = True
 except ImportError:  # pragma: no cover - Qt is optional at import time
@@ -87,6 +90,8 @@ class ExecutionController(QObject):
         super().__init__()
         self.stepper = ExecutionStepper(gguf, tokenizer, patch_table=patch_table,
                                         rule_engine=rule_engine)
+        self.tracer = FlowTracer(self.stepper)
+        self.trace_flow = True      # attach flow edges to events
         self.breakpoints = BreakpointManager()
         self.interrupt = threading.Event()
         self._matched: Breakpoint | None = None  # breakpoint the last event matched
@@ -142,6 +147,8 @@ class ExecutionController(QObject):
                 return ""
             whole = self.stepper.current_event
             self._matched = self.breakpoints.check(whole)
+            if self.trace_flow:
+                self.tracer.trace(whole)
             if events[0] is not whole:
                 self.event_ready.emit(whole)  # the full result, then its chunks
             for ev in events:
@@ -162,6 +169,8 @@ class ExecutionController(QObject):
             self.stream_finished.emit()
             return None
         self._matched = self.breakpoints.check(ev)
+        if self.trace_flow:
+            self.tracer.trace(ev)
         self.event_ready.emit(ev)
         return ev
 
@@ -216,11 +225,13 @@ class TensorTraceShell(QObject):
         self.viewport = QtInteractor(self._window)
         self.renderer = SceneRenderer(self.graph, plotter=self.viewport,
                                       off_screen=False)
-        self.renderer.enable_hud(self.gguf)
+        # the inspector dock already describes the selection
+        self.renderer.enable_hud(self.gguf, show_selection=False)
         self.renderer.enable_fly_controls()
         self.picker = SpherePicker(self.renderer, on_pick=self._on_pick)
         self.picker.enable()
         self._window.setCentralWidget(self.viewport)
+        self._build_view_bar()
 
         # -- edit layer (Part II): patch table + ledger ----------------------
         self.patch_table = PatchTable()
@@ -246,6 +257,11 @@ class TensorTraceShell(QObject):
         inspector_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable |
                                    QDockWidget.DockWidgetFeature.DockWidgetFloatable)
         self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, inspector_dock)
+
+        self.predictions = PredictionPanel()
+        predictions_dock = QDockWidget("Next token", self._window)
+        predictions_dock.setWidget(self.predictions.widget)
+        self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, predictions_dock)
 
         # -- control dock ---------------------------------------------------------
         controls = QWidget()
@@ -307,10 +323,19 @@ class TensorTraceShell(QObject):
         self.out_button.clicked.connect(self._step_out)
         self.continue_button.clicked.connect(self._continue)
         layout.addLayout(step_row)
+        self.operations = OperationBar(self.desc)
+        layout.addWidget(self.operations.widget)
         self.position_label = QLabel("enter a prompt to begin")
         self.position_label.setStyleSheet("font-family: monospace;")
         layout.addWidget(self.position_label)
+        controls_dock = QDockWidget("Controls", self._window)
+        controls_dock.setWidget(controls)
+        self._window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, controls_dock)
 
+        # -- tools dock, a tab behind the inspector -------------------------------
+        tools = QWidget()
+        layout = QVBoxLayout(tools)
+        layout.addWidget(QLabel("<b>Breakpoints</b>"))
         bp_row = QHBoxLayout()
         self.bp_layer = QLineEdit(); self.bp_layer.setPlaceholderText("layer")
         self.bp_tensor = QLineEdit(); self.bp_tensor.setPlaceholderText("tensor regex")
@@ -320,6 +345,8 @@ class TensorTraceShell(QObject):
         for widget in (self.bp_layer, self.bp_tensor, self.bp_token, self.bp_condition):
             widget.setMaximumWidth(190)
             bp_row.addWidget(widget)
+        layout.addLayout(bp_row)
+        bp_row = QHBoxLayout()
         add_bp = QPushButton("Add")
         add_bp.clicked.connect(self._add_breakpoint)
         bp_row.addWidget(add_bp)
@@ -327,12 +354,11 @@ class TensorTraceShell(QObject):
         clear_bp.clicked.connect(self._clear_breakpoints)
         bp_row.addWidget(clear_bp)
         layout.addLayout(bp_row)
-
         self.bp_list = QListWidget()
-        self.bp_list.setMaximumHeight(72)
         layout.addWidget(self.bp_list)
 
         # chain tray (Part II §13): mark -> apply -> replay -> diff
+        layout.addWidget(QLabel("<b>Edit chain</b>"))
         chain_row = QHBoxLayout()
         mark_button = QPushButton("Mark selection")
         mark_button.clicked.connect(self._mark_chain)
@@ -348,15 +374,14 @@ class TensorTraceShell(QObject):
         chain_row.addWidget(replay_button)
         layout.addLayout(chain_row)
         self.chain_list = QListWidget()
-        self.chain_list.setMaximumHeight(56)
         layout.addWidget(self.chain_list)
 
         # conditional tamp rules (Part II §14)
+        layout.addWidget(QLabel("<b>Conditional rules</b>"))
         rule_row = QHBoxLayout()
         self.rule_condition = QLineEdit()
         self.rule_condition.setPlaceholderText(
             'condition, e.g. point.op.name == "ATTN_SCORES"')
-        self.rule_condition.setMaximumWidth(260)
         self.rule_op = QComboBox()
         for op in EditOp:
             self.rule_op.addItem(op.name.title(), op)
@@ -367,16 +392,17 @@ class TensorTraceShell(QObject):
         self.rule_lifetime = LifetimeSelector(default=Lifetime.TOKEN)
         add_rule = QPushButton("Add rule")
         add_rule.clicked.connect(self._add_rule)
-        for widget in (self.rule_condition, self.rule_op, self.rule_value,
+        layout.addWidget(self.rule_condition)
+        for widget in (self.rule_op, self.rule_value,
                        self.rule_lifetime.widget):
             rule_row.addWidget(widget)
         rule_row.addWidget(add_rule)
         layout.addLayout(rule_row)
-
-
-        controls_dock = QDockWidget("Controls", self._window)
-        controls_dock.setWidget(controls)
-        self._window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, controls_dock)
+        tools_dock = QDockWidget("Breakpoints && edits", self._window)
+        tools_dock.setWidget(tools)
+        self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, tools_dock)
+        self._window.tabifyDockWidget(inspector_dock, tools_dock)
+        inspector_dock.raise_()
 
         # -- worker thread --------------------------------------------------------
         self.worker_thread = QThread()
@@ -394,6 +420,9 @@ class TensorTraceShell(QObject):
 
         self._window.setWindowTitle(f"TensorTrace — {self.gguf.name}")
         self._window.resize(1500, 950)
+        # start with the scene as large as the panels allow
+        self._window.resizeDocks([controls_dock], [1], Qt.Orientation.Vertical)
+        self._window.resizeDocks([inspector_dock], [430], Qt.Orientation.Horizontal)
         self._window.statusBar().showMessage(
             f"loaded {model_path} · {self.desc.n_layers} layers · "
             f"{self.desc.n_heads} heads ({self.desc.n_kv_heads} kv)")
@@ -407,7 +436,7 @@ class TensorTraceShell(QObject):
         self._long_run = False   # one of them may pass many operations
         self._playing = False
         self._last_step = 0.0
-        self._last_tensor = ""
+        self._last_event: StepEvent | None = None
         self._next_id: int | None = None  # greedy choice from the last logits
         self._play_timer = QTimer(self._window)
         self._play_timer.setSingleShot(True)
@@ -448,10 +477,97 @@ class TensorTraceShell(QObject):
         QShortcut(QKeySequence("Shift+F11"), self._window, activated=self._step_out)
         QShortcut(QKeySequence("F8"), self._window, activated=self._next_token)
         QShortcut(QKeySequence("F6"), self._window, activated=self._toggle_play)
+        QShortcut(QKeySequence("F7"), self._window, activated=self._show_interesting)
         QShortcut(QKeySequence("F5"), self._window, activated=self._continue)
         QShortcut(QKeySequence("Esc"), self._window, activated=self._focus_viewport)
         QShortcut(QKeySequence("Ctrl+Z"), self._window, activated=self._undo_edit)
         QShortcut(QKeySequence("Ctrl+Y"), self._window, activated=self._redo_edit)
+
+    def _build_view_bar(self) -> None:
+        """Toolbar with camera presets, highlights, and scene toggles."""
+        self._highlight_titles: list[str] = []
+        self._highlight_index = -1
+        self._followed_layer: int | None = None
+        bar = QToolBar("Views", self._window)
+        bar.setMovable(False)
+        self._window.addToolBar(bar)
+        bar.addWidget(QLabel(" View: "))
+        tips = {
+            "overview": "the whole model at an angle",
+            "front": "the whole model, straight on",
+            "side": "from the end: attention on one side, feed-forward on the other",
+            "layer": "only the current layer and the stream it reads",
+            "tokens": "the token strip under the first layer",
+            "output": "the last layers, where the prediction forms",
+        }
+        self.view_actions = {}
+        for name in VIEWS:
+            action = bar.addAction(name.title())
+            action.setToolTip(tips[name])
+            action.triggered.connect(lambda _=False, n=name: self._set_view(n))
+            self.view_actions[name] = action
+        bar.addSeparator()
+        self.follow_action = bar.addAction("Follow layer")
+        self.follow_action.setCheckable(True)
+        self.follow_action.setToolTip("keep the camera on the layer being computed")
+        self.follow_action.toggled.connect(self._toggle_follow)
+        self.flow_action = bar.addAction("Flow lines")
+        self.flow_action.setCheckable(True)
+        self.flow_action.setChecked(True)
+        self.flow_action.setToolTip(
+            "lines for the largest weight x input products: orange adds to its "
+            "target, blue subtracts, gray is carried from the layer below")
+        self.flow_action.toggled.connect(self._toggle_flow)
+        bar.addSeparator()
+        self.interesting_action = bar.addAction("★ Interesting bits (F7)")
+        self.interesting_action.setToolTip(
+            "go to the strongest attention, neurons and changes for this token; "
+            "press again for the next one")
+        self.interesting_action.triggered.connect(self._show_interesting)
+        self.highlight_label = QLabel()
+        bar.addWidget(self.highlight_label)
+
+    def _set_view(self, name: str) -> None:
+        self.follow_action.setChecked(False)
+        self.highlight_label.clear()
+        self.renderer.view(name)
+        self.renderer.update()
+
+    def _toggle_follow(self, on: bool) -> None:
+        self._followed_layer = None
+        if on:
+            self.highlight_label.clear()
+            self._follow()
+            self.renderer.update()
+
+    def _follow(self) -> None:
+        layer = self.graph.active_layer
+        if (self.follow_action.isChecked() and layer != self._followed_layer
+                and 0 <= layer < self.desc.n_layers):
+            self._followed_layer = layer
+            self.renderer.view("layer")
+
+    def _toggle_flow(self, on: bool) -> None:
+        self.renderer.show_flow = on
+        self.graph.flows_dirty = True
+        self.renderer.update()
+
+    def _show_interesting(self) -> None:
+        """Visit the current token's highlights, one per press."""
+        found = self.graph.highlights()
+        if not found:
+            self._status("nothing to show yet: run at least one layer first")
+            return
+        self._stop_play()
+        self.follow_action.setChecked(False)
+        titles = [h.title for h in found]
+        fresh = titles != self._highlight_titles
+        self._highlight_index = 0 if fresh else (self._highlight_index + 1) % len(found)
+        self._highlight_titles = titles
+        self.renderer.show_highlight(found[self._highlight_index])
+        self.renderer.update()
+        self.highlight_label.setText(
+            f"  {self._highlight_index + 1}/{len(found)}  {titles[self._highlight_index]}")
 
     def _focus_viewport(self) -> None:
         from tensortrace.scene.render import focus_qt_viewport
@@ -737,19 +853,23 @@ class TensorTraceShell(QObject):
         self.step_count = 0
         self.graph.reset()
         self.renderer.hud.reset()
+        self.predictions.clear()
+        self.operations.clear()
+        self._followed_layer = None
 
     def _on_event(self, ev: StepEvent) -> None:
         if not self._active:
             return  # left over from a run that was replaced
         self.step_count += 1
         self.last_point = ev.point
-        self._last_tensor = ev.tensor
+        self._last_event = ev
         self.graph.on_event(ev)
         self.renderer.hud.on_event(ev)
 
         position = ev.point.token_pos
         if ev.point.op == OpType.LOGITS and ev.values.size == self.desc.vocab_size:
             self._next_id = int(np.argmax(ev.values))
+            self.predictions.show_logits(ev.values, position, self.tokenizer.decode)
         if position == len(self.tokens) and self._next_id is not None:
             self.tokens.append(self._next_id, self.tokenizer.decode([self._next_id]),
                                generated=True)
@@ -759,12 +879,16 @@ class TensorTraceShell(QObject):
 
     def _redraw(self) -> None:
         """Draw the scene and the progress text for the latest event."""
+        if self._last_event is None:
+            return
         began = time.monotonic()
+        self._follow()
         self.renderer.update()
+        self.operations.show_event(self._last_event)
         point = self.last_point
         self.position_label.setText(
             f"token {point.token_pos + 1}/{len(self.tokens)} · "
-            f"layer {point.layer} · {point.op.name} · {self._last_tensor}")
+            f"layer {point.layer} · {point.op.name} · {self._last_event.tensor}")
         self._status(f"step {self.step_count} · [tok {point.token_pos}] "
                      f"layer={point.layer} op={point.op.name}")
         # Drawing holds the GIL, which stalls the worker: during long runs,
@@ -865,7 +989,9 @@ def run_fly(model_path: str, prompt: str = "", max_tokens: int = 0,
 
     tok = _make_fly_tokenizer(gguf, model_path, tokenizer)
     stepper = ExecutionStepper(gguf, tok)
+    tracer = FlowTracer(stepper)
     for ev in stepper.run(prompt, max_new_tokens=max_tokens):
+        tracer.trace(ev)
         graph.on_event(ev)
         renderer.hud.on_event(ev)
     renderer.update()
