@@ -874,7 +874,24 @@ Recordings tab can open.
 Prints where two recordings differ: predictions, layers, heads and neurons. Both must
 come from the same model. Section 5.10 has an example.
 
-### 5.17 Where the other commands are described
+### 5.17 Tools for scripts and LLM agents
+
+`tensortrace ask`, `tensortrace contrast`, `tensortrace patch` and `tensortrace eval` print
+JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
+them together.
+
+| Command | Does |
+|---|---|
+| `ask MODEL --prompt TEXT` | what the model says and its likeliest next tokens |
+| `contrast MODEL --a @a.txt --b @b.txt` | the layer, heads and neurons that separate two sets of prompts; `--out` saves the directions |
+| `patch new`, `add`, `undo`, `show`, `export` | make a small patch file and write a patched copy of the model |
+| `eval MODEL --patch FILE --tests FILE` | score a patch: what changed as wanted, and what stayed the same |
+
+Prompts can be given as text or as `@file` with one prompt per line. `ask`, `contrast` and
+`eval` take `--patch` to use a patched model and `--chat` to send prompts as chat messages.
+These patches are not the sidecar files of section 5.13, and the window cannot open them yet.
+
+### 5.18 Where the other commands are described
 
 `ui` 5.10, `fly` 5.8, `probe` and `ablate` 5.12, `script` 5.13. Every command prints its
 options with `--help`, for example `tensortrace probe --help`.
@@ -988,6 +1005,8 @@ This tool is **intentionally slow** ([README, section 6](README.md#6-performance
 - `inspect` / `describe`: instant (metadata only)
 - `dequant` (every tensor): several seconds
 - `step`, `parity`, `record`: one to a few seconds per token (367 operations)
+- `ask`, `contrast`, `eval`: 4 to 15 seconds, and about 4.4 GB of memory each, so run only one
+  or two at a time
 - the window: slower while playing, because each step is drawn
 
 On a machine with many cores, try `OPENBLAS_NUM_THREADS=4`; the matrices are small

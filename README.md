@@ -171,6 +171,9 @@ what separates two sets of prompts, removes it from the weights, and can save th
 | Layers & heads | what every layer, head and neuron mostly does |
 | Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
 
+Scripts and LLM agents can study, patch and score a model with four JSON commands: see
+[docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md).
+
 Most of this also works without a window, through the [command line](MANUAL.md#5-command-reference)
 and the [Python API](MANUAL.md#8-python-api).
 

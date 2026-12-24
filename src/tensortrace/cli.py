@@ -11,6 +11,8 @@ Current subcommands:
 ``tensortrace record MODEL.gguf --prompt TEXT --out FILE``  save a run's recording
 ``tensortrace compare A.ttrec B.ttrec``       what differs between two recordings
 
+``tensortrace ask, contrast, patch, eval``    JSON tools for scripts and LLM agents
+
 ``tensortrace --help`` lists the rest.
 """
 
@@ -27,7 +29,7 @@ import numpy as np
 import gguf.quants as gguf_quants
 from gguf.constants import GGMLQuantizationType as Q
 
-from tensortrace import __version__
+from tensortrace import __version__, tools
 from tensortrace.gguf import GGUFFile, dequant
 
 
@@ -183,6 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fly.add_argument("--max-per-row", type=int, default=512,
                        help="cap channel-row spheres")
 
+    tools.add_parsers(sub)
     return parser
 
 
@@ -687,6 +690,8 @@ def cmd_script(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command in tools.COMMANDS:
+        return tools.run(args)
     try:
         if args.command == "version":
             return cmd_version()

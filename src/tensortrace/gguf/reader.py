@@ -60,6 +60,37 @@ class TensorInfo:
         )
 
 
+class _QuickReader(GGUFReader):
+    """The same reader, without a memory-map view for every array element.
+
+    A vocabulary has hundreds of thousands of entries, which made opening a
+    small model take seconds.
+    """
+
+    def _get_field_parts(self, orig_offs: int, raw_type: int):
+        if GGUFValueType(raw_type) != GGUFValueType.ARRAY:
+            return super()._get_field_parts(orig_offs, raw_type)
+        kind = GGUFValueType(int(self._get(orig_offs, np.uint32)[0]))
+        count = int(self._get(orig_offs + 4, np.uint64)[0])
+        head = [self._get(orig_offs, np.uint32), self._get(orig_offs + 4, np.uint64)]
+        types = [GGUFValueType.ARRAY] + ([kind] if count else [])
+        at = orig_offs + 12
+        scalar = self.gguf_scalar_to_np.get(kind)
+        if scalar is not None:          # all elements are one part
+            values = self._get(at, scalar, count)
+            return 12 + int(values.nbytes), [*head, values], [2] if count else [], types
+        if kind != GGUFValueType.STRING:
+            return super()._get_field_parts(orig_offs, raw_type)
+        raw = self.data.view(np.ndarray)
+        order = "little" if int.from_bytes(head[1].tobytes(), "little") == count else "big"
+        parts = list(head)
+        for _ in range(count):
+            size = int.from_bytes(raw[at:at + 8].tobytes(), order)
+            parts += (raw[at:at + 8], raw[at + 8:at + 8 + size])
+            at += 8 + size
+        return at - orig_offs, parts, list(range(3, 3 + 2 * count, 2)), types
+
+
 def _field_value(field: ReaderField) -> Any:
     """Convert a gguf-py ``ReaderField`` into a plain Python value."""
     types = field.types
@@ -68,8 +99,7 @@ def _field_value(field: ReaderField) -> Any:
     if types[0] == GGUFValueType.ARRAY:
         if len(types) > 1 and types[1] == GGUFValueType.STRING:
             return [bytes(field.parts[i]).decode("utf-8", errors="replace") for i in field.data]
-        values = [field.parts[i][0] for i in field.data]
-        return np.array(values)
+        return np.array([value for i in field.data for value in field.parts[i]])
     return field.parts[field.data[0]][0].item()
 
 
@@ -83,7 +113,7 @@ class GGUFFile:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self._reader = GGUFReader(self.path, mode="r")
+        self._reader = _QuickReader(self.path, mode="r")
         self.tensor_infos: dict[str, TensorInfo] = {}
         for t in self._reader.tensors:
             # gguf-py leaves tensor dims in on-disk (ggml) order, which is the

@@ -1,0 +1,202 @@
+"""The JSON commands for scripts and agents, run as a user would."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+from gguf.gguf_reader import GGUFReader
+
+from tensortrace.analysis.evaluate import evaluate, load_tests
+from tensortrace.cli import main
+from tensortrace.edits import Patch, PatchTable, parse_part, part_name
+from tensortrace.edits.recipe import layer_ranges
+from tensortrace.edits.surgery import ChangeBlock, Surgery
+from tensortrace.exec import BatchRunner, CharTokenizer, ExecutionStepper, ModelDesc
+from tensortrace.gguf import GGUFFile
+
+
+@pytest.fixture()
+def tool(capsys, monkeypatch, tmp_path):
+    """Run a command; standard output must be one JSON object."""
+    monkeypatch.chdir(tmp_path)
+
+    def run(*args, fails=False):
+        capsys.readouterr()
+        if args[0] != "patch":
+            args = (*args, "--tokenizer", "char")
+        code = main([str(a) for a in args])
+        found = json.loads(capsys.readouterr().out)
+        assert code == (2 if fails else 0), found
+        assert ("error" in found) == fails
+        return found["error"] if fails else found
+    return run
+
+
+def test_quick_reader_reads_the_same_fields(llama_model_path) -> None:
+    plain = GGUFReader(llama_model_path)
+    with GGUFFile(llama_model_path) as gguf:
+        assert list(plain.fields) == list(gguf._reader.fields)
+        for name, item in plain.fields.items():
+            mine = gguf._reader.fields[name]
+            assert (mine.contents(), mine.types) == (item.contents(), item.types), name
+
+
+def test_quick_reader_arrays(tmp_path) -> None:
+    from gguf import GGUFEndian, GGUFWriter
+    for order in (GGUFEndian.LITTLE, GGUFEndian.BIG):
+        path = tmp_path / f"{order.name}.gguf"
+        writer = GGUFWriter(path, arch="llama", endianess=order)
+        writer.add_array("x.texts", ["a", "", "né"])
+        writer.add_array("x.numbers", [1, 2, 3])
+        writer.add_array("x.flags", [True, False])
+        writer.add_uint32("x.after", 7)
+        writer.add_tensor("t", np.arange(4, dtype=np.float32))
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        with GGUFFile(path) as gguf:
+            assert gguf.get("x.texts") == ["a", "", "né"]
+            assert gguf.get("x.numbers").tolist() == [1, 2, 3]
+            assert gguf.get("x.flags").tolist() == [True, False] and gguf.get("x.after") == 7
+
+
+def test_parts_and_layers(llama_model_path) -> None:
+    with GGUFFile(llama_model_path) as gguf:
+        model = ModelDesc.from_gguf(gguf)
+    assert parse_part("l1.h2", model) == ("head", 1, 2)
+    assert part_name(*parse_part("L0.N47", model)) == "L0.N47"
+    for wrong, hint in (("L9.H0", "use 0-"), ("L0.H4", "use 0-3"), ("L0.N48", "use 0-47"),
+                        ("neuron 5", "L18.N2549")):
+        with pytest.raises(ValueError, match=hint):
+            parse_part(wrong, model)
+    assert layer_ranges([5, 0, 1, 2]) == "0-2,5"
+
+
+def test_block_changes_show_in_any_slice() -> None:
+    weights = np.arange(48, dtype=np.float32).reshape(6, 8)
+    wanted = weights.copy()
+    wanted[2:4, 1:5] = -1
+    wanted[3, 2:3] += 10
+    table = PatchTable()
+    table.add_surgery(Surgery("x", (
+        ChangeBlock("w", (slice(2, 4), slice(1, 5)), "set", -1.0),
+        ChangeBlock("w", (slice(3, 4), slice(2, 3)), "add", 10.0))))
+    for index in ((slice(None), slice(None)), (slice(3, 6), slice(None)),
+                  (slice(None), slice(2, 3)), (slice(0, 2), slice(0, 8))):
+        np.testing.assert_array_equal(table.apply("w", weights[index], index), wanted[index])
+    assert weights[2, 1] == 17
+
+
+def test_the_whole_loop(tool, llama_model_path, tmp_path) -> None:
+    model = llama_model_path
+    plain = tool("ask", model, "--prompt", "abc", "--prompt", "ba", "--tokens", 3, "--top", 2)
+    assert [r["prompt"] for r in plain["results"]] == ["abc", "ba"]
+    assert all(len(r["next"]) == 2 for r in plain["results"])
+    with GGUFFile(model) as gguf:
+        stepper = ExecutionStepper(gguf, CharTokenizer(64))
+        scores = [ev.values for ev in stepper.run("abc") if ev.point.op.name == "LOGITS"][-1]
+        best = CharTokenizer(64).decode([int(np.argmax(scores))])
+    assert plain["results"][0]["next"][0]["token"] == best
+
+    (tmp_path / "a.txt").write_text("ab\nabc\n\nabd\n")
+    found = tool("contrast", model, "--a", "@a.txt", "--b", "xy", "--b", "xyz", "--b", "xyw",
+                 "--out", "d.npz", "--top", 3)
+    assert len(found["parts"]) == 3 and found["saved"] == "d.npz" and "warning" in found
+    assert len(found["separation_by_layer"]) == len(found["held_out_by_layer"])
+
+    assert tool("patch", "new", model, "p.json")["operations"] == []
+    assert "--force" in tool("patch", "new", model, "p.json", fails=True)
+    part = found["parts"][0]["part"]
+    tool("patch", "add", "p.json", "--scale", part, "L0.H1", "--factor", 0.5)
+    tool("patch", "add", "p.json", "--direction", "d.npz", "--layers", "0-1", "--strength", 2)
+    shown = tool("patch", "add", "p.json", "--weights", "blk.0.attn_norm.weight",
+                 "--index", "2:4", "--how", "scale", "--value", 3)
+    assert len(shown["operations"]) == 3 and part in shown["operations"][0]
+    assert tool("patch", "show", "p.json") == shown
+    patched = tool("ask", model, "--prompt", "abc", "--patch", "p.json", "--tokens", 0)
+    assert patched["results"][0]["next"] != plain["results"][0]["next"]
+
+    # a copy of the model with the patch written into it answers the same
+    written = tool("patch", "export", "p.json", "new.gguf")
+    assert written["tensors_changed"] >= 3 and written["rounding_error"] < 1e-6
+    exported = tool("ask", "new.gguf", "--prompt", "abc", "--tokens", 0)
+    for one, two in zip(exported["results"][0]["next"], patched["results"][0]["next"]):
+        assert one["token"] == two["token"] and one["p"] == pytest.approx(two["p"], abs=2e-4)
+    assert "exists" in tool("patch", "export", "p.json", "new.gguf", fails=True)
+    assert "original" in tool("patch", "export", "p.json", model, "--force", fails=True)
+    assert "another model" in tool("ask", "new.gguf", "--prompt", "a", "--patch", "p.json",
+                                   fails=True)
+
+    assert len(tool("patch", "undo", "p.json")["operations"]) == 2
+
+
+def test_scoring(tool, llama_model_path, tmp_path) -> None:
+    model = llama_model_path
+    first = tool("ask", model, "--prompt", "abc", "--tokens", 1)["results"][0]["text"]
+    lines = [{"prompt": "abc", "avoid": first}, {"prompt": "ab", "kind": "keep"},
+             {"prompt": "ab", "kind": "keep", "next": "c"}]
+    (tmp_path / "t.jsonl").write_text("\n".join(map(json.dumps, lines)))
+    tool("patch", "new", model, "p.json")
+    same = tool("eval", model, "--tests", "t.jsonl", "--tokens", 1, "--patch", "p.json", "--all")
+    assert same["change"]["passed"] == 0 and same["score"] == same["score_before"] == 0
+    assert same["keep"]["worst_shift_bits"] == 0 and same["tests"][1]["passed"]
+    assert "probability" in same["tests"][2]["why"]
+    # the last norm's sign flips every score, so nothing stays the same
+    tool("patch", "add", "p.json", "--weights", "output_norm.weight", "--how", "scale",
+         "--value", -1)
+    flipped = tool("eval", model, "--tests", "t.jsonl", "--tokens", 1, "--patch", "p.json")
+    assert flipped["change"]["passed"] == 1 and flipped["keep"]["passed"] == 0
+    assert flipped["failed"][0]["why"] == "the next token changed"
+    assert "tests" not in flipped
+
+
+def test_probability_of_what_comes_next(llama_model_path, tmp_path) -> None:
+    (tmp_path / "t.json").write_text('[{"prompt": "ab ", "next": "cd"}, {"prompt": "a", "avoid": "?"}]')
+    tests = load_tests(tmp_path / "t.json")
+    tokenizer = CharTokenizer(64)
+    with GGUFFile(llama_model_path) as gguf:
+        results = evaluate(gguf, tokenizer, tests, None, 1)
+        wanted = 1.0
+        for text, then in (("ab ", "c"), ("ab c", "d")):
+            scores = BatchRunner(gguf, tokenizer).begin([tokenizer.encode(text)])[0]
+            chances = np.exp(scores - scores.max())
+            wanted *= chances[tokenizer.encode(then)[0]] / chances.sum()
+    assert results[0].probability == pytest.approx(float(wanted), rel=1e-3)
+    assert results[1].probability is None
+
+
+@pytest.mark.parametrize("line, hint", [
+    ('{"prompt": "a"}', "needs expect"), ('{"prompt": "a", "kind": "x"}', "change or keep"),
+    ('{"promt": "a"}', "prompt"), ('{"prompt": "a", "expects": "b"}', "unknown field"),
+    ("nope", "JSON"), ("", "no tests"), ('{"prompt": "a", "expect": 3}', "a text or a list")])
+def test_bad_test_files_say_what_is_wrong(tmp_path, line, hint) -> None:
+    (tmp_path / "t.jsonl").write_text(line)
+    with pytest.raises(ValueError, match=hint):
+        load_tests(tmp_path / "t.jsonl")
+
+
+def test_mistakes_get_json_errors(tool, llama_model_path, llama_moe_model_path, tmp_path) -> None:
+    model = llama_model_path
+    tool("patch", "new", model, "p.json")
+    for args, hint in (
+            (("--weights", "nope", "--value", 1), "inspect"),
+            (("--weights", "output_norm.weight"), "--value"),
+            (("--weights", "output_norm.weight", "--index", 9999, "--value", 1), "use 0-"),
+            (("--scale", "L0.H1", "--factor", "nan"), "finite"),
+            (("--direction", "p.json"), "contrast")):
+        assert hint in tool("patch", "add", "p.json", *args, fails=True)
+    assert tool("patch", "show", "p.json")["operations"] == []      # nothing half done
+    assert "not a TensorTrace patch" in tool("ask", model, "--prompt", "a", "--patch",
+                                             "t.txt" if (tmp_path / "t.txt").write_text("x")
+                                             else "", fails=True)
+    assert "mixture-of-experts" in tool("ask", llama_moe_model_path, "--prompt", "a", fails=True)
+    tool("ask", "missing.gguf", "--prompt", "a", fails=True)
+    data = Patch.load("p.json")
+    data.model_file = "gone.gguf"
+    data.save("p.json")
+    assert "--model" in tool("patch", "add", "p.json", "--scale", "L0.H1", fails=True)
+    tool("patch", "add", "p.json", "--scale", "L0.H1", "--model", model)
+    tool("patch", "add", "p.json", "--scale", "L0.H2")               # remembered

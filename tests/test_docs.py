@@ -12,7 +12,7 @@ from tensortrace.cli import build_parser
 ROOT = Path(__file__).parent.parent
 GUIDE = ROOT / "docs" / "ONBOARDING.md"
 DIAGRAMS = sorted((ROOT / "docs" / "diagrams").glob("*.mmd"))
-PAGES = [*sorted(ROOT.glob("*.md")), GUIDE]
+PAGES = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md"))]
 COMMANDS = next(a for a in build_parser()._actions
                 if isinstance(a, argparse._SubParsersAction)).choices
 

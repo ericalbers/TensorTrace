@@ -104,7 +104,8 @@ inside the function, to avoid a circular import.
 | a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/surgeon.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
-| the command line | `cli.py` |
+| the command line | `cli.py`; the JSON commands for agents are in `tools.py` |
+| patch files and their scores | `edits/recipe.py`, `analysis/evaluate.py` |
 
 ## 4. One token through the model
 

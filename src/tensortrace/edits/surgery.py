@@ -60,9 +60,36 @@ class ScaleColumns:
 
 
 @dataclass(frozen=True, eq=False)
+class ChangeBlock:
+    """One value set on, added to or multiplied into a block of a tensor."""
+
+    tensor: str
+    block: tuple[slice, ...]      # with both ends given, one per dimension
+    how: str                      # "set" | "add" | "scale"
+    value: float
+
+    def apply(self, values: np.ndarray, index: tuple[slice, ...]) -> np.ndarray:
+        window = []
+        for mine, asked, size in zip(self.block, index, values.shape):
+            first = asked.start or 0
+            lo, hi = max(mine.start - first, 0), min(mine.stop - first, size)
+            if lo >= hi:
+                return values
+            window.append(slice(lo, hi))
+        values, at, value = values.copy(), tuple(window), np.float32(self.value)
+        if self.how == "set":
+            values[at] = value
+        elif self.how == "add":
+            values[at] += value
+        else:
+            values[at] *= value
+        return values
+
+
+@dataclass(frozen=True, eq=False)
 class Surgery:
     label: str
-    changes: tuple[LowRank | ScaleColumns, ...]
+    changes: tuple[LowRank | ScaleColumns | ChangeBlock, ...]
 
     @property
     def tensors(self) -> set[str]:
