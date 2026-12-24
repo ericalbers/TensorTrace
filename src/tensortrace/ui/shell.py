@@ -69,6 +69,7 @@ try:
 
     from .flow_panels import OperationBar, PredictionPanel
     from .latent_space import LatentSpace
+    from .layer_roles import LayerRoles
     from .recordings import ChainPanel, RecordingsPanel, Timeline
     from .surgeon import SurgeonDesk
     from .token_strip import TokenStrip, chip_text
@@ -489,6 +490,7 @@ class TensorTraceShell(QObject):
         self.vectors.words = self._word_directions
         self.surgeon = SurgeonDesk(self)
         self.latent = LatentSpace(self)
+        self.roles = LayerRoles(self)
         for title, view, tip in (
                 ("Vectors", self.vectors, "each token's hidden state as a vector"),
                 ("Words by layer", self.words, "what each layer would predict"),
@@ -498,6 +500,9 @@ class TensorTraceShell(QObject):
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.latent.widget, "Latent space"),
             "lists of words as vectors: which are close, and how they group")
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.roles.widget, "Layers && heads"),
+            "what every layer, head and neuron mostly does")
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.surgeon.panel.widget, "Tensor Surgeon"),
             "compare two sets of prompts and edit the weights behind the difference")
@@ -752,6 +757,8 @@ class TensorTraceShell(QObject):
             self._focus_viewport()
         elif self.tabs.currentWidget() is self.latent.widget:
             self.latent.opened()
+        elif self.tabs.currentWidget() is self.roles.widget:
+            self.roles.opened()
         else:
             self._sync_views()
 
@@ -846,6 +853,8 @@ class TensorTraceShell(QObject):
             self.surgeon.say(text)
         elif self.tabs.currentWidget() is self.latent.widget:
             self.latent.say(f"{self._job_title}: {text}")
+        elif self.tabs.currentWidget() is self.roles.widget:
+            self.roles.say(f"{self._job_title}: {text}")
 
     def _on_job_done(self, result, error: str) -> None:
         done, self._job_done = self._job_done, None
@@ -854,6 +863,7 @@ class TensorTraceShell(QObject):
         done(result, error)
         self.surgeon.sync()
         self.latent.sync()
+        self.roles.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:

@@ -485,8 +485,9 @@ def tab(name):
 def job():
     wait(lambda: not shell.job_running, "job did not end")
 
-assert [shell.tabs.tabText(i) for i in range(6)] == [
-    "Model", "Vectors", "Words by layer", "Attention", "Latent space", "Tensor Surgeon"]
+assert [shell.tabs.tabText(i) for i in range(7)] == [
+    "Model", "Vectors", "Words by layer", "Attention", "Latent space",
+    "Layers && heads", "Tensor Surgeon"]
 for name in ("Vectors", "Words by layer", "Attention", "Model"):
     tab(name)                                   # nothing has run yet
 shell.generate_spin.setValue(0)
@@ -573,6 +574,38 @@ assert space._points.shape == (8, 3)
 space.dragged(QPointF(9, 9)); space.zoomed(120); space.canvas.grab()
 space.words.setPlainText(" , "); click(space.show_button)
 assert "empty" in space.message.text() and not shell.job_running
+
+# layers & heads: measured on opening; layers, heads, kinds of words
+tab("Layers && heads")
+roles = shell.roles
+def measured():
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop, timer, end = QEventLoop(), QTimer(), time.monotonic() + 20
+    timer.timeout.connect(lambda: loop.quit() if not shell.job_running
+                          or time.monotonic() > end else None)
+    timer.start(5); loop.exec(); timer.stop()
+    assert not shell.job_running and roles.found is not None, roles.message.text()
+measured()
+roles.canvas.grab()
+assert roles.group.count() == 13 and "whole model" in roles.text.text()
+roles.clicked(roles._heads[1, 2].center())
+assert (roles.layer, roles.head) == (1, 2) and "Layer 1 head 2" in roles.text.text()
+assert "layer 1 head 2" in roles.describe(roles._heads[1, 2].center())
+roles.group.setCurrentIndex(roles.group.findData("animals")); roles.canvas.grab()
+assert "animals" in roles.describe(roles._heads[1, 2].center())
+click(roles.fly_button)
+assert shell.tabs.currentWidget() is shell.viewport
+assert (shell.inspector.current_hit.layer, shell.inspector.current_hit.index[0]) == (1, 2)
+tab("Layers && heads")
+assert not shell.job_running                    # not measured again
+roles.clicked(roles._rows[0].topLeft() + QPointF(5, 1))
+assert (roles.layer, roles.head) == (0, None) and "Layer 0" in roles.text.text()
+from tensortrace.analysis.roles import NeuronRole
+roles.found.neurons.insert(0, NeuronRole(1, 3, "animals", 1.0, ["dog"]))
+roles.choose(None)
+roles._clicked(roles.list.item(0))
+assert (shell.inspector.current_hit.layer, shell.inspector.current_hit.index[0]) == (1, 3)
+tab("Latent space")
 
 # a word lit up in the 3-D scene, from the tab or the box above the scene
 light, graph = shell.word_light, shell.graph

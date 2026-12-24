@@ -101,8 +101,9 @@ inside the function, to avoid a circular import.
 | where spheres and arcs go | `scene/scene_graph.py`; drawing them is `scene/render.py` |
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
 | the window, buttons and threads | `ui/shell.py` |
-| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/surgeon.py` |
+| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/surgeon.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
+| what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
 | the command line | `cli.py` |
 
 ## 4. One token through the model
@@ -766,7 +767,7 @@ flowchart TD
 Source: [11-tensor-surgeon.mmd](diagrams/11-tensor-surgeon.mmd)
 
 The Latent space tab uses the same `BatchRunner` to read many words at once
-(`analysis/words.py`).
+(`analysis/words.py`), and so does the Layers & heads tab (`analysis/roles.py`).
 
 ## 9. Where to make common changes
 
@@ -820,7 +821,7 @@ ruff check .
 - **Replay & diff blocks the window.** It runs two branches on the main thread
   (`_on_checkpoint` in `ui/shell.py`).
 - **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the
-  Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
+  Layers & heads tab too, the Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.
 

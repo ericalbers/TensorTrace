@@ -168,6 +168,7 @@ what separates two sets of prompts, removes it from the weights, and can save th
 | Words by layer | what the model would predict if it stopped at each layer |
 | Attention | every head's attention map |
 | Latent space | how a list of words is grouped, and how close two words are |
+| Layers & heads | what every layer, head and neuron mostly does |
 | Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
 
 Most of this also works without a window, through the [command line](MANUAL.md#5-command-reference)

@@ -68,6 +68,10 @@ class BatchRunner:
     token of every prompt, its neurons ``(prompts, neurons)``, head outputs
     ``(prompts, heads, head_dim)`` and the stream leaving the layer.
 
+    ``on_pass(layer, attention, stream)`` receives every new token instead:
+    each prompt's attention ``(heads, new tokens, tokens so far)`` and the
+    stream leaving the layer, the prompts' tokens one after another.
+
     ``keep_weights`` makes further passes much faster (:class:`KeepingStepper`).
     """
 
@@ -84,7 +88,7 @@ class BatchRunner:
         self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
 
     def begin(self, prompts: list[list[int]], on_layer=None,
-              scores: bool = True) -> np.ndarray | None:
+              scores: bool = True, on_pass=None) -> np.ndarray | None:
         """Run whole prompts (token ids); returns each one's next-token scores.
 
         ``scores=False`` skips working those out, for callers of ``on_layer``.
@@ -93,10 +97,10 @@ class BatchRunner:
             raise ValueError("every prompt needs at least one token")
         self.lengths = [0] * len(prompts)
         self._cache = [{} for _ in prompts]
-        return self.extend(list(range(len(prompts))), prompts, on_layer, scores)
+        return self.extend(list(range(len(prompts))), prompts, on_layer, scores, on_pass)
 
     def extend(self, which: list[int], new: list[list[int]], on_layer=None,
-               scores: bool = True) -> np.ndarray | None:
+               scores: bool = True, on_pass=None) -> np.ndarray | None:
         """Append ``new[i]`` to prompt ``which[i]``; returns their next-token scores."""
         read, model, project = self.stepper.read, self.model, self._project
         for p, ids in zip(which, new):
@@ -128,6 +132,7 @@ class BatchRunner:
             q = ops.rope_apply(q, positions, cos, sin, style=style)
             k = ops.rope_apply(k, positions, cos, sin, style=style)
             mixed = np.empty((len(x), model.n_heads, head_dim), dtype=np.float32)
+            attention = []
             for p, span in zip(which, spans):
                 keys, values = k[:, span], v[:, span]
                 if roles.index in self._cache[p]:
@@ -141,7 +146,10 @@ class BatchRunner:
                 queries, seen = match.shape[1:]
                 future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
                 match[:, future] = -np.inf
-                mixed[span] = (ops.softmax(match) @ values).transpose(1, 0, 2)
+                weights = ops.softmax(match)
+                mixed[span] = (weights @ values).transpose(1, 0, 2)
+                if on_pass is not None:
+                    attention.append(weights)
             x = x + project(roles.attn_o, mixed.reshape(len(x), -1))
 
             h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
@@ -151,13 +159,20 @@ class BatchRunner:
             x = x + project(roles.ffn_down, neurons)
             if on_layer is not None:
                 on_layer(roles.index, neurons[last], mixed[last], x[last])
+            if on_pass is not None:
+                on_pass(roles.index, attention, x)
 
         for p, ids in zip(which, new):
             self.lengths[p] += len(ids)
         if not scores:
             return None
-        h = ops.rms_norm(x[last], read(model.output_norm), model.norm_eps, axis=-1)
-        return project(model.output or model.token_embd, h, self.stepper.logits_chunk)
+        return self.next_scores(x[last])
+
+    def next_scores(self, streams: np.ndarray) -> np.ndarray:
+        """Next-token scores if the model ended with these streams, one per row."""
+        model = self.model
+        h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
+        return self._project(model.output or model.token_embd, h, self.stepper.logits_chunk)
 
     def _project(self, tensor: str, x: np.ndarray, chunk: int = 0) -> np.ndarray:
         rows = self.stepper.gguf.tensor_infos[tensor].shape[0]

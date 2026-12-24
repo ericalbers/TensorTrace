@@ -602,6 +602,7 @@ runs and on recordings. Clicking in one goes to that token and layer in all of t
   enlarge it.
 - **Latent space** — a list of words as vectors, described below. It does not follow
   the timeline.
+- **Layers & heads** — what every layer, head and neuron mostly does, described below.
 - **Tensor Surgeon** — section 5.14.
 
 #### Latent space: how close are two words?
@@ -660,6 +661,37 @@ The word is read and compared with the average starter word as in the Latent spa
 capitals matter: *Plant* and *plant* differ. The vector is spread over many neurons, and one
 neuron serves many words, so this shows what takes part, not a single "plant neuron". To
 test one, zero it and see what changes. Mixture-of-experts models are not supported here.
+
+#### Layers & heads: what does each part do?
+
+In an image network, early layers find edges and later ones wheels and whole cars. This tab
+measures how far a language model is like that. It runs about 150 sample words in 12 groups
+and some short texts when you first open it, and does not depend on your prompt. Layers run from bottom to
+top, as in the 3-D scene.
+
+- **first letter / kind of word / next word** — how often each can be told from what leaves
+  the layer. The thin line is what guessing would reach. *Next word* is how often the
+  model's final choice already leads.
+- **heads** — what each one looks at: the token before, an earlier copy of the token, what
+  followed that copy (an "induction head", which continues patterns), or itself. Many rest
+  on the first token, which means they have nothing to do on ordinary text.
+- **neurons** — how many respond to one group of words more than to the others.
+
+Click a layer or head for its numbers and neurons, and a neuron to fly to it. **Find** picks
+one kind of word, such as *animals*, and shows which heads and neurons tell it apart.
+
+How far to trust it:
+
+- A neuron is listed only if chance would hardly ever produce it: about one false find in
+  ten runs, over all neurons and groups. It may still respond to other things, as
+  only the sample words are tested.
+- A head that tells animals apart may just pass on what earlier layers worked out.
+- Countries are the only words with a capital, so they must also stand out from the other
+  words written with one.
+- The groups are the sample list's. A model can hold many concepts that are not on it.
+
+After a Tensor Surgeon edit, press **Measure again**. Mixture-of-experts models are not
+supported here.
 
 ### 5.11 Editing weights and activations (Part II)
 
