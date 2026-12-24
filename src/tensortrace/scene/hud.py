@@ -213,7 +213,7 @@ class Hud:
         # -- controls hint (bottom-left) -----------------------------------
         self._add_row("controls", left, -1,
                       "W A S D move · E up / Q down · Shift fast · - / + speed · "
-                      "left-drag look · click a sphere to inspect", color=DIM_FG)
+                      "left-drag rotate · click a sphere to inspect", color=DIM_FG)
 
         # -- stats (bottom-right, above the hint) --------------------------
         right = self._right(36)

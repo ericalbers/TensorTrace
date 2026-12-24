@@ -233,6 +233,22 @@ shell._undo_edit()
 shell.view_actions["overview"].trigger()
 assert shell.graph.focus is None
 
+# the real mouse: a drag keeps the selection and turns the camera; a click on
+# empty space clears it
+from PySide6.QtCore import QPoint
+def corner(x, y):
+    return QPoint(x, shell.viewport.height() - y)
+selected = shell.graph.selected
+before = shell.renderer.fly_controls.camera_pose()
+QTest.mousePress(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(4, 4))
+QTest.mouseMove(shell.viewport, corner(60, 30))
+QTest.mouseRelease(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(60, 30))
+assert shell.graph.selected == selected is not None
+assert abs(shell.renderer.fly_controls.camera_pose() - before).max() > 0.1
+shell.view_actions["overview"].trigger()
+QTest.mouseClick(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(4, 4))
+assert shell.graph.selected is None and shell.inspector.current_hit is None
+
 # a chip runs forward to its token; an earlier one does nothing
 click(shell.tokens._chips[3]); settle()
 assert shell.tokens.current == 3

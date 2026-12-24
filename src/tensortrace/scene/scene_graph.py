@@ -451,6 +451,10 @@ class SceneGraph:
         self.selected = (kind, layer, index)
         self._hold_channels()
 
+    def deselect(self) -> None:
+        self.selected = None
+        self._hold_channels()
+
     def hit_of(self, kind: RowKind, layer: int, index: int) -> SphereHit | None:
         """The object's current state, by channel, head, neuron or token number."""
         row = self.rows.get((kind, layer))

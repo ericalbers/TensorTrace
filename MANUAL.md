@@ -380,7 +380,7 @@ Fly controls (first-person, like a game):
 | **E / Q** | move up / down the layer stack (world z) |
 | **Shift** | 3x speed while held |
 | **-** / **+** (or **=**) | halve / double the fly speed |
-| Mouse left-drag | look around (PyVista's trackball rotation) |
+| Mouse left-drag | rotate around the selected sphere, or the middle of the layer stack when nothing is selected (in a single-layer view, the middle of that layer) |
 | Mouse right-drag / wheel | zoom |
 
 Motion runs on a 33 ms timer, so holding a key flies smoothly and
@@ -425,6 +425,10 @@ from tensortrace.scene import SpherePicker
 picker = SpherePicker(renderer)    # on_pick defaults to the HUD selection panel
 picker.enable()
 ```
+
+A click selects a sphere only if it lands on one (within 3 pixels, for spheres
+too small to hit). A click on empty space clears the selection, and dragging
+never changes it.
 
 When you click a sphere, the selection panel shows the tensor name, its
 quantization type and block layout, its shape, the source index, and the

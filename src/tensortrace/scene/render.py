@@ -17,6 +17,7 @@ import numpy as np
 
 from tensortrace.exec.trace import ATTENDS
 
+from .picking import MouseControls, orbit
 from .scene_graph import RowKind, SceneGraph, SphereRow
 
 #: Ball shading for sphere sprites: discard outside the disc, darken the rim.
@@ -190,7 +191,7 @@ class FlyControls:
     - **E / Q** — move up / down the layer stack (world z)
     - **Shift** — 3x speed while held
     - **-** / **+** (or **=**) — halve / double the fly speed
-    - Mouse — left-drag to look around (PyVista's default trackball)
+    - Mouse — left-drag to orbit (see :class:`~.picking.MouseControls`)
 
     Motion is applied by a 33 ms timer, so holding a key flies smoothly and
     frame-rate independently. In a Qt window, keys come from an application
@@ -406,9 +407,6 @@ class SceneRenderer:
         self.plotter.set_background(background)
 
         self._meshes: dict[tuple[RowKind, int], object] = {}
-        self._actor_rows: dict[int, tuple[RowKind, int]] = {}
-        # Keeps the Python actor wrappers alive: _actor_rows is keyed by id(),
-        # and VTK hands the picker a new wrapper once the old one is collected.
         self._row_actors: dict[tuple[RowKind, int], object] = {}
         self._shown_layer: int | None = None   # None shows the whole model
         self.show_flow = True
@@ -437,6 +435,7 @@ class SceneRenderer:
         self._tint_meshes: dict[int, object] = {}
         self.hud = None
         self.fly_controls: FlyControls | None = None
+        self.mouse: MouseControls | None = None
 
         self._set_camera()
 
@@ -461,7 +460,6 @@ class SceneRenderer:
         mesh, actor = self._add_balls(row.centers)
         self._meshes[(kind, layer)] = mesh
         self._row_actors[(kind, layer)] = actor
-        self._actor_rows[id(actor)] = (kind, layer)
 
     def _ensure_ghost_mesh(self, key: tuple[RowKind, int], row: SphereRow) -> object:
         mesh = self._ghost_meshes.get(key)
@@ -619,6 +617,34 @@ class SceneRenderer:
             font_size=15, text_color="#ffd24a", shape_color="black", shape_opacity=0.7,
             show_points=False, always_visible=True, pickable=False,
             reset_camera=False, render=False)
+
+    def visible_rows(self) -> list[tuple[RowKind, int]]:
+        return [key for key, actor in self._row_actors.items() if actor.GetVisibility()]
+
+    def pivot(self) -> np.ndarray:
+        """What dragging turns the camera around.
+
+        The selected sphere if it is on show; otherwise the middle of the
+        layer stack, or of the one layer that is on show.
+        """
+        graph = self.graph
+        if graph.selected is not None:
+            kind, layer, index = graph.selected
+            if self._row_actors[(kind, layer)].GetVisibility():
+                row = graph.rows[(kind, layer)]
+                return row.centers[graph.sphere_of(row, index)].astype(np.float64)
+        layers = ((0, graph.model.n_layers - 1) if self._shown_layer is None
+                  else (self._shown_layer,))
+        return np.vstack([graph.layer_corners(n) for n in layers]).mean(
+            axis=0, dtype=np.float64)
+
+    def orbit(self, turn: float, tilt: float) -> None:
+        """Turn the camera around :meth:`pivot`, in degrees, and redraw."""
+        cam = self.plotter.camera
+        cam.position, cam.focal_point, cam.up = orbit(
+            np.array([cam.position, cam.focal_point, cam.up]), self.pivot(), turn, tilt)
+        self.plotter.reset_camera_clipping_range()
+        self.plotter.render()
 
     def focus(self, hit, trace) -> None:
         """Center one object with everything that flows in and out of it.
@@ -792,12 +818,19 @@ class SceneRenderer:
     def enable_fly_controls(self, speed: float | None = None) -> "FlyControls":
         """Enable game-style WASD/EQ camera flight (see :class:`FlyControls`)."""
         self.fly_controls = FlyControls(self, speed=speed)
+        self.enable_mouse()
         if self.hud is None:  # the HUD already shows the controls hint
             self.plotter.add_text(
                 "W A S D move · E up / Q down · Shift fast · - / + speed · "
-                "left-drag to look around",
+                "left-drag to rotate",
                 position="lower_left", font_size=10, color="lightgray")
         return self.fly_controls
+
+    def enable_mouse(self) -> MouseControls:
+        """Left-drag to orbit, click to select (see :class:`MouseControls`)."""
+        if self.mouse is None:
+            self.mouse = MouseControls(self)
+        return self.mouse
 
     def enable_hud(self, gguf=None, show_selection: bool = True) -> "Hud":
         """Attach the heads-up display (state, stats, selection panels)."""

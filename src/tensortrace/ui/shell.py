@@ -902,8 +902,15 @@ class TensorTraceShell(QObject):
     # ------------------------------------------------------------ events
 
     def _on_pick(self, hit) -> None:
-        self.graph.select(hit.kind, hit.layer, hit.index[0])
-        self.inspector.show_hit(hit)
+        """A sphere was clicked, or empty space (``None``)."""
+        if hit is None:
+            if self.graph.selected is None:
+                return
+            self.graph.deselect()
+            self.inspector.clear()
+        else:
+            self.graph.select(hit.kind, hit.layer, hit.index[0])
+            self.inspector.show_hit(hit)
         self.renderer.update()
 
     def _on_run_started(self, run_id: int) -> None:
