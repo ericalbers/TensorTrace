@@ -53,22 +53,24 @@ from tensortrace.edits.surgery import PREFIX
 from tensortrace.analysis import InterventionLog, RecordingDiff, layer_diff, path
 from tensortrace.exec import Stopped, read_as_words
 from tensortrace.gguf import GGUFFile
-from tensortrace.scene import VIEWS, RowKind, SceneGraph, SceneRenderer, SpherePicker
+from tensortrace.scene import (
+    VIEWS, Arc, RowKind, SceneGraph, SceneRenderer, SpherePicker, head_color,
+)
 
-from .inspector import InspectorPanel, build_edit
+from .inspector import InspectorPanel, arc_sections, build_edit
 
 try:
     from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
         QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QTabWidget, QToolBar,
-        QVBoxLayout, QWidget,
+        QToolButton, QVBoxLayout, QWidget,
     )
 
     from .flow_panels import OperationBar, PredictionPanel
     from .recordings import ChainPanel, RecordingsPanel, Timeline
     from .surgeon import SurgeonDesk
-    from .token_strip import TokenStrip
+    from .token_strip import TokenStrip, chip_text
     from .views import AttentionView, Moment, VectorView, WordsView
     _QT_AVAILABLE = True
 except ImportError:  # pragma: no cover - Qt is optional at import time
@@ -657,6 +659,62 @@ class TensorTraceShell(QObject):
         self.interesting_action.triggered.connect(self._show_interesting)
         self.highlight_label = QLabel()
         bar.addWidget(self.highlight_label)
+        self._build_arc_bar()
+
+    def _build_arc_bar(self) -> None:
+        """The legend of the attention arcs, which also filters them."""
+        self._window.addToolBarBreak()
+        bar = QToolBar("Attention arcs", self._window)
+        bar.setMovable(False)
+        self._window.addToolBar(bar)
+        self.arc_bar = bar
+        self.arcs_action = bar.addAction("Attention arcs")
+        self.arcs_action.setCheckable(True)
+        self.arcs_action.setChecked(True)
+        self.arcs_action.setToolTip(
+            "curves from each token to the earlier tokens it read, in every layer: "
+            "brighter means more attention; click one for details")
+        self.arcs_action.toggled.connect(self._toggle_arcs)
+        bar.addWidget(QLabel(" Head: "))
+        self.head_buttons = []
+        for head in range(self.desc.n_heads):
+            button = QToolButton()
+            button.setText(str(head))
+            button.setCheckable(True)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setToolTip(f"show only head {head}'s arcs; press again for all")
+            color = "#%02x%02x%02x" % head_color(head)
+            button.setStyleSheet(
+                f"QToolButton {{ background: {color}; color: black; min-width: 18px;"
+                " border: 2px solid transparent; border-radius: 3px; }"
+                "QToolButton:checked { border-color: white; font-weight: bold; }"
+                "QToolButton:disabled { background: #555; }")
+            button.clicked.connect(lambda on, h=head: self._show_head(h if on else None))
+            bar.addWidget(button)
+            self.head_buttons.append(button)
+
+    def _toggle_arcs(self, on: bool) -> None:
+        self.graph.show_arcs = on
+        for button in self.head_buttons:
+            button.setEnabled(on)
+        if not on and self.inspector.current_arc is not None:
+            self._drop_arc()
+        self.graph.arcs_dirty = True
+        self.renderer.update()
+
+    def _show_head(self, head: int | None) -> None:
+        """Show one head's arcs, or every head's (``None``)."""
+        for number, button in enumerate(self.head_buttons):
+            button.setChecked(number == head)
+        self.graph.arc_head = head
+        self.graph.arcs_dirty = True
+        self.renderer.update()
+
+    def _drop_arc(self) -> None:
+        """Forget the selected arc, if one is selected."""
+        if self.inspector.current_arc is not None:
+            self.graph.select_arc(None)
+            self.inspector.clear()
 
     # --------------------------------------------------------------- tabs
 
@@ -667,6 +725,7 @@ class TensorTraceShell(QObject):
     def _tab_changed(self, _index: int) -> None:
         model = self.tabs.currentWidget() is self.viewport
         self.view_bar.setEnabled(model)
+        self.arc_bar.setEnabled(model)
         self.renderer.paused = not model     # drawing a hidden scene is wasted
         if model:
             self._followed_layer = self._changed_layer = None
@@ -861,7 +920,7 @@ class TensorTraceShell(QObject):
         """Center the selected object and show what flows in and out of it."""
         hit = self.inspector.current_hit
         if hit is None:
-            self._status("click a sphere first")
+            self._status("click a sphere or an arc first")
             return
         self._show_model()
         self.follow_action.setChecked(False)
@@ -869,9 +928,16 @@ class TensorTraceShell(QObject):
         self.highlight_label.clear()
         fly = self.renderer.fly_controls
         start = fly.camera_pose()
-        trace = self.inspector.trace(hit)
+        arc = self.inspector.current_arc
+        trace = None if arc is not None else self.inspector.trace(hit)
         self._focused = None if trace is None else (hit.kind, hit.layer, hit.index[0])
-        self.renderer.focus(hit, trace)
+        if arc is not None:
+            tokens = self.shown.tokens if self.shown is not None else []
+            self.renderer.show_arc(arc, tuple(
+                f"{p + 1} {chip_text(tokens[p][1]) if p < len(tokens) else ''}"
+                for p in (arc.key_token, arc.query_token)))
+        else:
+            self.renderer.focus(hit, trace)
         fly.glide_from(start)
         self.renderer.update()
         self._focus_viewport()
@@ -884,7 +950,7 @@ class TensorTraceShell(QObject):
         """Bring the Inspector and the focused object's lines up to date."""
         self._trace_stale = False
         hit = self.inspector.current_hit
-        if hit is not None:
+        if hit is not None and self.inspector.current_arc is None:
             self.inspector.show_hit(self.graph.hit_of(hit.kind, hit.layer, hit.index[0]))
         if self._focused is not None:
             self.renderer.set_focus_trace(
@@ -1052,6 +1118,7 @@ class TensorTraceShell(QObject):
 
     def _leave_recording(self) -> None:
         self._stop_replay()
+        self._drop_arc()
         self.shown = None
         self._cursor = -1
         self._end_comparison()
@@ -1081,6 +1148,7 @@ class TensorTraceShell(QObject):
         self._stop_replay()
         if self.diff is not None and recording is not self.diff.b:
             self._end_comparison()
+        self._drop_arc()     # it belongs to the run it was clicked in
         self.shown = recording
         self._cursor = -1
         self.tokens.set_tokens(recording.tokens[:recording.n_prompt])
@@ -1571,9 +1639,12 @@ class TensorTraceShell(QObject):
     # ------------------------------------------------------------ events
 
     def _on_pick(self, hit) -> None:
-        """A sphere was clicked, or empty space (``None``)."""
-        if hit is None:
-            if self.graph.selected is None:
+        """A sphere or an arc was clicked, or empty space (``None``)."""
+        if isinstance(hit, Arc):
+            self.graph.select_arc(hit)
+            self._report_arc(hit)
+        elif hit is None:
+            if self.graph.selected is None and self.graph.selected_arc is None:
                 return
             self.graph.deselect()
             self.inspector.clear()
@@ -1581,6 +1652,15 @@ class TensorTraceShell(QObject):
             self.graph.select(hit.kind, hit.layer, hit.index[0])
             self.inspector.show_hit(hit)
         self.renderer.update()
+
+    def _report_arc(self, arc: Arc) -> None:
+        run = None
+        if self.shown is not None and arc.query_token < len(self.shown.starts):
+            run = self.shown.passes(arc.query_token).get(arc.layer)
+        self.inspector.show_arc(
+            arc, self.graph.hit_of(RowKind.HEAD, arc.layer, arc.head),
+            arc_sections(arc, self.shown.tokens if self.shown is not None else [],
+                         None if run is None else run.attention))
 
     def _on_run_started(self, run_id: int) -> None:
         if run_id != self._run_id:

@@ -102,7 +102,7 @@ Rendering is handled by **PyVista**, which wraps VTK and can comfortably render 
 
 ### 2.4 Attention Trails
 
-When a token attends to earlier tokens in the sequence, TensorTrace draws **arcs** between the query token's position and the key positions it attends to. The arc width and opacity are proportional to the attention weight, and the arc is colored by the head that produced it. Trails persist across steps, so the user can see the *accumulated* attention pattern build up as the token moves through the layers, rather than only viewing a static heatmap.
+When a token attends to earlier tokens in the sequence, TensorTrace draws **arcs** between the query token's position and the key positions it attends to. The arc opacity is proportional to the attention weight, and the arc is colored by the head that produced it. Trails persist across steps, so the user can see the *accumulated* attention pattern build up as the token moves through the layers, rather than only viewing a static heatmap.
 
 This is the visual equivalent of watching a call stack: the token "reaches back" to previous tokens, and the arcs show which earlier representations are being read and how strongly. Because the arcs are rendered in the same 3D scene as the layer spheres, the user can rotate the camera and see the attention geometry in relation to the layer structure.
 

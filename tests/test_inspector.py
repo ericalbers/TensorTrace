@@ -10,8 +10,8 @@ from tensortrace.exec import (
     CharTokenizer, ExecutionStepper, ModelDesc, PassRecorder, trace_object,
 )
 from tensortrace.gguf import GGUFFile
-from tensortrace.scene import RowKind, SceneGraph
-from tensortrace.ui.inspector import inspector_sections, inspector_text
+from tensortrace.scene import Arc, RowKind, SceneGraph
+from tensortrace.ui.inspector import arc_sections, inspector_sections, inspector_text
 
 VOCAB = 64
 
@@ -73,3 +73,14 @@ def test_report_before_running_shows_weights_only(llama_model_path: Path) -> Non
     assert any("largest weights" in title for title in sections)
     strongest = int(np.argmax(np.abs(gate[20])))
     assert f"channel {strongest} " in _find(sections, "Feeds in")[0]
+
+
+def test_arc_report() -> None:
+    tokens = [(1, "The"), (2, " cat"), (3, " sat")]
+    attention = np.array([[0.1, 0.7, 0.2], [0.5, 0.3, 0.2]])
+    text = inspector_text(arc_sections(Arc(4, 1, 2, 0.7, 0), tokens, attention))
+    assert "token 3 ·sat  reads  token 2 ·cat" in text
+    assert "layer 4 · head 0" in text and "70.00%" in text
+    assert "<- this arc" in text and "(itself)" in text
+    assert "head 1" in text and "30.0%" in text      # the other head on that token
+    assert "70.00%" in inspector_text(arc_sections(Arc(4, 1, 2, 0.7, 0), tokens))

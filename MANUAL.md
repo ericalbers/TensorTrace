@@ -317,7 +317,9 @@ Each frame shows the scene:
   reports
 - a **token strip** below the stack, a **column** above the active token, and
   **attention arcs** at the back of each plane from attended earlier tokens
-  (color by head, fading with age)
+  (color by head, brightness by attention, fading with age). Arcs of different
+  heads between the same two tokens fan out, so each keeps its own curve; the
+  strongest 400 are drawn
 - **flow lines** between spheres, described below
 
 **Flow lines** show the largest `weight x input` terms of the current token's
@@ -427,7 +429,7 @@ picker.enable()
 ```
 
 A click selects a sphere only if it lands on one (within 3 pixels, for spheres
-too small to hit). A click on empty space clears the selection, and dragging
+too small to hit), or an attention arc within 5 pixels. A click on empty space clears the selection, and dragging
 never changes it.
 
 When you click a sphere, the selection panel shows the tensor name, its
@@ -501,6 +503,15 @@ The run itself only goes forward; earlier moments are shown from its recording
   its most extreme neurons, and the layers that changed the residual stream the
   most. Press again for the next one.
 - **Flow lines** turns the lines described in section 5.7 on or off.
+- **Attention arcs** (second toolbar row) shows or hides the arcs. The numbered
+  buttons beside it are the color legend: press one to see only that head's
+  arcs, and again to see all of them.
+- **Click an arc** and the Inspector shows which token reads which, the layer,
+  the head and its exact share of attention, what else that head reads, and how
+  much the layer's other heads give the same token. **Fly to it (F)** frames the
+  arc and names both ends. The edit bar then acts on the arc's head, with
+  **Mask** ready to hide the token being read. The **Layer** view is the easiest
+  place to click arcs, because it draws only the latest token's.
 
 The bar under the step buttons shows which operation of the layer is running.
 **Next token** (right) lists the five likeliest next tokens each time a token

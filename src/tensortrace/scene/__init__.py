@@ -15,10 +15,10 @@ from .diff import BranchDiff, TokenDiff, compute_diff
 from .hud import Hud
 from .picking import MouseControls, SpherePicker
 from .render import VIEWS, FlyControls, SceneRenderer, fly_move
-from .scene_graph import Arc, RowKind, SceneGraph, SphereHit, SphereRow
+from .scene_graph import Arc, RowKind, SceneGraph, SphereHit, SphereRow, head_color
 
 __all__ = [
-    "Arc", "RowKind", "SceneGraph", "SphereHit", "SphereRow",
+    "Arc", "head_color", "RowKind", "SceneGraph", "SphereHit", "SphereRow",
     "VIEWS", "SceneRenderer", "SpherePicker", "MouseControls", "FlyControls", "fly_move", "Hud",
     "BranchDiff", "TokenDiff", "compute_diff",
 ]

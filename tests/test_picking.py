@@ -9,7 +9,7 @@ pytest.importorskip("pyvista")
 
 from tensortrace.exec import ModelDesc
 from tensortrace.gguf import GGUFFile
-from tensortrace.scene import RowKind, SceneGraph, SceneRenderer, SpherePicker
+from tensortrace.scene import Arc, RowKind, SceneGraph, SceneRenderer, SpherePicker
 
 SIZE = (640, 480)
 KEY = (RowKind.RESIDUAL, 1)
@@ -140,3 +140,27 @@ def test_orbit_never_flips_over_the_top(scene) -> None:
     position, focal, up = _pose(renderer)
     forward = (focal - position) / np.linalg.norm(focal - position)
     assert forward @ up == pytest.approx(-np.sin(np.radians(89)), abs=1e-6)
+
+
+def test_click_on_an_arc(scene) -> None:
+    graph, renderer, hits = scene
+    arcs = [Arc(0, 0, 6, 0.9, 0), Arc(0, 0, 6, 0.4, 1)]
+    graph.arcs, graph.arcs_dirty = list(arcs), True
+    renderer.update()
+    for arc in arcs:
+        line = graph.arc_points(arc)
+        # from behind the stack, where nothing stands in front of the arcs
+        renderer.frame(line, (0.0, -1.0, -0.3), margin=1.6)
+        renderer.update()
+        x, y = _on_screen(renderer, line[12])
+        _mouse(renderer, (x, y + 2))
+        assert hits.pop() is arc
+        _mouse(renderer, (x, y + 60))
+        assert hits.pop() is None
+    graph.select_arc(arcs[1])
+    renderer.update()
+    np.testing.assert_allclose(renderer.pivot(), graph.arc_points(arcs[1])[12], atol=1e-6)
+    graph.show_arcs, graph.arcs_dirty = False, True
+    renderer.update()
+    _mouse(renderer, (x, y))
+    assert hits.pop() is None         # hidden arcs cannot be clicked

@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from tensortrace.exec.events import OpType, StepEvent
-from tensortrace.scene.scene_graph import SphereHit
+from tensortrace.scene.scene_graph import Arc, SphereHit
 
 if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
@@ -213,7 +213,7 @@ class Hud:
         # -- controls hint (bottom-left) -----------------------------------
         self._add_row("controls", left, -1,
                       "W A S D move · E up / Q down · Shift fast · - / + speed · "
-                      "left-drag rotate · click a sphere to inspect", color=DIM_FG)
+                      "left-drag rotate · click a sphere or arc", color=DIM_FG)
 
         # -- stats (bottom-right, above the hint) --------------------------
         right = self._right(36)
@@ -239,7 +239,7 @@ class Hud:
         self.token_count = 0
         self.selection = None
 
-    def set_picked(self, hit: SphereHit | None) -> None:
+    def set_picked(self, hit: SphereHit | Arc | None) -> None:
         self.selection = hit
 
     def clear_selection(self) -> None:
@@ -293,9 +293,18 @@ class Hud:
     def _refresh_selection(self) -> None:
         hit = self.selection
         if hit is None:
-            self._set("sel_hint", " click a sphere to inspect it", KEY_FG)
+            self._set("sel_hint", " click a sphere or an arc", KEY_FG)
             for key in ("sel_kind", "sel_quant", "sel_shape", "sel_index", "sel_value"):
                 self._set(key, " ", KEY_FG)
+            return
+
+        if isinstance(hit, Arc):
+            self._set("sel_hint", f" attention arc · layer {hit.layer}", HEADER_FG)
+            self._set("sel_kind", f" head     {hit.head}".ljust(44))
+            self._set("sel_quant", f" reader   token {hit.query_token + 1}".ljust(44))
+            self._set("sel_shape", f" reads    token {hit.key_token + 1}".ljust(44))
+            self._set("sel_index", " ")
+            self._set("sel_value", f" share    {hit.weight:.2%}", POS_FG)
             return
 
         kind = {"RESIDUAL": "residual channel", "FFN": "ffn activation",

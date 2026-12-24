@@ -1,8 +1,8 @@
-"""Mouse input: click a sphere to select it, drag to orbit.
+"""Mouse input: click a sphere or an attention arc to select it, drag to orbit.
 
 A press that moves is a drag and only turns the camera; a press that does not
-is a click, and selects a sphere only if it lands on one. The hit test is plain
-NumPy over the scene graph's spheres, so it sees the balls exactly as drawn.
+is a click, and selects something only if it lands on it. The hit test is plain
+NumPy over the spheres and curves, so it sees them exactly as drawn.
 """
 
 from __future__ import annotations
@@ -11,12 +11,14 @@ from typing import Callable
 
 import numpy as np
 
-from .scene_graph import SphereHit
+from .scene_graph import Arc, SphereHit
 
 #: Pixels the mouse may wander during a click before it counts as a drag.
 CLICK_SLOP = 4
 #: How close, in pixels, a click must come to a sphere too small to hit.
 PICK_SLOP = 3
+#: The same for an arc's thin line.
+ARC_SLOP = 5
 #: Degrees the camera turns for a drag across the whole window.
 DEGREES_PER_WINDOW = 200.0
 
@@ -108,20 +110,20 @@ class MouseControls:
 
 
 class SpherePicker:
-    """Selects the sphere under a click.
+    """Selects the sphere or attention arc under a click.
 
-    ``on_pick`` receives its :class:`SphereHit`, or ``None`` for a click on
-    empty space.
+    ``on_pick`` receives a :class:`SphereHit` or an :class:`Arc`, or ``None``
+    for a click on empty space.
     """
 
     def __init__(self, renderer,
-                 on_pick: Callable[[SphereHit | None], None] | None = None) -> None:
+                 on_pick: Callable[[SphereHit | Arc | None], None] | None = None) -> None:
         self.renderer = renderer
         self.graph = renderer.graph
         if on_pick is None and getattr(renderer, "hud", None) is not None:
             on_pick = renderer.hud.set_picked
         self.on_pick = on_pick
-        self.last_hit: SphereHit | None = None
+        self.last_hit: SphereHit | Arc | None = None
 
     def enable(self) -> None:
         self.renderer.enable_mouse().on_click = self._clicked
@@ -131,8 +133,12 @@ class SpherePicker:
         if self.on_pick is not None:
             self.on_pick(self.last_hit)
 
-    def pick(self, x: float, y: float) -> SphereHit | None:
-        """The sphere drawn at a window position (origin at the bottom left)."""
+    def pick(self, x: float, y: float) -> SphereHit | Arc | None:
+        """What is drawn at a window position (origin at the bottom left).
+
+        A ball under the mouse wins unless the arc passes in front of it; a
+        near miss of both goes to the closer one.
+        """
         plotter = self.renderer.plotter
         cam = plotter.camera
         # device pixels, like the mouse events (a scaled display has more of them)
@@ -166,4 +172,30 @@ class SpherePicker:
                     if best is None or score < best:
                         best, found = score, (*key, int(sphere))
                     break
+        arc = self._pick_arc(x - width / 2, y - height / 2, position,
+                             np.stack([right, up, forward]), scale)
+        if arc is not None and (best is None or arc[1 if best[0] == 0 else 0] < best[1]):
+            return arc[2]
         return None if found is None else self.graph.lookup(*found)
+
+    def _pick_arc(self, x: float, y: float, position, axes, scale
+                  ) -> tuple[float, float, Arc] | None:
+        """(pixels away, depth, arc) of the arc nearest to a point on screen."""
+        lines = self.renderer.arc_lines
+        if not len(lines):
+            return None
+        local = (lines - position) @ axes.T
+        depth = local[..., 2]
+        flat = local[..., :2] / np.maximum(depth, 1e-6)[..., None] * scale - [x, y]
+        start, step = flat[:, :-1], np.diff(flat, axis=1)
+        along = np.clip(-(start * step).sum(axis=-1)
+                        / np.maximum((step * step).sum(axis=-1), 1e-12), 0.0, 1.0)
+        miss = np.linalg.norm(start + along[..., None] * step, axis=-1)
+        miss[(depth[:, :-1] <= 0) | (depth[:, 1:] <= 0)] = np.inf
+        nearest = miss.min(axis=1)
+        # where arcs meet, the strongest (they are in that order)
+        found = int(np.argmin(np.round(nearest)))
+        if nearest[found] > ARC_SLOP:
+            return None
+        return (float(nearest[found]), float(depth[found, miss[found].argmin()]),
+                self.renderer.drawn_arcs[found])

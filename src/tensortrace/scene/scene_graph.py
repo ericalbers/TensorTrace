@@ -87,6 +87,16 @@ class Arc:
     head: int
     age: int = 0
 
+    @property
+    def key(self) -> tuple[int, int, int, int]:
+        """What identifies it: layer, head, reading token, token read."""
+        return self.layer, self.head, self.query_token, self.key_token
+
+    @property
+    def name(self) -> str:
+        return (f"layer {self.layer} head {self.head}: token {self.query_token + 1} "
+                f"reads token {self.key_token + 1}")
+
 
 @dataclass
 class SphereRow:
@@ -223,6 +233,9 @@ class SceneGraph:
         self.rows: dict[tuple[RowKind, int], SphereRow] = {}
         self.arcs: list[Arc] = []
         self.arcs_dirty = True
+        self.show_arcs = True
+        self.arc_head: int | None = None      # show only this head's arcs
+        self.selected_arc: tuple[int, int, int, int] | None = None   # an Arc.key
 
         self.token_ids: list[int] = []
         self.active_token = -1
@@ -460,10 +473,22 @@ class SceneGraph:
 
     def select(self, kind: RowKind, layer: int, index: int) -> None:
         """Mark one object; its sphere keeps showing it while others change."""
+        self.select_arc(None)
         self.selected = (kind, layer, index)
         self._hold_channels()
 
+    def select_arc(self, arc: Arc | None) -> None:
+        """Mark an attention arc: it stays drawn while others are dimmed."""
+        key = None if arc is None else arc.key
+        if key != self.selected_arc:
+            self.selected_arc = key
+            self.arcs_dirty = True
+        if arc is not None and self.selected is not None:
+            self.selected = None
+            self._hold_channels()
+
     def deselect(self) -> None:
+        self.select_arc(None)
         self.selected = None
         self._hold_channels()
 
@@ -781,33 +806,46 @@ class SceneGraph:
                 out[mask, 3] = 255
         return out
 
-    def arc_polylines(self, layer: int | None = None
-                      ) -> list[tuple[Float32Array, float, tuple[int, int, int]]]:
-        """Arc geometry: (points (P,3), alpha, rgb color) per arc segment.
+    def drawn_arcs(self, layer: int | None = None) -> list[tuple[Arc, float]]:
+        """The arcs to show, strongest first, with their opacity.
 
         With ``layer``, only the latest token's arcs in that layer.
         """
-        out: list[tuple[Float32Array, float, tuple[int, int, int]]] = []
-        n_heads = max(1, self.model.n_heads)
-        shown = [(float(arc.weight) * (self.arc_fade ** arc.age), arc) for arc in self.arcs
-                 if layer is None or (arc.layer == layer
-                                      and arc.query_token == self._pass_token)]
-        shown = [pair for pair in shown if pair[0] >= 0.02]
-        if len(shown) > _MAX_DRAWN_ARCS:
-            shown.sort(key=lambda pair: -pair[0])
-            del shown[_MAX_DRAWN_ARCS:]
-        for alpha, arc in shown:
-            color = _hsv_to_rgb(arc.head / n_heads, 0.75, 1.0)
-            x0 = self._token_x(arc.key_token)
-            x1 = self._token_x(arc.query_token)
-            z = arc.layer * self.layer_gap
-            t = np.linspace(0.0, 1.0, 25)
-            y0, y1 = self._token_y(arc.key_token), self._token_y(arc.query_token)
-            bow = 0.35 * abs(x1 - x0) * np.sin(np.pi * t)
-            pts = np.stack([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + bow,
-                            np.full_like(t, z)], axis=1)
-            out.append((pts.astype(np.float32), alpha, color))
-        return out
+        if not self.show_arcs:
+            return []
+        shown = []
+        for arc in self.arcs:
+            if layer is not None and (arc.layer != layer
+                                      or arc.query_token != self._pass_token):
+                continue
+            strength = float(arc.weight) * self.arc_fade ** arc.age
+            if arc.key == self.selected_arc:
+                shown.append((arc, 2.0))        # always there, and first
+            elif strength >= 0.02 and self.arc_head in (None, arc.head):
+                shown.append((arc, strength))
+        shown.sort(key=lambda pair: -pair[1])
+        dim = 0.35 if any(alpha > 1.0 for _, alpha in shown) else 1.0
+        return [(arc, 1.0 if alpha > 1.0 else dim * alpha)
+                for arc, alpha in shown[:_MAX_DRAWN_ARCS]]
+
+    def arc_points(self, arc: Arc) -> Float32Array:
+        """Its curve, ``(25, 3)``. The heads between two tokens fan out."""
+        x0, x1 = self._token_x(arc.key_token), self._token_x(arc.query_token)
+        y0, y1 = self._token_y(arc.key_token), self._token_y(arc.query_token)
+        t = np.linspace(0.0, 1.0, 25)
+        bow = np.sin(np.pi * t)
+        across = (arc.head + 0.5) / max(1, self.model.n_heads)     # 0..1 over the heads
+        height = (0.2 + 0.4 * across) * abs(x1 - x0)
+        lean = (across - 0.5) * 0.7 * self.layer_gap
+        return np.stack([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + height * bow,
+                         arc.layer * self.layer_gap + lean * bow],
+                        axis=1).astype(np.float32)
+
+    def arc_polylines(self, layer: int | None = None
+                      ) -> list[tuple[Float32Array, float, tuple[int, int, int]]]:
+        """Arc geometry: (points (P,3), alpha, rgb color) per drawn arc."""
+        return [(self.arc_points(arc), alpha, head_color(arc.head))
+                for arc, alpha in self.drawn_arcs(layer)]
 
     def column_points(self) -> Float32Array:
         """Translucent residual-stream column for the active token."""
@@ -950,6 +988,11 @@ class SceneGraph:
     def __repr__(self) -> str:
         return (f"SceneGraph(layers={self.model.n_layers}, rows={len(self.rows)}, "
                 f"arcs={len(self.arcs)}, tokens={len(self.token_ids)})")
+
+
+def head_color(head: int) -> tuple[int, int, int]:
+    """The color of an attention head; neighbors get very different ones."""
+    return _hsv_to_rgb(head * 0.618034 % 1.0, 0.75 if head % 2 else 0.5, 1.0)
 
 
 def _hsv_to_rgb(h: float, s: float, v: float) -> tuple[int, int, int]:

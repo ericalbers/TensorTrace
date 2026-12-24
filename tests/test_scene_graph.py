@@ -9,6 +9,7 @@ import numpy as np
 from tensortrace.exec import CharTokenizer, ExecutionStepper, OpType
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import RowKind, SceneGraph, SphereHit
+from tensortrace.scene import Arc, head_color
 from tensortrace.scene.scene_graph import unit_sphere_points
 
 VOCAB = 64
@@ -95,6 +96,37 @@ def test_arcs_accumulate_and_fade(llama_model_path: Path) -> None:
     for _ in range(45):
         graph._age_arcs()
     assert graph.arcs == []
+
+
+def test_heads_reading_the_same_token_draw_separate_arcs(llama_model_path: Path) -> None:
+    graph, _ = _build(llama_model_path)
+    n = graph.model.n_heads
+    arcs = [Arc(0, 0, 3, 0.5, head) for head in range(n)]
+    lines = np.stack([graph.arc_points(arc) for arc in arcs])
+    np.testing.assert_allclose(lines[:, [0, -1]], np.repeat(lines[:1, [0, -1]], n, axis=0),
+                               atol=1e-6)                       # same two tokens
+    middles = lines[:, 12]
+    gaps = np.linalg.norm(middles[:, None] - middles[None], axis=-1)
+    assert gaps[~np.eye(n, dtype=bool)].min() > 0.05
+    assert len({head_color(h) for h in range(32)}) == 32
+
+
+def test_arc_filter_and_selection(llama_model_path: Path) -> None:
+    graph, _ = _build(llama_model_path)
+    strong, weak = Arc(0, 0, 2, 0.9, 0), Arc(0, 1, 2, 0.1, 1)
+    graph.arcs = [weak, strong]
+    assert graph.drawn_arcs() == [(strong, 0.9), (weak, 0.1)]
+    graph.arc_head = 1
+    assert graph.drawn_arcs() == [(weak, 0.1)]
+    graph.select(RowKind.HEAD, 0, 0)
+    graph.select_arc(strong)          # stays, whatever the filter; one selection
+    assert graph.selected is None
+    assert [arc for arc, _ in graph.drawn_arcs()] == [strong, weak]
+    assert graph.drawn_arcs()[0][1] == 1.0
+    graph.show_arcs = False
+    assert graph.drawn_arcs() == []
+    graph.select(RowKind.HEAD, 0, 0)
+    assert graph.selected_arc is None
 
 
 def test_glyph_geometry(llama_model_path: Path) -> None:

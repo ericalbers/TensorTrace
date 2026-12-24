@@ -71,12 +71,12 @@ def test_arcs_actor_rebuilds_only_when_dirty(graph_and_stepper) -> None:
         for ev in events:
             graph.on_event(ev)
         renderer.update()
-        actor_before = renderer._arcs_actor
-        assert actor_before is not None          # arcs exist for 2 tokens
+        actors_before = list(renderer._arc_actors)
+        assert actors_before        # arcs exist for 2 tokens
 
         # no new attention events -> update() must not rebuild the actor
         renderer.update()
-        assert renderer._arcs_actor is actor_before
+        assert renderer._arc_actors == actors_before
     finally:
         renderer.close()
 

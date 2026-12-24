@@ -19,7 +19,7 @@ import numpy as np
 from tensortrace.exec.trace import ATTENDS
 
 from .picking import MouseControls, orbit
-from .scene_graph import RowKind, SceneGraph, SphereRow
+from .scene_graph import RowKind, SceneGraph, SphereRow, head_color
 
 if TYPE_CHECKING:
     from .hud import Hud
@@ -419,7 +419,9 @@ class SceneRenderer:
         for (kind, layer), row in graph.rows.items():
             self._add_row(kind, layer, row)
 
-        self._arcs_actor = None
+        self._arc_actors: list = []
+        self.drawn_arcs: list = []       # the arcs on screen, and their curves
+        self.arc_lines = np.zeros((0, 25, 3), dtype=np.float32)
         self._flow_actor = None
         self._label_actor = None
         self._focus_labels: list = []
@@ -630,7 +632,7 @@ class SceneRenderer:
     def pivot(self) -> np.ndarray:
         """What dragging turns the camera around.
 
-        The selected sphere if it is on show; otherwise the middle of the
+        The selected sphere or arc if it is on show; otherwise the middle of the
         layer stack, or of the one layer that is on show.
         """
         graph = self.graph
@@ -639,6 +641,9 @@ class SceneRenderer:
             if self._row_actors[(kind, layer)].GetVisibility():
                 row = graph.rows[(kind, layer)]
                 return row.centers[graph.sphere_of(row, index)].astype(np.float64)
+        for arc, line in zip(self.drawn_arcs, self.arc_lines):
+            if arc.key == graph.selected_arc:
+                return line[len(line) // 2].astype(np.float64)
         layers = ((0, graph.model.n_layers - 1) if self._shown_layer is None
                   else (self._shown_layer,))
         return np.vstack([graph.layer_corners(n) for n in layers]).mean(
@@ -812,29 +817,48 @@ class SceneRenderer:
         self.plotter.render()
 
     def _rebuild_arcs(self) -> None:
-        if self._arcs_actor is not None:
-            self.plotter.remove_actor(self._arcs_actor)
-            self._arcs_actor = None
+        for actor in self._arc_actors:
+            self.plotter.remove_actor(actor, render=False)
+        self._arc_actors = []
+        self.drawn_arcs, self.arc_lines = [], np.zeros((0, 25, 3), dtype=np.float32)
         if self.graph.focus is not None:
             return   # the focused object's own lines replace them
-        segments = self.graph.arc_polylines(self._shown_layer)
-        if not segments:
+        drawn = self.graph.drawn_arcs(self._shown_layer)
+        if not drawn:
             return
-        per = len(segments[0][0])
-        points = np.vstack([seg[0] for seg in segments])
-        starts = np.arange(len(segments), dtype=np.int64)[:, None] * per
-        lines = np.hstack([np.full((len(segments), 1), per, dtype=np.int64),
-                           starts + np.arange(per)])  # one polyline per arc
-        rgba = np.zeros((len(segments), 4), dtype=np.uint8)
-        for i, (_, alpha, color) in enumerate(segments):
-            rgba[i, :3] = color
-            rgba[i, 3] = int(round(alpha * 255))
-        mesh = self.pv.PolyData(points, lines=lines)
+        self.drawn_arcs = [arc for arc, _ in drawn]
+        self.arc_lines = np.stack([self.graph.arc_points(arc) for arc in self.drawn_arcs])
+        rgba = np.array([(*head_color(arc.head), round(alpha * 255))
+                         for arc, alpha in drawn], dtype=np.uint8)
+        if self.drawn_arcs[0].key == self.graph.selected_arc:
+            self._draw_arcs(self.arc_lines[:1], np.full((1, 4), 255, np.uint8), 8)
+        self._draw_arcs(self.arc_lines, rgba, 3)
+
+    def _draw_arcs(self, lines: np.ndarray, rgba: np.ndarray, width: int) -> None:
+        count, per = lines.shape[:2]
+        starts = np.arange(count, dtype=np.int64)[:, None] * per
+        mesh = self.pv.PolyData(lines.reshape(-1, 3), lines=np.hstack(
+            [np.full((count, 1), per, dtype=np.int64), starts + np.arange(per)]))
         mesh.cell_data["RGBA"] = rgba
-        mesh.set_active_scalars("RGBA", preference="cell")
-        self._arcs_actor = self.plotter.add_mesh(
-            mesh, scalars="RGBA", rgba=True, preference="cell",
-            line_width=3, lighting=False, pickable=False)
+        self._arc_actors.append(self.plotter.add_mesh(
+            mesh, scalars="RGBA", rgba=True, preference="cell", line_width=width,
+            lighting=False, pickable=False, reset_camera=False, render=False))
+
+    def show_arc(self, arc, labels: tuple[str, str] | None = None) -> None:
+        """Bring one attention arc into view, with its layer.
+
+        ``labels`` name its ends: the token read, then the token reading it.
+        """
+        self.clear_label()
+        self.show_layer(arc.layer if arc.query_token == self.graph._pass_token else None)
+        line = self.graph.arc_points(arc)
+        self.frame(line, (0.0, 0.62, -0.78), margin=1.8)
+        self._label_actor = self.plotter.add_point_labels(
+            line[[0, -1]].astype(float),
+            list(labels or (f"token {arc.key_token + 1}", f"token {arc.query_token + 1}")),
+            font_size=15, text_color="#ffd24a", shape_color="black", shape_opacity=0.7,
+            show_points=False, always_visible=True, pickable=False,
+            reset_camera=False, render=False)
 
     # -------------------------------------------------------------- output
 

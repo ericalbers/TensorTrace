@@ -262,6 +262,39 @@ QTest.mouseClick(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(round(x),
 assert shell.graph.selected == (RowKind.HEAD, 0, 1), (shell.graph.selected, x, y)
 shell.view_actions["overview"].trigger()
 
+# arcs: the legend filters them, a click reports one and offers to mask it
+shell._drop_arc()
+click(shell.tokens._chips[2]); settle()
+arc = max(shell.graph.arcs, key=lambda a: a.weight)
+click(shell.head_buttons[arc.head])
+assert {a.head for a in shell.renderer.drawn_arcs} == {arc.head}
+line = shell.graph.arc_points(arc)
+shell.renderer.frame(line, (0.0, -1.0, -0.3), margin=1.6)
+shell.renderer.update()
+vtk_renderer.SetWorldPoint(*line[12].astype(float), 1.0)
+vtk_renderer.WorldToDisplay()
+x, y = (v / shell.viewport.devicePixelRatioF() for v in vtk_renderer.GetDisplayPoint()[:2])
+QTest.mouseClick(shell.viewport, Qt.MouseButton.LeftButton, pos=corner(round(x), round(y)))
+picked = shell.inspector.current_arc
+assert picked is not None and picked.key == shell.graph.selected_arc
+assert picked.head == arc.head
+report = shell.inspector._body.toPlainText()
+assert "this arc" in report and "Other heads" in report, report
+assert shell.inspector.op_combo.currentText() == "Mask"
+assert shell.inspector.value_edit.text() == str(picked.key_token + 1)
+click(shell.inspector.apply_button)
+assert f"Mask token {picked.key_token + 1}" in shell.ledger.active()[-1].label
+shell._undo_edit()
+shell._fly_to_selection()
+click(shell.head_buttons[arc.head])
+assert shell.graph.arc_head is None
+shell.arcs_action.trigger()
+assert not shell.renderer.drawn_arcs and shell.inspector.current_arc is None
+shell.arcs_action.trigger()
+assert shell.renderer.drawn_arcs
+shell.view_actions["overview"].trigger()
+shell._seek_to(0, 0)
+
 # a chip runs forward to its token; an earlier one shows that token again
 click(shell.tokens._chips[3]); settle()
 assert shell.tokens.current == 3

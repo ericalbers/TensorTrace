@@ -18,7 +18,9 @@ from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime
 from tensortrace.exec.trace import (
     ATTENDS, READS, WEIGHT, Link, ObjectTrace, PassRecorder, trace_object,
 )
-from tensortrace.scene import RowKind, SphereHit
+from tensortrace.scene import Arc, RowKind, SphereHit
+
+from .token_strip import chip_text
 
 if TYPE_CHECKING:
     from tensortrace.exec import ExecutionStepper
@@ -150,6 +152,37 @@ def inspector_sections(
     return sections
 
 
+def arc_sections(arc: Arc, tokens: list[tuple[int, str]],
+                 attention: np.ndarray | None = None) -> list[Section]:
+    """The report on an attention arc.
+
+    ``attention`` is what every head of its layer gave each token, as
+    ``(heads, tokens)``, when the reading token was processed.
+    """
+    def name(position: int) -> str:
+        text = chip_text(tokens[position][1]) if position < len(tokens) else ""
+        return f"token {position + 1} {text}".rstrip()
+
+    reader, source = arc.query_token, arc.key_token
+    sections = [
+        ("Attention arc", [f"  {name(reader)}  reads  {name(source)}",
+                           f"  layer {arc.layer} · head {arc.head}"]),
+        ("Share of the head's attention", [f"  {arc.weight:.2%}"])]
+    if attention is None:
+        return sections
+    row = attention[arc.head]
+    top = np.argsort(-row, kind="stable")[:6]
+    sections.append((f"What head {arc.head} reads from {name(reader)}", [
+        f"  {name(int(p)):<24} {row[p]:>7.1%}"
+        + ("  (itself)" if p == reader else "  <- this arc" if p == source else "")
+        for p in top]))
+    column = attention[:, source]
+    top = [h for h in np.argsort(-column, kind="stable") if h != arc.head][:6]
+    sections.append((f"Other heads of layer {arc.layer} on the same two tokens", [
+        f"  head {h:<19} {column[h]:>7.1%}" for h in top]))
+    return sections
+
+
 def inspector_text(sections: list[Section]) -> str:
     """Render sections to a plain-text report."""
     out: list[str] = []
@@ -244,7 +277,8 @@ class InspectorPanel:
         self.gguf = gguf
         self.stepper = None
         self.record: PassRecorder | None = None
-        self.current_hit: SphereHit | None = None
+        self.current_hit: SphereHit | None = None   # for an arc, its head
+        self.current_arc: Arc | None = None
         self.on_fly = None        # callable()
         self.on_apply = None      # callable(hit, op, value, lifetime)
         self.on_undo = None       # callable()
@@ -254,7 +288,7 @@ class InspectorPanel:
         widget = QWidget(parent)
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(8, 8, 8, 8)
-        self._title = QLabel("Inspector — click a sphere to inspect")
+        self._title = QLabel("Inspector — click a sphere or an arc")
         self._title.setStyleSheet("font-weight: bold;")
         self._body = QPlainTextEdit()
         self._body.setReadOnly(True)
@@ -277,9 +311,7 @@ class InspectorPanel:
         # edit bar
         self._edit_row = QHBoxLayout()
         self.op_combo = QComboBox()
-        self.op_combo.currentIndexChanged.connect(
-            lambda: self.value_edit.setPlaceholderText(_VALUE_HINTS.get(
-                self.op_combo.currentData(), "value")))
+        self.op_combo.currentIndexChanged.connect(self._op_changed)
         self.value_edit = QLineEdit()
         self.value_edit.setPlaceholderText("value")
         self.value_edit.setMinimumWidth(80)
@@ -323,12 +355,40 @@ class InspectorPanel:
 
     def show_hit(self, hit: SphereHit) -> None:
         """Show an object; calling it again refreshes the values."""
+        self._leave_arc()
         self.current_hit = hit
         self.fly_button.setEnabled(True)
         self._offer_ops(hit)
         text = inspector_text(inspector_sections(
             hit, self.gguf, self.stepper, self.trace(hit), self.record))
-        self._title.setText(hit.name[0].upper() + hit.name[1:])
+        self._set_report(hit.name, text)
+
+    def show_arc(self, arc: Arc, head: SphereHit, sections: list[Section]) -> None:
+        """Show an attention arc; the edit bar then acts on its head.
+
+        Mask is offered first, filled in with the token the arc reads.
+        """
+        self.current_hit, self.current_arc = head, arc
+        self.fly_button.setEnabled(True)
+        self._offer_ops(head)
+        self.op_combo.setCurrentIndex(self.op_combo.findData(EditOp.MASK))
+        self._op_changed()
+        self._set_report(arc.name, inspector_text(sections))
+
+    def _leave_arc(self) -> None:
+        if self.current_arc is not None:
+            self.current_arc = None
+            self.value_edit.clear()      # it held the arc's token number
+
+    def _op_changed(self) -> None:
+        op = self.op_combo.currentData()
+        self.value_edit.setPlaceholderText(_VALUE_HINTS.get(op, "value"))
+        if self.current_arc is not None:
+            self.value_edit.setText(
+                str(self.current_arc.key_token + 1) if op == EditOp.MASK else "")
+
+    def _set_report(self, title: str, text: str) -> None:
+        self._title.setText(title[0].upper() + title[1:])
         if text != self._body.toPlainText():
             scroll = self._body.verticalScrollBar().value()
             self._body.setPlainText(text)
@@ -349,10 +409,11 @@ class InspectorPanel:
         self.apply_button.setEnabled(bool(ops))
 
     def clear(self) -> None:
+        self._leave_arc()
         self.current_hit = None
         self.apply_button.setEnabled(False)
         self.fly_button.setEnabled(False)
-        self._title.setText("Inspector — click a sphere to inspect")
+        self._title.setText("Inspector — click a sphere or an arc")
         self._body.setPlainText("")
 
     def _apply_clicked(self) -> None:
