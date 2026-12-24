@@ -49,7 +49,9 @@ from tensortrace.edits import (
     TampRule,
     apply_chain,
 )
-from tensortrace.analysis import InterventionLog, RecordingDiff, layer_diff
+from tensortrace.edits.surgery import PREFIX
+from tensortrace.analysis import InterventionLog, RecordingDiff, layer_diff, path
+from tensortrace.exec import Stopped, read_as_words
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import VIEWS, RowKind, SceneGraph, SceneRenderer, SpherePicker
 
@@ -59,13 +61,15 @@ try:
     from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-        QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QToolBar,
+        QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QTabWidget, QToolBar,
         QVBoxLayout, QWidget,
     )
 
     from .flow_panels import OperationBar, PredictionPanel
     from .recordings import ChainPanel, RecordingsPanel, Timeline
+    from .surgeon import SurgeonDesk
     from .token_strip import TokenStrip
+    from .views import AttentionView, Moment, VectorView, WordsView
     _QT_AVAILABLE = True
 except ImportError:  # pragma: no cover - Qt is optional at import time
     _QT_AVAILABLE = False
@@ -89,6 +93,8 @@ class ExecutionController(QObject):
     checkpoint_ready = Signal(object)
     explained = Signal(object, object)   # recording, Explanation
     run_started = Signal(int)   # the run id passed with "start"
+    job_progress = Signal(str)
+    job_done = Signal(object, str)       # result, or what went wrong
     idle = Signal(str)          # why it stopped early: a breakpoint, or ""
     command = Signal(str, object)
 
@@ -104,6 +110,7 @@ class ExecutionController(QObject):
         self.interrupt = threading.Event()
         self.explainer = Explainer(self.stepper)
         self.stop_explaining = threading.Event()
+        self.stop_job = threading.Event()
         self._matched: Breakpoint | None = None  # breakpoint the last event matched
         self.command.connect(self._dispatch)
 
@@ -133,6 +140,8 @@ class ExecutionController(QObject):
                     if found is None:
                         break
                     self.explained.emit(recording, found)
+            elif name == "job":
+                self._run_job(payload)
             elif name == "snapshot":
                 self.checkpoint_ready.emit(self.stepper.snapshot(
                     created_at=self.stepper.current_event.point
@@ -144,6 +153,17 @@ class ExecutionController(QObject):
             self.error.emit(str(exc))
         if name in self.ADVANCING:
             self.idle.emit(reason)
+
+    def _run_job(self, work) -> None:
+        """Run ``work(progress, stop)`` and emit exactly one ``job_done``."""
+        result, error = None, ""
+        try:
+            result = work(self.job_progress.emit, self.stop_job.is_set)
+        except Stopped:
+            error = "stopped"
+        except Exception as exc:
+            error = f"error: {exc}"
+        self.job_done.emit(result, error)
 
     def _advance(self, name: str, payload) -> str:
         """Run one advancing command; returns the breakpoint hit, or ""."""
@@ -255,7 +275,9 @@ class TensorTraceShell(QObject):
         self.renderer.enable_fly_controls()
         self.picker = SpherePicker(self.renderer, on_pick=self._on_pick)
         self.picker.enable()
-        self._window.setCentralWidget(self.viewport)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.viewport, "Model")
+        self._window.setCentralWidget(self.tabs)
         self._build_view_bar()
 
         # -- edit layer (Part II): patch table + ledger ----------------------
@@ -448,6 +470,23 @@ class TensorTraceShell(QObject):
             self._window.tabifyDockWidget(inspector_dock, dock)
         inspector_dock.raise_()
 
+        # -- the other tabs ---------------------------------------------------------
+        self._job_done = None        # callback of the job on the worker, if any
+        self._job_title = ""
+        self.vectors, self.words = VectorView(), WordsView()
+        self.attention = AttentionView()
+        self.vectors.words = self._word_directions
+        self.surgeon = SurgeonDesk(self)
+        for title, view, tip in (
+                ("Vectors", self.vectors, "each token's hidden state as a vector"),
+                ("Words by layer", self.words, "what each layer would predict"),
+                ("Attention", self.attention, "which tokens every head reads")):
+            view.on_seek = self._seek_to
+            self.tabs.setTabToolTip(self.tabs.addTab(view.widget, title), tip)
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.surgeon.panel.widget, "Tensor Surgeon"),
+            "compare two sets of prompts and edit the weights behind the difference")
+
         # -- worker thread --------------------------------------------------------
         self.worker_thread = QThread()
         self.controller = ExecutionController(self.gguf, self.tokenizer,
@@ -466,6 +505,8 @@ class TensorTraceShell(QObject):
         self.controller.idle.connect(self._on_idle, Qt.ConnectionType.QueuedConnection)
         self.controller.explained.connect(self._on_explained, Qt.ConnectionType.QueuedConnection)
         self.controller.checkpoint_ready.connect(self._on_checkpoint, Qt.ConnectionType.QueuedConnection)
+        self.controller.job_progress.connect(self._on_job_progress, Qt.ConnectionType.QueuedConnection)
+        self.controller.job_done.connect(self._on_job_done, Qt.ConnectionType.QueuedConnection)
         self.worker_thread.start()
 
         self._window.setWindowTitle(f"TensorTrace — {self.gguf.name}")
@@ -514,6 +555,7 @@ class TensorTraceShell(QObject):
         self._redraw_timer.timeout.connect(self._redraw)
 
         self._wire_shortcuts()
+        self.tabs.currentChanged.connect(self._tab_changed)
         if prompt.strip():
             self._tokenize()
 
@@ -560,6 +602,7 @@ class TensorTraceShell(QObject):
         bar = QToolBar("Views", self._window)
         bar.setMovable(False)
         self._window.addToolBar(bar)
+        self.view_bar = bar
         bar.addWidget(QLabel(" View: "))
         tips = {
             "overview": "the whole model at an angle",
@@ -610,7 +653,157 @@ class TensorTraceShell(QObject):
         self.highlight_label = QLabel()
         bar.addWidget(self.highlight_label)
 
+    # --------------------------------------------------------------- tabs
+
+    def _show_model(self) -> None:
+        """Bring the 3-D scene to the front, for anything that moves its camera."""
+        self.tabs.setCurrentWidget(self.viewport)
+
+    def _tab_changed(self, _index: int) -> None:
+        model = self.tabs.currentWidget() is self.viewport
+        self.view_bar.setEnabled(model)
+        self.renderer.paused = not model     # drawing a hidden scene is wasted
+        if model:
+            self._followed_layer = self._changed_layer = None
+            self._trace_stale = True
+            if self._last_event is not None:
+                self._redraw()
+            else:
+                self.renderer.update()
+            self._focus_viewport()
+        else:
+            self._sync_views()
+
+    def _moment(self) -> "Moment | None":
+        if self.shown is None or self._last_event is None or self._cursor < 0:
+            return None
+        return Moment(self.shown, self.last_point.token_pos, self.last_point.layer,
+                      self.diff)
+
+    def _sync_views(self) -> None:
+        """Update the tab in front, if it is one of the flat views."""
+        for view in (self.vectors, self.words, self.attention):
+            if self.tabs.currentWidget() is view.widget:
+                view.show_moment(self._moment())
+        if self.tabs.currentWidget() is self.words.widget:
+            self._work_out_words()
+
+    def _seek_to(self, position: int, layer: int) -> None:
+        if self.shown is not None and position < len(self.shown.starts):
+            self._stop_replay()
+            self._stop_play()
+            self._seek(self.shown.index_of(position, layer))
+
+    def _same_weights(self, recording: Recording) -> bool:
+        """Whether the weights in use are those the recording was made with."""
+        made = [label for label in recording.edits if label.startswith(PREFIX)]
+        return (recording.model["fingerprint"] == self._model_info["fingerprint"]
+                and made == self._surgery_labels())
+
+    def _surgery_labels(self) -> list[str]:
+        return [PREFIX + s.label for s in self.patch_table.surgeries]
+
+    def _word_directions(self, ids: list[int]):
+        """Where the stream must point to make these tokens likely."""
+        if not self._same_weights(self.shown):
+            return None
+        read, desc = self.controller.stepper.read, self.desc
+        scale = read(desc.output_norm)
+        return np.stack([read(desc.output or desc.token_embd, (i,)).reshape(-1) * scale
+                         for i in ids])
+
+    def _work_out_words(self) -> None:
+        """Fill in the Words tab, when the worker has nothing else to do."""
+        recording, positions = self.shown, self.words.missing
+        if not positions or self._pending or self.job_running:
+            return
+        if not self._same_weights(recording):
+            self._status("reading layers as words needs the weights this was recorded with")
+            return
+        stepper, decode = self.controller.stepper, self.tokenizer.decode
+
+        def work(progress, stop):
+            streams = np.concatenate([path(recording, p)[1:] for p in positions])
+            ids, chances = read_as_words(stepper, streams)
+            rows = [[(decode([int(i)]), float(c)) for i, c in zip(*row)]
+                    for row in zip(ids, chances)]
+            n = len(rows) // len(positions)
+            return {p: rows[k * n:(k + 1) * n] for k, p in enumerate(positions)}
+
+        def done(words, error: str) -> None:
+            if error:
+                self._status(error)
+                return
+            recording.words.update(words)
+            self._sync_views()
+        self.run_job("reading the layers as words", work, done)
+
+    # --------------------------------------------------------------- jobs
+
+    @property
+    def job_running(self) -> bool:
+        return self._job_done is not None
+
+    def run_job(self, title: str, work, done) -> bool:
+        """Run ``work(progress, stop)`` on the worker, then ``done(result, error)``
+        here. One at a time, and not while a run advances: ``False`` if refused."""
+        if self.job_running or self._pending or self._playing:
+            return False
+        self._job_done, self._job_title = done, title
+        self.controller.stop_explaining.set()
+        self.controller.stop_job.clear()
+        self._send("job", work)
+        self._status(title + "...")
+        return True
+
+    def stop_job(self) -> None:
+        self.controller.stop_job.set()
+
+    def _on_job_progress(self, text: str) -> None:
+        self._status(f"{self._job_title}: {text}")
+        if self.tabs.currentWidget() is self.surgeon.panel.widget:
+            self.surgeon.say(text)
+
+    def _on_job_done(self, result, error: str) -> None:
+        done, self._job_done = self._job_done, None
+        if self._status_text().startswith(self._job_title):
+            self._status(error or "ready")
+        done(result, error)
+        self.surgeon.sync()
+
+    def _busy_with_job(self) -> bool:
+        if self.job_running:
+            self._status(f"still {self._job_title}: wait, or stop it in the Tensor Surgeon tab")
+        return self.job_running
+
+    def show_comparison(self, diff: RecordingDiff) -> None:
+        """Put both recordings on the list and show B against A."""
+        self._stop_play()
+        for recording in (diff.a, diff.b):
+            if not any(recording is r for r in self.recordings.recordings):
+                self.recordings.recordings.append(recording)
+        self._show_recording(diff.b)
+        self._seek(len(diff.b) - 1)
+        self._begin_comparison(diff)
+
+    def open_object(self, kind: str, layer: int, index: int) -> None:
+        """Select a head or neuron in the scene and fly to it."""
+        self._show_model()
+        self._on_pick(self.graph.hit_of(_ROWS[kind], layer, index))
+        self._fly_to_selection()
+
+    def surgeries_changed(self, made: str = "") -> None:
+        """The weights differ now: say so wherever old results are shown."""
+        if made:
+            self._note_edit(PREFIX + made)
+        self._refresh_selection()
+        self.surgeon.sync()
+        self._status("weights changed: press Start to run a prompt with them")
+
+    # ------------------------------------------------------------- camera
+
     def _set_view(self, name: str) -> None:
+        self._show_model()
         self.follow_action.setChecked(False)
         self.changes_action.setChecked(False)
         self.highlight_label.clear()
@@ -645,6 +838,7 @@ class TensorTraceShell(QObject):
         if not found:
             self._status("nothing to show yet: run at least one layer first")
             return
+        self._show_model()
         self._stop_play()
         self.follow_action.setChecked(False)
         self.changes_action.setChecked(False)
@@ -664,6 +858,7 @@ class TensorTraceShell(QObject):
         if hit is None:
             self._status("click a sphere first")
             return
+        self._show_model()
         self.follow_action.setChecked(False)
         self.changes_action.setChecked(False)
         self.highlight_label.clear()
@@ -728,6 +923,8 @@ class TensorTraceShell(QObject):
 
     def _start(self) -> bool:
         """Begin a new run and stop at its first operation."""
+        if self._busy_with_job():
+            return False
         if not self._tokenize():
             return False
         needed = len(self.tokens) + self.generate_spin.value()
@@ -750,6 +947,8 @@ class TensorTraceShell(QObject):
 
     def _request(self, name: str, payload=None, long: bool = False) -> None:
         """A step control was used: start a run if needed, then advance."""
+        if self._busy_with_job():
+            return
         self._stop_play()
         self._go_live()
         if self._pending:
@@ -799,6 +998,8 @@ class TensorTraceShell(QObject):
 
     def _toggle_play(self) -> None:
         self._go_live()
+        if not self._playing and self._busy_with_job():
+            return
         if self._playing or self._long_run:
             self._stop_play()
             self.controller.interrupt.set()
@@ -852,6 +1053,7 @@ class TensorTraceShell(QObject):
         self.graph.set_chain([])
         self.chains.show_explanation(None, None)
         self._sync_timeline()
+        self._sync_views()
 
     def _end_comparison(self) -> None:
         self.diff = None
@@ -1021,10 +1223,14 @@ class TensorTraceShell(QObject):
         if self._long_run:
             self._status("still running: press F6 to pause, then compare")
             return
-        self.diff = RecordingDiff(a, b)
+        self._begin_comparison(RecordingDiff(a, b))
+
+    def _begin_comparison(self, diff: RecordingDiff) -> None:
+        self.diff = diff
         self.recordings.show_diff(self.diff)
         self.color_combo.setCurrentIndex(self.color_combo.findData("difference"))
         self._recolor()
+        self._sync_views()
         self._status("colors show the difference from A; click a line to go there")
 
     def _reference_passes(self) -> dict:
@@ -1087,6 +1293,7 @@ class TensorTraceShell(QObject):
         self._stop_play()
         if self.shown is None or position >= len(self.shown.starts):
             return
+        self._show_model()
         self._seek(self.shown.end_of(position))
         if kind is None:
             self.follow_action.setChecked(False)
@@ -1118,9 +1325,11 @@ class TensorTraceShell(QObject):
 
     def _request_traces(self, positions: list[int]) -> None:
         recording = self.shown
-        if recording.model["fingerprint"] != self._model_info["fingerprint"]:
+        if not self._same_weights(recording):
             self._status("tracing needs the weights this was recorded with: "
-                         f"open {recording.model['name']}")
+                         f"{recording.model['name']}, with the same surgeries")
+            return
+        if self._busy_with_job():
             return
         if self._pending:
             self._status("still running: pause first, then trace")
@@ -1174,7 +1383,7 @@ class TensorTraceShell(QObject):
         self._status(f"saved {path}")
 
     def _note_edit(self, label: str) -> None:
-        if self._active and self.live is not None:
+        if self._active and not self._finished and self.live is not None:
             self.live.edits.append(label)
             self.recordings.refresh(self.shown)
 
@@ -1248,6 +1457,9 @@ class TensorTraceShell(QObject):
         n = len(self.ledger)
         self.ledger.revert_all()
         self._refresh_edits()
+        if self.patch_table.surgeries and not self.job_running:
+            n += len(self.patch_table.surgeries)
+            self.surgeon.undo_all()
         self._status(f"reverted {n} edit(s) — pristine model state")
 
     def _refresh_edits(self) -> None:
@@ -1313,6 +1525,8 @@ class TensorTraceShell(QObject):
         self._status(f"rule added: {condition}")
 
     def _replay_diff(self) -> None:
+        if self._busy_with_job():
+            return
         self._stop_play()
         self._go_live()
         self._send("snapshot")
@@ -1372,7 +1586,8 @@ class TensorTraceShell(QObject):
         self.live = Recording(self._model_info, self.prompt_edit.text(),
                               self._prompt_tokens, self.tokenizer.decode)
         self.live.edits = ([record.label for record in self.ledger.active()]
-                           + [rule.label for rule in self.rule_engine.rules])
+                           + [rule.label for rule in self.rule_engine.rules]
+                           + self._surgery_labels())
         self.recordings.recordings.append(self.live)
         self._show_recording(self.live)
         self._clear_scene()
@@ -1422,6 +1637,7 @@ class TensorTraceShell(QObject):
         if self._trace_stale:
             self._refresh_selection()
         self.renderer.update()
+        self._sync_views()
         self.operations.show_event(self._last_event)
         point = self.last_point
         self.position_label.setText(
@@ -1453,6 +1669,7 @@ class TensorTraceShell(QObject):
             wait = 1.0 / self.speed_slider.value() - (time.monotonic() - self._last_step)
             self._play_timer.start(max(0, int(wait * 1000)))
         self._sync_play_button()
+        self._sync_views()
 
     def _on_finished(self) -> None:
         if not self._active:
@@ -1471,6 +1688,9 @@ class TensorTraceShell(QObject):
     def _status(self, text: str) -> None:
         self._window.statusBar().showMessage(text)
 
+    def _status_text(self) -> str:
+        return self._window.statusBar().currentMessage()
+
     # ------------------------------------------------------------ lifecycle
 
     def show(self) -> None:
@@ -1484,6 +1704,7 @@ class TensorTraceShell(QObject):
         self._redraw_timer.stop()
         self.controller.stop_explaining.set()
         self.controller.interrupt.set()
+        self.controller.stop_job.set()
         self.worker_thread.quit()
         self.worker_thread.wait(2000)
         if len(self.intervention_log):

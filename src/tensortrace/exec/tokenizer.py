@@ -92,5 +92,9 @@ class LlamaCppTokenizer:
     def encode(self, text: str) -> list[int]:
         return list(self._llm.tokenize(text.encode("utf-8"), add_bos=True))
 
+    def encode_special(self, text: str) -> list[int]:
+        """Encode text in which control tokens are spelled out (chat formats)."""
+        return list(self._llm.tokenize(text.encode("utf-8"), add_bos=False, special=True))
+
     def decode(self, ids: Sequence[int]) -> str:
         return self._llm.detokenize(list(ids)).decode("utf-8", errors="replace")

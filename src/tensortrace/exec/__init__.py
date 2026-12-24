@@ -22,6 +22,9 @@ from .recording import Recording, model_info
 from .explain import Explainer, Explanation, Part, chain_text, explanation_log, part_name
 from .model import LayerRoles, ModelDesc, Role
 from .stepper import ExecutionStepper
+from .batch import BatchRunner, KeepingStepper, Stopped, generate
+from .chat import ChatTokenizer
+from .lens import read_as_words
 from .tokenizer import CharTokenizer, LlamaCppTokenizer, Tokenizer
 
 __all__ = [
@@ -36,5 +39,6 @@ __all__ = [
     "Explainer", "Explanation", "Part", "chain_text", "explanation_log", "part_name",
     "LayerRoles", "ModelDesc", "Role",
     "ExecutionStepper",
+    "BatchRunner", "KeepingStepper", "Stopped", "generate", "ChatTokenizer", "read_as_words",
     "CharTokenizer", "LlamaCppTokenizer", "Tokenizer",
 ]

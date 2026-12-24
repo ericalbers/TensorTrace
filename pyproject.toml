@@ -27,6 +27,7 @@ viz = [
 ]
 tokenizer = [
     "llama-cpp-python>=0.2",
+    "jinja2>=3",
 ]
 
 [project.scripts]

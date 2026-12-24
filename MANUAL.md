@@ -561,6 +561,28 @@ tensortrace record MODEL --prompt "The capital of Germany is" --out germany.ttre
 tensortrace compare france.ttrec germany.ttrec
 ```
 
+#### The tabs above the scene
+
+All of them follow the timeline, the chips and a comparison, and work on live runs and
+on recordings. Clicking in one goes to that token and layer in all of them.
+
+- **Model** — the 3-D scene.
+- **Vectors** — each token's hidden state as a vector, flattened to three dimensions
+  (principal components). *Paths through the layers* draws every token's way from its
+  embedding to the last layer. *Vectors at one layer* draws arrows from zero, with the
+  directions of the likeliest next words in yellow. Drag to turn, use the wheel to zoom,
+  hover for lengths and the most similar tokens. The header says how much of the
+  differences the picture keeps (about 40% for a short prompt), so points that look close
+  may not be; the similarities in the tooltips use the full vectors. *Direction only* is
+  the default because the first token's vector is far longer than the others. While
+  comparing, recording A is drawn in orange.
+- **Words by layer** — the likeliest next word if the model stopped after each layer
+  (the "logit lens"). The last layer is the real prediction. Early layers often point at
+  nothing meaningful.
+- **Attention** — which tokens every head of the current layer reads; click a head to
+  enlarge it.
+- **Tensor Surgeon** — section 5.14.
+
 ### 5.11 Editing weights and activations (Part II)
 
 The edit layer overlays the read path without touching the model file.
@@ -680,6 +702,43 @@ the block scale moves). It is lossy and badged as such; the original block
 bytes are retained and undo restores the pristine block exactly.
 K-quant bakes report `supported=False` with a clear note (gguf-py 0.19 has
 no K-quant quantizer); the exact override remains active either way.
+
+### 5.14 Tensor Surgeon
+
+The last tab of `tensortrace ui` finds what separates two sets of prompts and edits the
+weights that produce it. This is the method known as abliteration.
+
+1. **Enter prompts**, one per line: in A the behavior to keep, in B the behavior to
+   remove. Make them as alike as possible in everything else, and use 10 or more per side.
+   *As chat messages* wraps them in the model's chat format; behaviors such as refusing
+   often do not appear without it.
+2. **Compare A and B** measures the hidden state at each prompt's last token. The chart
+   shows, per layer, how far the sets are apart, and from 3 prompts per side also how many
+   prompts are recognized when left out of the calculation (50% is chance). Click a layer
+   to choose it. With one prompt per side the difference includes topic and wording.
+3. **What writes it** lists the heads and neurons behind the difference at that layer.
+   **Map the first pair** runs one prompt of each side in full, shows where they part ways,
+   and opens them as a comparison in every other tab.
+4. **Remove direction** takes the direction out of everything the chosen layers write
+   (`attn_output` and `ffn_down`). *Keep what A's prompts share* leaves out the part that
+   ordinary prompts need; on Qwen3-0.6B, removing that too leaves the model unable to
+   answer at all. **Scale selected** instead weakens or silences chosen heads and neurons.
+5. **Before / after** lets the original and the edited weights answer the same prompts
+   (up to 6 per side). *Shift* is how much the first predicted token changed; for A it
+   should stay near 0. Edits made by clicking spheres are not part of this test.
+6. **Undo last**, **Undo all**, or **Save edited model...**
+
+Surgeries apply to every run started afterwards, are listed on its recording, and live in
+memory only. Saving writes a *new* GGUF file and reads it back to check it; the original
+cannot be overwritten. Changed tensors keep their format if it is F32, F16, Q8_0 or Q4_0.
+K-quants (Q4_K, Q6_K, ...) cannot be written, so those tensors become Q8_0 and the file
+grows (397 to 459 MB for Qwen3-0.6B-Q4_K_M).
+
+A direction found on a few prompts can affect other behavior too: test the edited model on
+prompts that you did not use. Mixture-of-experts models are not supported here yet.
+
+From Python: `analysis.surgeon` (`study`, `find_writers`, `try_out`),
+`edits.remove_direction`, `edits.scale_parts`, `gguf.export.export_model`.
 
 ---
 

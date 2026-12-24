@@ -75,13 +75,15 @@ class Recording:
         self.starts: list[int] = []             # each token's first event
         self.top: dict[int, list[tuple[int, str, float]]] = {}  # by token position
         self.explanations: dict[int, object] = {}               # by token position
+        self.words: dict[int, list[list[tuple[str, float]]]] = {}  # by token, by layer
         self.n_bytes = 0
         self._decode = decode
         self._passes: dict[int, dict[int, LayerPass]] = {}
 
     @classmethod
-    def of_run(cls, stepper, prompt: str, max_new_tokens: int = 0) -> "Recording":
-        """Run a prompt to the end and record it."""
+    def of_run(cls, stepper, prompt: str, max_new_tokens: int = 0,
+               stop: Callable[[], bool] = lambda: False) -> "Recording | None":
+        """Run a prompt to the end and record it; ``None`` if ``stop()`` came true."""
         from .flow import FlowTracer
 
         decode = stepper.tokenizer.decode
@@ -90,6 +92,8 @@ class Recording:
                         [(i, decode([i])) for i in ids], decode)
         tracer = FlowTracer(stepper)
         for ev in stepper.run(prompt, max_new_tokens=max_new_tokens):
+            if stop():
+                return None
             recording.append(tracer.trace(ev))
         return recording
 
@@ -131,6 +135,13 @@ class Recording:
         """Index of a token's last recorded event."""
         after = position + 1
         return (self.starts[after] if after < len(self.starts) else len(self.events)) - 1
+
+    def index_of(self, position: int, layer: int) -> int:
+        """Index of the last event of ``layer`` (-1: the embedding) for a token."""
+        index = self.starts[position]
+        while index < self.end_of(position) and self.events[index + 1].point.layer <= layer:
+            index += 1
+        return index
 
     def complete(self, position: int) -> bool:
         """Whether the token's pass reached its prediction."""

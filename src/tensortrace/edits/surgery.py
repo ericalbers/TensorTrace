@@ -1,0 +1,130 @@
+"""Weight surgery: whole-matrix edits, kept beside the weights as small recipes.
+
+A :class:`Surgery` changes complete weight matrices without storing them. Each
+of its changes is either a product of two thin matrices added to the weights,
+or a factor on a block of columns, so any row or column slice can be computed
+when it is read. The model file is never touched; writing an edited copy is
+the job of :mod:`tensortrace.gguf.export`.
+
+The matrices that matter are the *writers*: the attention output and the
+feed-forward down projections are the only ones that add to the stream. Each
+of their columns is what one head value or one neuron writes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Iterable
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from tensortrace.exec.model import ModelDesc
+
+#: Recordings list the surgeries they were made with under this prefix.
+PREFIX = "Surgery: "
+
+
+@dataclass(frozen=True, eq=False)
+class LowRank:
+    """``weights + left @ right``; for a 1-D tensor ``right`` is ``(1, 1)``."""
+
+    tensor: str
+    left: np.ndarray      # (rows, k)
+    right: np.ndarray     # (k, columns)
+
+    def apply(self, values: np.ndarray, index: tuple[slice, ...]) -> np.ndarray:
+        if values.ndim == 1:
+            return values + (self.left[index[0]] @ self.right)[:, 0]
+        return values + self.left[index[0]] @ self.right[:, index[1]]
+
+
+@dataclass(frozen=True, eq=False)
+class ScaleColumns:
+    """Columns ``start:stop`` multiplied by ``factor``."""
+
+    tensor: str
+    start: int
+    stop: int
+    factor: float
+
+    def apply(self, values: np.ndarray, index: tuple[slice, ...]) -> np.ndarray:
+        first = index[1].start or 0
+        lo = max(self.start - first, 0)
+        hi = min(self.stop - first, values.shape[1])
+        if lo >= hi:
+            return values
+        values = values.copy()
+        values[:, lo:hi] *= np.float32(self.factor)
+        return values
+
+
+@dataclass(frozen=True, eq=False)
+class Surgery:
+    label: str
+    changes: tuple[LowRank | ScaleColumns, ...]
+
+    @property
+    def tensors(self) -> set[str]:
+        return {change.tensor for change in self.changes}
+
+
+def check_supported(model: "ModelDesc") -> None:
+    """Raise ``ValueError`` for models whose writers are not plain matrices."""
+    if any(roles.is_moe for roles in model.layers):
+        raise ValueError("weight surgery does not support mixture-of-experts models yet")
+
+
+def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
+                     direction: np.ndarray, layers: Iterable[int],
+                     strength: float = 1.0, embeddings: bool = False,
+                     label: str = "") -> Surgery:
+    """Stop ``layers`` from writing along ``direction``.
+
+    Every column of their writers loses ``strength`` times its component along
+    the direction: 1 removes it, 2 mirrors it, a negative strength amplifies
+    it. ``read(tensor, optional=False)`` must return the weights with the
+    surgeries already made, or ``None`` for an optional tensor that is absent. ``embeddings`` treats the token vectors the same way; where the
+    model reuses them as output weights, that also changes how it scores words.
+    """
+    check_supported(model)
+    unit = np.asarray(direction, dtype=np.float32).reshape(-1)
+    size = float(np.linalg.norm(unit))
+    if not np.isfinite(size) or size < 1e-12:
+        raise ValueError("this direction is zero: the prompts do not differ there")
+    unit = unit / size
+    column = unit[:, None]
+    changes: list[LowRank] = []
+    for layer in layers:
+        roles = model.layers[layer]
+        for name in (roles.attn_o, roles.ffn_down):
+            weights = read(name)
+            changes.append(LowRank(name, column, -strength * (unit @ weights)[None, :]))
+            bias_name = name.replace(".weight", ".bias")
+            bias = read(bias_name, optional=True) if bias_name != name else None
+            if bias is not None:
+                amount = np.array([[-strength * float(unit @ bias)]], dtype=np.float32)
+                changes.append(LowRank(bias_name, column, amount))
+    if embeddings:
+        name = model.token_embd
+        changes.append(LowRank(name, -strength * (read(name) @ unit)[:, None],
+                               unit[None, :]))
+    return Surgery(label or f"remove a direction at {strength:.0%}", tuple(changes))
+
+
+def scale_parts(model: "ModelDesc", parts: Iterable[tuple[str, int, int]],
+                factor: float) -> Surgery:
+    """Multiply what heads and neurons write: ``parts`` are (kind, layer, index)."""
+    check_supported(model)
+    changes, names = [], []
+    for kind, layer, index in parts:
+        roles = model.layers[layer]
+        width = model.head_dim if kind == "head" else 1
+        tensor = roles.attn_o if kind == "head" else roles.ffn_down
+        changes.append(ScaleColumns(tensor, index * width, (index + 1) * width, factor))
+        names.append(f"L{layer} {'head' if kind == 'head' else 'neuron'} {index}")
+    if not changes:
+        raise ValueError("no heads or neurons chosen")
+    shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+    what = "silence" if factor == 0 else f"scale by {factor:g}:"
+    return Surgery(f"{what} {shown}", tuple(changes))

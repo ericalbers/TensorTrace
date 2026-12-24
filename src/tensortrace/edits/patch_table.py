@@ -23,6 +23,7 @@ from numpy.typing import NDArray
 from .apply import apply_many, apply_record
 from .lifetime import should_expire
 from .records import EditOp, EditRecord, Lifetime
+from .surgery import Surgery
 
 if TYPE_CHECKING:
     from tensortrace.exec.events import ExecPoint
@@ -55,7 +56,38 @@ class PatchTable:
         self._slices: dict[str, list[EditRecord]] = {}
         self._order: list[EditRecord] = []  # insertion order for apply_many
         self._baked: dict[tuple[str, int], bytes] = {}  # bake-into-block bytes
+        self._surgeries: tuple[Surgery, ...] = ()   # in the order they were made
         self._lock = threading.RLock()
+
+    # ----------------------------------------------------------- surgery
+
+    @property
+    def surgeries(self) -> tuple[Surgery, ...]:
+        return self._surgeries
+
+    def add_surgery(self, surgery: Surgery) -> None:
+        """Change whole matrices from now on. Point edits apply on top."""
+        with self._lock:
+            self._surgeries += (surgery,)
+
+    def undo_surgery(self) -> Surgery | None:
+        """Take back the latest one; later ones were computed from earlier ones."""
+        with self._lock:
+            if not self._surgeries:
+                return None
+            last = self._surgeries[-1]
+            self._surgeries = self._surgeries[:-1]
+            return last
+
+    def clear_surgeries(self) -> None:
+        with self._lock:
+            self._surgeries = ()
+
+    def surgeries_only(self) -> "PatchTable":
+        """A table with the same surgeries and no other edits."""
+        clone = PatchTable()
+        clone._surgeries = self._surgeries
+        return clone
 
     # ------------------------------------------------------------ baking
 
@@ -137,6 +169,7 @@ class PatchTable:
             self._slices.clear()
             self._order.clear()
             self._baked.clear()
+            self._surgeries = ()
 
     def copy(self, replay_from: "ExecPoint | None" = None) -> "PatchTable":
         """Deep-enough copy for branch replays (records are immutable).
@@ -147,7 +180,7 @@ class PatchTable:
         """
         from dataclasses import replace
 
-        clone = PatchTable()
+        clone = self.surgeries_only()
         with self._lock:
             for record in self._order:
                 if replay_from is not None and record.lifetime == Lifetime.TOKEN:
@@ -220,7 +253,7 @@ class PatchTable:
                     yield record
 
     def is_clean(self) -> bool:
-        return len(self._order) == 0
+        return len(self._order) == 0 and not self._surgeries
 
     def __len__(self) -> int:
         return len(self._order)
@@ -255,6 +288,15 @@ class PatchTable:
                 for i, s in enumerate(index)
             )
             records = self.overlaps(tensor, index)
+            surgeries = self._surgeries
+        ranges = None
+        for surgery in surgeries:
+            for change in surgery.changes:
+                if change.tensor == tensor:
+                    ranges = ranges or tuple(
+                        slice(int(s), int(s) + 1) if not isinstance(s, slice) else s
+                        for s in index)
+                    values = change.apply(values, ranges)
         if not records:
             return values
         return apply_many(records, values, index)

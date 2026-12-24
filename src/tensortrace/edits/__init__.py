@@ -13,6 +13,7 @@ from .patch_export import decode_patch_block, export_patch, load_patch
 from .patch_table import PatchTable
 from .records import EditOp, EditRecord, EditScope, Lifetime
 from .rules import RuleEngine, TampRule
+from .surgery import Surgery, remove_direction, scale_parts
 from .script import load_script, record_from_dict, record_to_dict, save_script
 
 __all__ = [
@@ -40,4 +41,7 @@ __all__ = [
     "export_patch",
     "load_patch",
     "decode_patch_block",
+    "Surgery",
+    "remove_direction",
+    "scale_parts",
 ]

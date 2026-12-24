@@ -1,0 +1,187 @@
+"""Running many prompts at once, for measurements.
+
+The stepper decodes every weight again for every token, which is what makes
+each operation inspectable, and slow. Here all tokens of all prompts go
+through a layer together, so each weight is decoded once per pass. The math is
+the stepper's (the tests compare them); there are no events, and only edits to
+weights apply, not edits to activations.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Callable
+
+import numpy as np
+
+from . import ops
+from .stepper import ExecutionStepper
+
+if TYPE_CHECKING:
+    from tensortrace.edits import PatchTable
+    from tensortrace.gguf import GGUFFile
+
+
+def _free_memory() -> int:
+    """Bytes that can be used without swapping; 0 where that is unknown."""
+    try:
+        with open("/proc/meminfo") as lines:
+            for line in lines:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+class KeepingStepper(ExecutionStepper):
+    """A stepper that holds on to decoded weights, for repeated passes.
+
+    It uses at most a third of the memory that was free when it was made; what
+    does not fit is decoded each time. The edits must not change meanwhile.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._kept: dict[tuple[str, str], np.ndarray] = {}
+        self._room = _free_memory() // 3
+
+    def read(self, tensor: str, index=None) -> np.ndarray:
+        key = (tensor, repr(index))
+        values = self._kept.get(key)
+        if values is None:
+            values = super().read(tensor, index)
+            if values.nbytes <= self._room:
+                self._room -= values.nbytes
+                values.flags.writeable = False      # everyone gets the same array
+                self._kept[key] = values
+        return values
+
+
+class Stopped(Exception):
+    """The caller's ``stop()`` asked for an early end."""
+
+
+class BatchRunner:
+    """A set of prompts and their attention caches.
+
+    ``on_layer(layer, neurons, heads, stream)`` receives, for the last new
+    token of every prompt, its neurons ``(prompts, neurons)``, head outputs
+    ``(prompts, heads, head_dim)`` and the stream leaving the layer.
+
+    ``keep_weights`` makes further passes much faster (:class:`KeepingStepper`).
+    """
+
+    def __init__(self, gguf: "GGUFFile", tokenizer, patch_table: "PatchTable | None" = None,
+                 stop: Callable[[], bool] = lambda: False,
+                 keep_weights: bool = False) -> None:
+        kind = KeepingStepper if keep_weights else ExecutionStepper
+        self.stepper = kind(gguf, tokenizer, patch_table=patch_table, max_kv=1)
+        self.model = self.stepper.model
+        if any(roles.is_moe for roles in self.model.layers):
+            raise ValueError("mixture-of-experts models are not supported here yet")
+        self.stop = stop
+        self.lengths: list[int] = []
+        self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
+
+    def begin(self, prompts: list[list[int]], on_layer=None) -> np.ndarray:
+        """Run whole prompts (token ids); returns each one's next-token scores."""
+        if not prompts or not all(prompts):
+            raise ValueError("every prompt needs at least one token")
+        self.lengths = [0] * len(prompts)
+        self._cache = [{} for _ in prompts]
+        return self.extend(list(range(len(prompts))), prompts, on_layer)
+
+    def extend(self, which: list[int], new: list[list[int]], on_layer=None) -> np.ndarray:
+        """Append ``new[i]`` to prompt ``which[i]``; returns their next-token scores."""
+        read, model, project = self.stepper.read, self.model, self._project
+        for p, ids in zip(which, new):
+            if self.lengths[p] + len(ids) > model.context_length:
+                raise ValueError("a prompt is longer than the model's context")
+        ends = np.cumsum([len(ids) for ids in new])
+        spans = [slice(end - len(ids), end) for ids, end in zip(new, ends)]
+        last = ends - 1
+        positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + len(ids))
+                                    for p, ids in zip(which, new)])
+        x = np.stack([read(model.token_embd, (int(i),)).reshape(-1)
+                      for ids in new for i in ids])
+        style = "neox" if model.architecture.startswith("qwen") else "interleaved"
+        cos, sin = self.stepper._cos, self.stepper._sin
+        head_dim = model.head_dim
+
+        for roles in model.layers:
+            if self.stop():
+                raise Stopped
+            h = ops.rms_norm(x, read(roles.attn_norm), model.norm_eps, axis=-1)
+            q = project(roles.attn_q, h).reshape(-1, model.n_heads, head_dim)
+            k = project(roles.attn_k, h).reshape(-1, model.n_kv_heads, head_dim)
+            v = project(roles.attn_v, h).reshape(-1, model.n_kv_heads, head_dim)
+            if roles.attn_q_norm is not None:
+                q = ops.rms_norm(q, read(roles.attn_q_norm), model.norm_eps, axis=-1)
+            if roles.attn_k_norm is not None:
+                k = ops.rms_norm(k, read(roles.attn_k_norm), model.norm_eps, axis=-1)
+            q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
+            q = ops.rope_apply(q, positions, cos, sin, style=style)
+            k = ops.rope_apply(k, positions, cos, sin, style=style)
+            mixed = np.empty((len(x), model.n_heads, head_dim), dtype=np.float32)
+            for p, span in zip(which, spans):
+                keys, values = k[:, span], v[:, span]
+                if roles.index in self._cache[p]:
+                    old = self._cache[p][roles.index]
+                    keys = np.concatenate([old[0], keys], axis=1)
+                    values = np.concatenate([old[1], values], axis=1)
+                self._cache[p][roles.index] = (keys, values)
+                keys = ops.repeat_kv(keys, model.n_kv_repeat)
+                values = ops.repeat_kv(values, model.n_kv_repeat)
+                scores = q[:, span] @ keys.transpose(0, 2, 1) / np.sqrt(np.float32(head_dim))
+                queries, seen = scores.shape[1:]
+                future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
+                scores[:, future] = -np.inf
+                mixed[span] = (ops.softmax(scores) @ values).transpose(1, 0, 2)
+            x = x + project(roles.attn_o, mixed.reshape(len(x), -1))
+
+            h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
+            neurons = project(roles.ffn_up, h)
+            neurons = (ops.silu(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
+                       else ops.silu(neurons))
+            x = x + project(roles.ffn_down, neurons)
+            if on_layer is not None:
+                on_layer(roles.index, neurons[last], mixed[last], x[last])
+
+        for p, ids in zip(which, new):
+            self.lengths[p] += len(ids)
+        h = ops.rms_norm(x[last], read(model.output_norm), model.norm_eps, axis=-1)
+        return project(model.output or model.token_embd, h, self.stepper.logits_chunk)
+
+    def _project(self, tensor: str, x: np.ndarray, chunk: int = 0) -> np.ndarray:
+        rows = self.stepper.gguf.tensor_infos[tensor].shape[0]
+        chunk = chunk or self.stepper.chunk_size
+        out = np.empty((len(x), rows), dtype=np.float32)
+        for start in range(0, rows, chunk):
+            stop = min(start + chunk, rows)
+            out[:, start:stop] = x @ self.stepper.read(tensor, (slice(start, stop),)).T
+        bias = self.stepper._bias(tensor)
+        return out if bias is None else out + bias
+
+
+def generate(runner: BatchRunner, prompts: list[list[int]], count: int,
+             on_step: Callable[[list[list[int]]], None] = lambda written: None,
+             ) -> tuple[list[list[int]], np.ndarray]:
+    """Continue every prompt by its likeliest tokens, up to ``count`` each.
+
+    Returns the new ids and the scores after each prompt's last own token.
+    """
+    first = scores = runner.begin(prompts)
+    written: list[list[int]] = [[] for _ in prompts]
+    active = list(range(len(prompts)))
+    for step in range(count):
+        chosen = np.argmax(scores, axis=1)
+        going = [(p, int(i)) for p, i in zip(active, chosen)
+                 if int(i) != runner.stepper.tokenizer.eos_token_id]
+        for p, i in going:
+            written[p].append(i)
+        on_step(written)
+        if not going or step == count - 1:
+            break
+        active = [p for p, _ in going]
+        scores = runner.extend(active, [[i] for _, i in going])
+    return written, first

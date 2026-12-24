@@ -405,6 +405,7 @@ class SceneRenderer:
         else:
             self.plotter = pv.Plotter(off_screen=off_screen, window_size=window_size)
         self.plotter.set_background(background)
+        self.paused = False      # while the scene is hidden, updates do nothing
 
         self._meshes: dict[tuple[RowKind, int], object] = {}
         self._row_actors: dict[tuple[RowKind, int], object] = {}
@@ -762,6 +763,8 @@ class SceneRenderer:
 
     def update(self) -> None:
         """Push the scene graph's current state into the VTK actors (in place)."""
+        if self.paused:
+            return
         for (kind, layer), row in self.graph.rows.items():
             key = (kind, layer)
             mesh = self._meshes[key]

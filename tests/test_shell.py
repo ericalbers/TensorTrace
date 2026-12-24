@@ -438,6 +438,133 @@ os._exit(0)
 """
 
 
+_TABS_SCRIPT = _RECORDING_SCRIPT.split("# a run is recorded")[0] + """
+from PySide6.QtCore import QPointF
+from tensortrace.gguf import GGUFFile
+
+def tab(name):
+    index = next(i for i in range(shell.tabs.count()) if shell.tabs.tabText(i) == name)
+    QTest.mouseClick(shell.tabs.tabBar(), Qt.MouseButton.LeftButton,
+                     pos=shell.tabs.tabBar().tabRect(index).center())
+    assert shell.tabs.currentIndex() == index
+    QTest.qWait(20)
+
+def job():
+    wait(lambda: not shell.job_running, "job did not end")
+
+assert [shell.tabs.tabText(i) for i in range(5)] == [
+    "Model", "Vectors", "Words by layer", "Attention", "Tensor Surgeon"]
+for name in ("Vectors", "Words by layer", "Attention", "Model"):
+    tab(name)                                   # nothing has run yet
+shell.generate_spin.setValue(0)
+first = run("abc")
+
+# vectors: both pictures, turning them, and going to a clicked point
+tab("Vectors")
+assert shell.renderer.paused and not shell.view_bar.isEnabled()
+view = shell.vectors
+assert len(view._lines) == 3 and len(view._lines[2]["points"]) == 3
+view.canvas.grab()
+spot, line, i = next(s for s in view._spots if s[1]["position"] == 1 and s[2] == 1)
+assert "token 2" in view.describe(spot) and "similar" in view.describe(spot)
+view._seek(1, 0)
+assert (shell.last_point.token_pos, shell.last_point.layer) == (1, 0)
+assert len(view._lines) == 2 and len(view._lines[1]["points"]) == 2
+view.slider.setValue(1)
+assert shell.last_point.layer == 1
+shell._seek(len(first) - 1)
+view.mode.setCurrentIndex(1)
+assert sum(l["layers"] is None for l in view._lines) == 3      # word directions
+turn = view._turn
+QTest.mousePress(view.canvas, Qt.MouseButton.LeftButton, pos=view.canvas.rect().center())
+QTest.mouseMove(view.canvas, view.canvas.rect().center() + QPointF(40, 9).toPoint())
+QTest.mouseRelease(view.canvas, Qt.MouseButton.LeftButton)
+view.canvas.grab()
+
+# words by layer are worked out when the tab is opened; a click goes there
+tab("Words by layer"); job()
+table = shell.words.table
+assert (table.rowCount(), table.columnCount()) == (2, 3) and sorted(first.words) == [0, 1, 2]
+assert first.words[2][-1][0][0] == first.top[2][0][1]
+shell.words.table.cellClicked.emit(1, 0)
+assert (shell.last_point.token_pos, shell.last_point.layer) == (0, 0)
+shell._seek(len(first) - 1)
+
+# attention: all heads, then one
+tab("Attention")
+view = shell.attention
+view.canvas.grab()
+assert view.maps.shape == (4, 3, 3) and len(view._boxes) == 4
+assert np.allclose(np.nansum(view.maps, axis=2), 1, atol=1e-5)
+view.clicked(view._boxes[2].center()); view.canvas.grab()
+assert view.head == 2 and "head 2" in view.describe(view._boxes[0].center())
+view.clicked(QPointF(2, 2)); assert view.head is None
+
+# anything that moves the camera comes back to the model
+shell._visit(1, "ffn", 0, 3)
+assert shell.tabs.currentIndex() == 0 and not shell.renderer.paused
+
+# surgeon: compare two sets, look at the parts, map the first pair
+tab("Tensor Surgeon")
+desk, panel = shell.surgeon, shell.surgeon.panel
+assert not panel.chat.isEnabled() and not panel.remove_button.isEnabled()
+click(panel.study_button); assert "at least one" in panel.message.text()
+panel.prompts["A"].setPlainText("abc\\ndea\\nbca")
+panel.prompts["B"].setPlainText("xyz\\nzyw\\nwxx")
+click(panel.study_button); assert shell.job_running
+click(shell.start_button); assert shell.live is first           # refused while busy
+wait(lambda: panel.writers.rowCount(), "no writers"); job()
+panel.chart.canvas.grab()
+panel.chart.clicked(QPointF(panel.chart.canvas.width() - 10, 50)); job()
+assert panel.layer.value() == 1 and panel.writers.rowCount()
+click(panel.map_button); job()
+assert shell.diff is panel.map.diff and panel.map.values.shape == (2, 3)
+panel.map.canvas.grab()
+tab("Vectors"); shell.vectors.mode.setCurrentIndex(0)
+assert any(l["a_side"] for l in shell.vectors._lines)
+shell.vectors.canvas.grab()
+tab("Tensor Surgeon")
+panel.map.clicked(panel.map._box().center())
+assert shell.tabs.currentIndex() == 0 and shell.diff is not None
+tab("Tensor Surgeon")
+
+# operate, test, run with it, save it, undo it
+panel.strength.setValue(300)
+click(panel.remove_button); job()
+assert len(shell.patch_table.surgeries) == 1 and panel.done.count() == 1
+panel.pages.setCurrentIndex(0)
+panel.writers.selectRow(0)
+click(panel.scale_button); job()
+assert len(shell.patch_table.surgeries) == 2
+panel.count.setValue(3)
+click(panel.test_button); job()
+assert panel.trials.rowCount() == 6, panel.message.text()
+edited = run("abc")
+assert len(edited.edits) == 2 and edited.edits[0].startswith("Surgery: ")
+assert not np.allclose(edited.logits(2), first.logits(2))
+shell._show_recording(first); shell._seek(len(first) - 1)
+shell._trace_prediction()                       # made with other weights
+assert not first.explanations and "same surgeries" in shell._status_text()
+desk.export(sys.argv[2] + "/new.gguf"); job()
+assert "wrote" in panel.message.text(), panel.message.text()
+with GGUFFile(sys.argv[2] + "/new.gguf") as copy:
+    assert len(copy.tensor_infos) == len(shell.gguf.tensor_infos)
+desk.export(sys.argv[1]); job()
+assert "never overwritten" in panel.message.text()
+click(panel.undo_button); assert len(shell.patch_table.surgeries) == 1
+click(panel.clear_button); assert shell.patch_table.is_clean()
+assert np.array_equal(run("abc").logits(2), first.logits(2))
+
+# a job can be stopped, and closing during one is safe
+panel.count.setValue(40)
+desk._job("sleeping", lambda progress, stop: [time.sleep(.01) for _ in iter(stop, True)],
+          lambda result: desk.say("ended"))
+click(panel.stop_button); job(); assert panel.message.text() == "ended"
+print("SHELL-OK", flush=True)
+os._exit(0)
+"""
+
+
 def _run_script(script: str, *args, scale: str = "1") -> None:
     import subprocess
     import sys
@@ -460,3 +587,8 @@ def test_shell_end_to_end(llama_model_path: Path, scale: str) -> None:
 def test_recordings_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
     """Record, scrub, replay, trace, save, open and compare in the real window."""
     _run_script(_RECORDING_SCRIPT, llama_model_path, tmp_path)
+
+
+def test_tabs_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
+    """Every tab above the scene, and a whole operation in the Tensor Surgeon."""
+    _run_script(_TABS_SCRIPT, llama_model_path, tmp_path)
