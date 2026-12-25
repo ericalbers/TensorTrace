@@ -98,13 +98,14 @@ tensortrace/
 │   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections
 │   ├── activity.py         # which neurons and heads write a word's vector
+│   ├── common_ground.py    # two models: which layers correspond, and a map between them
 │   ├── roles.py            # what every layer, head and neuron mostly does
 │   ├── probe.py, ablation.py        # the probe and ablate commands
 │   └── intervention_log.py
 ├── ui/
 │   ├── shell.py            # main window and ExecutionController
 │   ├── views.py            # Vectors, Words by layer, Attention
-│   ├── latent_space.py, layer_roles.py, surgeon.py  # the tabs with their own data
+│   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py  # the tabs with their own data
 │   ├── word_light.py       # lighting up a word in the scene
 │   ├── inspector.py        # the Inspector and edit bar
 │   └── token_strip.py, scope_selector.py, ledger_view.py (empty)

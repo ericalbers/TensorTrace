@@ -70,6 +70,7 @@ try:
         QToolButton, QVBoxLayout, QWidget,
     )
 
+    from .common_ground import CommonGroundTab
     from .flow_panels import OperationBar, PredictionPanel
     from .latent_space import LatentSpace
     from .layer_roles import LayerRoles
@@ -497,6 +498,7 @@ class TensorTraceShell(QObject):
         self.surgeon = SurgeonDesk(self)
         self.latent = LatentSpace(self)
         self.roles = LayerRoles(self)
+        self.common = CommonGroundTab(self)
         for title, view, tip in (
                 ("Vectors", self.vectors, "each token's hidden state as a vector"),
                 ("Words by layer", self.words, "what each layer would predict"),
@@ -509,6 +511,9 @@ class TensorTraceShell(QObject):
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.roles.widget, "Layers && heads"),
             "what every layer, head and neuron mostly does")
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.common.widget, "Common ground"),
+            "how far another model's latent space maps onto this one's")
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.surgeon.panel.widget, "Tensor Surgeon"),
             "compare two sets of prompts and edit the weights behind the difference")
@@ -602,6 +607,12 @@ class TensorTraceShell(QObject):
             self._status("warning: llama.cpp tokenizer unavailable; using the "
                          "char fallback (synthetic models only)")
             return CharTokenizer(vocab)
+
+    def tokenizer_for(self, gguf: GGUFFile):
+        """A tokenizer for another model, of the kind this one uses."""
+        if isinstance(self.tokenizer, CharTokenizer):
+            return CharTokenizer(gguf.tensor_infos["token_embd.weight"].shape[0])
+        return LlamaCppTokenizer(str(gguf.path))
 
     def _wire_shortcuts(self) -> None:
         from PySide6.QtGui import QKeySequence, QShortcut
@@ -765,6 +776,8 @@ class TensorTraceShell(QObject):
             self.latent.opened()
         elif self.tabs.currentWidget() is self.roles.widget:
             self.roles.opened()
+        elif self.tabs.currentWidget() is self.common.widget:
+            self.common.sync()
         else:
             self._sync_views()
 
@@ -861,6 +874,8 @@ class TensorTraceShell(QObject):
             self.latent.say(f"{self._job_title}: {text}")
         elif self.tabs.currentWidget() is self.roles.widget:
             self.roles.say(f"{self._job_title}: {text}")
+        elif self.tabs.currentWidget() is self.common.widget:
+            self.common.say(f"{self._job_title}: {text}")
 
     def _on_job_done(self, result, error: str) -> None:
         done, self._job_done = self._job_done, None
@@ -870,6 +885,7 @@ class TensorTraceShell(QObject):
         self.surgeon.sync()
         self.latent.sync()
         self.roles.sync()
+        self.common.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:

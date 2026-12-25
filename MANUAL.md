@@ -605,6 +605,7 @@ runs and on recordings. Clicking in one goes to that token and layer in all of t
 - **Latent space** — a list of words as vectors, described below. It does not follow
   the timeline.
 - **Layers & heads** — what every layer, head and neuron mostly does, described below.
+- **Common ground** — this model against another one, described below.
 - **Tensor Surgeon** — section 5.14.
 
 #### Latent space: how close are two words?
@@ -694,6 +695,34 @@ How far to trust it:
 
 After a Tensor Surgeon edit, press **Measure again**. Mixture-of-experts models are not
 supported here.
+
+#### Common ground: do two models understand alike?
+
+Two models can have different sizes, layers and tokens, but both can read the same text. This
+tab reads the same words with both, and finds out how far one's vectors can be translated into
+the other's. That is the first step towards combining two models.
+
+1. Press **Compare with model...** and choose a second `.gguf` file. Small models take about a
+   minute and several GB of memory.
+2. **The grid on the left** has a square for every pair of layers. It is light where both models
+   find the same words alike. The orange line pairs up the layers. This needs no translation.
+3. **The map in the middle** shows words of both models in one space, after a linear map from
+   this model's layer to the other's. A dot inside its ring is a word that landed in the right
+   place. Click a square of the grid to see another pair of layers.
+4. **The list on the right** says how many words landed nearest to themselves, by group, and
+   which went furthest astray.
+
+Every word is translated by a map that was made without it. Compare the match rate with the two
+controls: a map from *spelling alone*, and one from pairs that were *mixed up*. Only what lies
+above the spelling rate shows a shared understanding.
+
+**Use running text...** compares on a text file of 300 words or more. This is the harder test,
+because the same word must be told apart in different places, which takes context. For merging,
+trust it more than single words.
+
+A good match means that the two spaces have the same layout. It does not promise that a merged
+model would work. Edits and surgeries are left out, and mixture-of-experts models are not
+supported. On the command line: `tensortrace align MODEL OTHER --text FILE`.
 
 ### 5.11 Editing weights and activations (Part II)
 
@@ -885,8 +914,8 @@ come from the same model. Section 5.10 has an example.
 ### 5.17 Tools for scripts and LLM agents
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
-`tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look` and
-`tensortrace survey` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
+`tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
+`tensortrace survey` and `tensortrace align` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
 them together.
 
 | Command | Does |
@@ -899,6 +928,7 @@ them together.
 | `explain MODEL --prompt TEXT` | which heads and neurons produced a prediction, and what silencing each does |
 | `look MODEL L16.H14 L18.N2549` | what single heads and neurons respond to and write |
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
+| `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
 | `log TESTS` | list the patches scored so far, or restore one |
 
 Prompts can be given as text or as `@file` with one prompt per line. `ask`, `contrast` and

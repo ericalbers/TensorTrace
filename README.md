@@ -169,6 +169,7 @@ what separates two sets of prompts, removes it from the weights, and can save th
 | Attention | every head's attention map |
 | Latent space | how a list of words is grouped, and how close two words are |
 | Layers & heads | what every layer, head and neuron mostly does |
+| Common ground | how far another model's latent space maps onto this one's |
 | Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
 
 Scripts and LLM agents can study, patch and score a model with JSON commands or over MCP: see

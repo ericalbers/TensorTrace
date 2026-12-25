@@ -109,7 +109,7 @@ def word_vectors(gguf: "GGUFFile", tokenizer, words: list[str],
     new = [w for w in dict.fromkeys([*starters, *words]) if w not in have]
     states = np.zeros((0, 0, 0), dtype=np.float32)
     if new:
-        states = _read(gguf, tokenizer, new, table, stop, progress)
+        states = read_states(gguf, tokenizer, new, table, stop, progress)
     average = known.average if known is not None else states[:len(starters)].mean(axis=0)
     fresh = {w: i for i, w in enumerate(new)}
     out = np.empty((len(words), *average.shape), dtype=np.float16)
@@ -119,13 +119,17 @@ def word_vectors(gguf: "GGUFFile", tokenizer, words: list[str],
     return WordVectors(list(words), out, average)
 
 
-def _read(gguf, tokenizer, words, table, stop, progress) -> np.ndarray:
-    """Hidden states ``(words, layers + 1, channels)`` at each word's last token."""
+def read_states(gguf, tokenizer, words, table=None, stop=lambda: False,
+                progress=lambda text: None, base=None) -> np.ndarray:
+    """Hidden states ``(words, layers + 1, channels)`` at each word's last token.
+
+    ``base`` shares the decoded weights of an open model."""
     stepper = ExecutionStepper(gguf, tokenizer, patch_table=table, max_kv=1)
     model = stepper.model
     runner = None
     if not any(roles.is_moe for roles in model.layers):
-        runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True)
+        runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
+                             base=base)
     depths = len(model.layers) + 1 if runner is not None else 1
     states = np.empty((len(words), depths, model.hidden_dim), dtype=np.float32)
     lead = tokenizer.encode(SENTENCE)

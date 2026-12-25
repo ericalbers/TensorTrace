@@ -103,8 +103,9 @@ inside the function, to avoid a circular import.
 | where spheres and arcs go | `scene/scene_graph.py`; drawing them is `scene/render.py` |
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
 | the window, buttons and threads | `ui/shell.py` |
-| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/surgeon.py` |
+| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
+| comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
 | the command line | `cli.py`; the JSON commands for agents are in `tools.py`, served over MCP by `serve.py` |
 | patch files and their scores | `edits/recipe.py`, `analysis/evaluate.py`, `analysis/attempts.py` |
@@ -822,7 +823,7 @@ ruff check .
 ## 11. Known gaps
 
 - **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the
-  Layers & heads tab too, the Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
+  Layers & heads tab and Common ground too, the Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.
 

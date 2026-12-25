@@ -485,9 +485,9 @@ def tab(name):
 def job():
     wait(lambda: not shell.job_running, "job did not end")
 
-assert [shell.tabs.tabText(i) for i in range(7)] == [
+assert [shell.tabs.tabText(i) for i in range(8)] == [
     "Model", "Vectors", "Words by layer", "Attention", "Latent space",
-    "Layers && heads", "Tensor Surgeon"]
+    "Layers && heads", "Common ground", "Tensor Surgeon"]
 for name in ("Vectors", "Words by layer", "Attention", "Model"):
     tab(name)                                   # nothing has run yet
 shell.generate_spin.setValue(0)
@@ -703,6 +703,27 @@ shell.rule_condition.setText("True"); shell.rule_op.setCurrentText("Scale")
 shell.rule_value.setText("abc"); shell._add_rule()      # was taken as 0
 assert not shell.rule_engine.rules and "enter a value" in shell._status_text()
 
+# another model, compared layer by layer and drawn in one space
+shell.tabs.setCurrentWidget(shell.common.widget)
+assert not shell.common.words_button.isEnabled()
+def compared():        # as in drawn(): a long job needs an event loop
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop, timer = QEventLoop(), QTimer()
+    timer.timeout.connect(lambda: shell.job_running or loop.quit())
+    timer.start(20); QTimer.singleShot(30000, loop.quit); loop.exec()
+    assert not shell.job_running, "the comparison did not end"
+shell.common.open(sys.argv[3]); compared()
+common = shell.common
+assert common.found.relations.shape == (3, 2), common.message.text()
+assert common.points.shape == (2 * len(common.drawn), 2) and "translated" in common.report.text()
+settle()
+area = common.grid._area
+common.grid.clicked(area.bottomLeft() + QPointF(2, -2)); compared()
+assert common.shown.depths == (0, 0), common.message.text()
+assert common.grid.describe(area.center()) and common.shared.describe(QPointF(*common.shared._spots[0]))
+common.open(sys.argv[2] + "/none.gguf"); compared()
+assert "none.gguf" in common.message.text() and common.found is not None
+
 # a job can be stopped, and closing during one is safe
 panel.count.setValue(40)
 desk._job("sleeping", lambda progress, stop: [time.sleep(.01) for _ in iter(stop, True)],
@@ -737,6 +758,7 @@ def test_recordings_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
     _run_script(_RECORDING_SCRIPT, llama_model_path, tmp_path)
 
 
-def test_tabs_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
+def test_tabs_end_to_end(llama_model_path: Path, qwen3_style_model_path: Path,
+                         tmp_path: Path) -> None:
     """Every tab above the scene, and a whole operation in the Tensor Surgeon."""
-    _run_script(_TABS_SCRIPT, llama_model_path, tmp_path)
+    _run_script(_TABS_SCRIPT, llama_model_path, tmp_path, qwen3_style_model_path)

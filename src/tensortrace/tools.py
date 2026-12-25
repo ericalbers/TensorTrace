@@ -18,7 +18,7 @@ import numpy as np
 from tensortrace.gguf import GGUFFile
 
 COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "log", "explain", "survey",
-            "look")
+            "look", "align")
 _LONG = 300                 # characters of a continuation that are shown
 
 
@@ -504,6 +504,44 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
     return {"parts": out}
 
 
+def align(session: Session, other: str, own: str = "", text: str = "", count: int = 1500,
+          top: int = 10, tokenizer: str = "auto", say=lambda text: None, base=None) -> dict:
+    """How far another model's latent space maps onto this one's."""
+    from tensortrace.analysis.common_ground import compare_models, read_both
+
+    with Session(other, tokenizer) as second:
+        a, b, words, groups, passages = read_both(
+            session.gguf, second.gguf, session.tokenizer(), second.tokenizer(), own, text,
+            count, progress=say, base=base)
+        names = session.gguf.name, second.gguf.name
+    found = compare_models(a, b, words, groups, passages, progress=say)
+
+    def layer(depth: int):
+        return "embedding" if depth == 0 else depth - 1
+    best = found.best
+    out: dict = {
+        "a": names[0], "b": names[1], "compared": f"{len(words)} "
+        + ("words of running text" if text else "words, each in a short sentence"),
+        "best": {"a_layer": layer(best.depths[0]), "b_layer": layer(best.depths[1]),
+                 "match": round(best.rate, 3), "match_by_spelling": round(found.spelling, 3),
+                 "match_mixed_up": round(found.shuffled, 3),
+                 "relations": round(float(found.relations[best.depths]), 3)},
+        "layers": [{"a": layer(d), "b": layer(o), "match": round(rate, 3),
+                    "match_by_spelling": round(spelled, 3),
+                    "relations": round(float(found.relations[d, o]), 3)}
+                   for d, (o, rate, spelled) in enumerate(zip(
+                       found.path, found.path_rates, found.path_spelling))]}
+    if found.occurrence is not None:
+        out["best"] |= {"right_occurrence": round(found.occurrence[0], 3),
+                        "right_occurrence_by_chance": round(found.occurrence[1], 3)}
+    if any(groups):
+        out["groups"] = [{"group": name, "words": size, "match": round(rate, 3)}
+                         for name, size, rate in found.by_group()]
+    out["hardest"] = [{"word": word, "rank": rank, "lands_on": near}
+                      for word, rank, near in found.hardest(top)]
+    return out
+
+
 def _pushes(session: Session, stepper, vector: np.ndarray, top: int) -> dict:
     """The next words that adding a vector to the last stream favors directly."""
     model = stepper.model
@@ -721,6 +759,20 @@ def add_parsers(sub) -> None:
     q.add_argument("--force", action="store_true", help="replace an existing file")
 
 
+    p = sub.add_parser("align", help="JSON: how far two models' latent spaces map onto each "
+                                     "other, layer by layer")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("other", help="the second model, of any size and family")
+    p.add_argument("--text", default="", metavar="FILE",
+                   help="compare them on this running text (300 words or more), not on single "
+                        "words; shows whether they also use context alike")
+    p.add_argument("--words", default="", metavar="FILE",
+                   help="add your own words: lines of 'group: word, word, ...'")
+    p.add_argument("--count", type=int, default=1500, help="single words to compare")
+    p.add_argument("--top", type=int, default=10, help="badly matched words to list")
+    p.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
+
+
 def read_prompts(given: list[str]) -> list[str]:
     """Texts as they are; ``@file`` stands for the lines of a file."""
     from tensortrace.analysis.surgeon import split_prompts
@@ -780,6 +832,17 @@ def perform(args: argparse.Namespace, session: Session | None = None) -> dict:
         raise ValueError("--tokens cannot be negative and --top must be at least 1")
     if args.command == "patch":
         return _patch(args, session)
+    if args.command == "align":
+        if args.text and args.words:
+            raise ValueError("give either --text or --words")
+        own, text = (Path(name).read_text(encoding="utf-8") if name else ""
+                     for name in (args.words, args.text))
+        if args.text and not text.strip():
+            raise ValueError(f"{args.text} is empty")
+        with _opened(session, args.model, args.tokenizer) as first:
+            return align(first, args.other, own, text, args.count, args.top, args.tokenizer,
+                         lambda what: print(what, file=sys.stderr),
+                         session.base if session is not None else None)
     if args.command == "log":
         if args.restore is None:
             return show_log(args.tests, args.top, args.recent)

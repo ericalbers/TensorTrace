@@ -66,6 +66,12 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
   concept, put a line such as `birds: owl, crow, ...` with 12 or more words in a file and pass
   `--words FILE --group birds`.
 
+- **`tensortrace align MODEL OTHER --text FILE`** compares two models of any size and family.
+  `match` is how often a word, translated by a map made without it, lands nearest to itself in
+  the other model; compare it with `match_by_spelling`. `layers` says which layers correspond,
+  and `right_occurrence` whether context is understood alike. Without `--text` it compares single
+  words, which is easier. Layers count from 0. Over MCP, OTHER must be inside `--folder`.
+
 `raises` and `lowers` in `look` are the direct effect on the next word. A neuron can act by going
 negative: L23.N2252 of Qwen3-0.6B is at -43 for *France* and near 0 for most words, and raises
 *French* when negative. `when` says which sign the two lists are for. Parts in early layers
@@ -97,8 +103,8 @@ between calls. To add it to Claude Code:
 claude mcp add tensortrace -- /path/to/.venv/bin/tensortrace serve /path/to/model.gguf --folder /path/to/work
 ```
 
-The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `explain`, `look`, `survey`, `patch_new`, `patch_add`, `patch_undo`,
-`patch_show` and `patch_export`. They take the options of the commands without the dashes, and
+The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `explain`, `look`, `survey`, `align`, `patch_new`,
+`patch_add`, `patch_undo`, `patch_show` and `patch_export`. They take the options of the commands without the dashes, and
 no model. They can only read and write files inside `--folder` (by default the folder it was
 started in). One request is carried out at a time.
 
