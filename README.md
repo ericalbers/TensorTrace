@@ -249,3 +249,10 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 - **GGUF only.** Safetensors and PyTorch checkpoints are not supported.
 - **Numbers differ slightly from `llama.cpp`** on quantized models, typically by 1–2 per score,
   because `llama.cpp` also rounds activations ([manual, section 5.6](MANUAL.md#56-tensortrace-parity-model)).
+
+---
+
+## Author and License
+
+TensorTrace is made by Eric Albers and released under the [MIT License](LICENSE). Models are not
+part of it: each has its own license, which also applies to edited copies.
