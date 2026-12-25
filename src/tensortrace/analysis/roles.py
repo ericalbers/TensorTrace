@@ -176,8 +176,7 @@ def _looks(runner: BatchRunner, singles: list[int]):
     runner.begin(prompts, scores=False, on_pass=keep)
     final = np.argmax(runner.next_scores(streams[-1]), axis=1)
     ids = np.concatenate(texts)[rows]
-    embedded = np.stack([runner.stepper.read(model.token_embd, (int(i),)).reshape(-1)
-                         for i in ids])
+    embedded = runner.embed(ids)
     settled = [float((np.argmax(runner.next_scores(s), axis=1) == final).mean())
                for s in (embedded, *streams[:-1])] + [1.0]
     return looks, np.array(settled)
@@ -207,7 +206,7 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
     _check_groups(pairs, parse_words(own_words))
     runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
                          base=base)
-    model, read = runner.model, runner.stepper.read
+    model = runner.model
     words = [word for word, _ in pairs]
     groups = list(dict.fromkeys(group for _, group in pairs))
     labels = np.array([groups.index(group) for _, group in pairs])
@@ -234,8 +233,8 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
     copies = [tokenizer.encode(f"{SENTENCE} {words[w].capitalize()}") for w in plain]
     lead = len(tokenizer.encode(SENTENCE))
     states = np.empty((model.n_layers + 1, len(words), model.hidden_dim), dtype=np.float32)
-    states[0] = np.stack([np.mean([read(model.token_embd, (int(i),)).reshape(-1)
-                                   for i in ids[lead:] or ids[-1:]], axis=0) for ids in prompts])
+    states[0] = np.stack([np.mean(runner.embed(ids[lead:] or ids[-1:]), axis=0)
+                          for ids in prompts])
     tells = np.empty((model.n_layers, model.n_heads, len(groups)), dtype=np.float32)
     by_chance, neurons = [], []
     activity = np.empty((len(words), model.n_layers, model.intermediate_dim), dtype=np.float16)

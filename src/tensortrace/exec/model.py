@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Iterable
 
+import numpy as np
+
 if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
 
@@ -43,6 +45,9 @@ class Role(Enum):
     ATTN_Q_NORM = auto()      # per-head Q RMSNorm (Qwen3)
     ATTN_K_NORM = auto()      # per-head K RMSNorm (Qwen3)
     FFN_NORM = auto()
+    ATTN_POST_NORM = auto()   # on what attention adds to the stream (Gemma 2, 3)
+    FFN_POST_NORM = auto()    # on what the FFN adds
+    ROPE_FREQS = auto()       # divides the rotation frequencies (Llama 3.1 and later)
     FFN_GATE = auto()
     FFN_UP = auto()
     FFN_DOWN = auto()
@@ -73,6 +78,8 @@ class LayerRoles:
     attn_q_norm: str | None = None
     attn_k_norm: str | None = None
     ffn_norm: str | None = None
+    attn_post_norm: str | None = None
+    ffn_post_norm: str | None = None
     ffn_gate: str | None = None
     ffn_up: str | None = None
     ffn_down: str | None = None
@@ -126,6 +133,9 @@ _NAME_PATTERNS: list[tuple[Role, re.Pattern[str]]] = [
     (Role.TOKEN_EMBD, re.compile(r"^(?:token_embd|model\.embed_tokens)\.weight$")),
     (Role.OUTPUT, re.compile(r"^(?:output|lm_head)\.weight$")),
     (Role.OUTPUT_NORM, re.compile(r"^(?:output_norm|model\.norm)\.weight$")),
+    (Role.ROPE_FREQS, re.compile(r"^rope_freqs\.weight$")),
+    (Role.ATTN_POST_NORM, re.compile(r"^blk\.(\d+)\.post_attention_norm\.weight$")),
+    (Role.FFN_POST_NORM, re.compile(r"^blk\.(\d+)\.post_ffw_norm\.weight$")),
     (Role.ATTN_NORM, re.compile(r"^(?:blk\.(\d+)\.attn_norm|model\.layers\.(\d+)\.input_layernorm)\.weight$")),
     (Role.ATTN_Q, re.compile(r"^(?:blk\.(\d+)\.attn_q|model\.layers\.(\d+)\.self_attn\.q_proj)\.weight$")),
     (Role.ATTN_K, re.compile(r"^(?:blk\.(\d+)\.attn_k|model\.layers\.(\d+)\.self_attn\.k_proj)\.weight$")),
@@ -182,6 +192,38 @@ def _lookup(gguf: "GGUFFile", key: str, arch: str, default=None):
     return default
 
 
+#: The Gemma generations whose layers this program knows.
+GEMMAS = ("gemma", "gemma2", "gemma3")
+
+
+def _gemma(gguf: "GGUFFile", arch: str, n_layers: int, hidden: int, heads: int,
+           theta: float, stretch: float) -> dict:
+    """What sets Gemma apart, as llama.cpp reads it (src/models/gemma*.cpp)."""
+    found: dict = {"activation": "gelu", "embed_scale": float(hidden) ** 0.5}
+    if arch not in ("gemma2", "gemma3"):
+        return found
+    if n_layers == {"gemma2": 46, "gemma3": 62}[arch] and heads:     # the 27B models
+        found["attn_scale"] = (hidden // heads) ** -0.5
+    if arch == "gemma2":
+        found["attn_cap"] = float(gguf.get(f"{arch}.attn_logit_softcapping", 50.0))
+    found["final_cap"] = float(gguf.get(f"{arch}.final_logit_softcapping",
+                                        30.0 if arch == "gemma2" else 0.0) or 0.0)
+    key = f"{arch}.attention.sliding_window"
+    window = int(gguf.get(key, 4096 if arch == "gemma2" else 0) or 0)
+    if window:
+        pattern = gguf.get(f"{key}_pattern", 2 if arch == "gemma2" else 6)
+        if np.ndim(pattern):
+            windowed = [bool(x) for x in pattern]
+        else:           # every ``pattern``-th layer sees everything
+            windowed = [not pattern or i % int(pattern) < int(pattern) - 1
+                        for i in range(n_layers)]
+        own = gguf.get(f"{arch}.rope.freq_base_swa")
+        found |= {"window": window, "windowed": windowed, "window_rope": (
+            float(own if own is not None else theta if arch == "gemma2" else 10000.0),
+            stretch if arch == "gemma2" else 1.0)}
+    return found
+
+
 @dataclass
 class ModelDesc:
     """Everything the stepper needs to execute one architecture."""
@@ -200,6 +242,19 @@ class ModelDesc:
     ffn_gated: bool
     n_experts: int = 0
     n_experts_used: int = 0
+    activation: str = "silu"            # a key of ops.ACTIVATIONS
+    rope_style: str = "interleaved"     # or "neox"
+    rope_stretch: float = 1.0           # positions are divided by this
+    rope_freqs: str | None = None       # tensor of frequency divisors
+    embed_scale: float = 1.0
+    attn_scale: float = 0.0             # of the scores; set from head_dim when 0
+    attn_cap: float = 0.0               # soft limit of the attention scores, 0: none
+    final_cap: float = 0.0              # soft limit of the next-token scores, 0: none
+    # Gemma 2 and 3: some layers see only the last ``window`` tokens, and may
+    # rotate by other frequencies.
+    window: int = 0
+    windowed: list[bool] = field(default_factory=list)
+    window_rope: tuple[float, float] | None = None      # (theta, stretch) of those layers
     token_embd: str | None = None
     output: str | None = None
     output_norm: str | None = None
@@ -207,6 +262,13 @@ class ModelDesc:
     roles: dict[str, tuple[Role, int]] = field(default_factory=dict)
     unrecognized: list[str] = field(default_factory=list)
     deferred: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.attn_scale and self.head_dim > 0:
+            self.attn_scale = 1.0 / self.head_dim ** 0.5
+
+    def is_windowed(self, layer: int) -> bool:
+        return self.window > 0 and layer < len(self.windowed) and self.windowed[layer]
 
     @property
     def tie_embeddings(self) -> bool:
@@ -309,6 +371,18 @@ class ModelDesc:
                 n_experts = max(layers[0].expert_ups) + 1
         n_experts_used = int(_lookup(gguf, "expert_used_count", arch, 0) or 0)
 
+        if "rope_freqs.weight" in roles:
+            globals_[Role.ROPE_FREQS.name] = "rope_freqs.weight"
+        rope_theta = float(_lookup(gguf, "rope.freq_base", arch,
+                                   1000000.0 if arch.startswith("qwen") or not
+                                   arch.startswith(("llama", "gemma")) else 10000.0))
+        stretch = 1.0
+        if _lookup(gguf, "rope.scaling.type", arch) in (None, "linear"):
+            stretch = float(_lookup(gguf, "rope.scaling.factor", arch, 0)
+                            or _lookup(gguf, "rope.scale_linear", arch, 0) or 1.0)
+        special = (_gemma(gguf, arch, n_layers, hidden_dim, n_heads, rope_theta, stretch)
+                   if arch.startswith("gemma") else {})
+
         return cls(
             architecture=arch,
             n_layers=n_layers,
@@ -319,8 +393,10 @@ class ModelDesc:
             intermediate_dim=intermediate,
             vocab_size=vocab_size,
             context_length=int(_lookup(gguf, "context_length", arch, 2048)),
-            rope_theta=float(_lookup(gguf, "rope.freq_base", arch,
-                                     10000.0 if arch == "llama" else 1000000.0)),
+            rope_theta=rope_theta,
+            rope_style="neox" if arch.startswith(("qwen", "gemma")) else "interleaved",
+            rope_stretch=stretch,
+            rope_freqs=globals_.get(Role.ROPE_FREQS.name),
             norm_eps=float(_lookup(gguf, "attention.layer_norm_rms_epsilon", arch, 1e-5)),
             ffn_gated=ffn_gated,
             n_experts=n_experts,
@@ -332,6 +408,7 @@ class ModelDesc:
             roles=roles,
             unrecognized=unrecognized,
             deferred=deferred,
+            **special,
         )
 
     # ------------------------------------------------------------------ utils
@@ -361,6 +438,9 @@ class ModelDesc:
             f"context:        {self.context_length}",
             f"rope theta:     {self.rope_theta}",
             f"norm eps:       {self.norm_eps}",
+            f"activation:     {self.activation}",
+            *([f"window:         {self.window} tokens in {sum(self.windowed)} of "
+               f"{self.n_layers} layers"] if self.window else []),
             f"tie embeddings:{' yes' if self.tie_embeddings else ' no'}",
             f"token embd:     {self.token_embd}",
             f"output norm:    {self.output_norm}",
@@ -372,7 +452,8 @@ class ModelDesc:
                     ("attn_norm", lr.attn_norm), ("q", lr.attn_q), ("k", lr.attn_k),
                     ("v", lr.attn_v), ("o", lr.attn_o),
                     ("q_norm", lr.attn_q_norm), ("k_norm", lr.attn_k_norm),
-                    ("ffn_norm", lr.ffn_norm),
+                    ("attn_post_norm", lr.attn_post_norm), ("ffn_norm", lr.ffn_norm),
+                    ("ffn_post_norm", lr.ffn_post_norm),
                     ("gate", lr.ffn_gate), ("up", lr.ffn_up), ("down", lr.ffn_down),
                     ("router", lr.router), ("gate_exps", lr.ffn_gate_exps),
                     ("up_exps", lr.ffn_up_exps), ("down_exps", lr.ffn_down_exps),
@@ -406,6 +487,10 @@ def _assign(lr: LayerRoles, role: Role, name: str) -> None:
         lr.attn_k_norm = name
     elif role == Role.FFN_NORM:
         lr.ffn_norm = name
+    elif role == Role.ATTN_POST_NORM:
+        lr.attn_post_norm = name
+    elif role == Role.FFN_POST_NORM:
+        lr.ffn_post_norm = name
     elif role == Role.FFN_GATE:
         lr.ffn_gate = name
     elif role == Role.FFN_UP:

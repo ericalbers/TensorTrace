@@ -31,6 +31,7 @@ class OpType(Enum):
     LAYERNORM = auto()
     ROUTER = auto()
     LOGITS = auto()
+    POST_NORM = auto()        # what attention or the FFN adds, normalized first (Gemma 2, 3)
 
 
 @dataclass(frozen=True)

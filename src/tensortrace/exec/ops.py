@@ -7,6 +7,7 @@ dependencies on files, tensors, or the stepper. ggml parity notes:
   ``axis=-1`` gives per-row norms (Qwen3's per-head Q/K RMSNorm).
 - RoPE supports both ggml layouts: *interleaved* (adjacent pairs, Llama)
   and *neox* (split-half, Qwen2/Qwen3 family).
+- GELU is the tanh approximation, as in ggml (Gemma).
 - softmax is numerically stabilized (subtract the row max).
 """
 
@@ -42,6 +43,49 @@ def silu(x: NDArray[np.float32]) -> Float32Array:
     return (x / (1.0 + np.exp(-np.maximum(x, -88.0), dtype=np.float32))).astype(np.float32)
 
 
+def gelu(x: NDArray[np.float32]) -> Float32Array:
+    """The tanh approximation of GELU."""
+    x = np.asarray(x, dtype=np.float32)
+    inner = np.float32(np.sqrt(2.0 / np.pi)) * x * (1.0 + np.float32(0.044715971) * x * x)
+    return (0.5 * x * (1.0 + np.tanh(inner))).astype(np.float32)
+
+
+ACTIVATIONS = {"silu": silu, "gelu": gelu}
+
+
+def activation_slope(name: str, x: float) -> tuple[float, float]:
+    """An activation at one point, and its slope there."""
+    x = float(np.clip(x, -80.0, 80.0)) if x < 0 else float(x)
+    if name == "silu":
+        gate = 1.0 / (1.0 + np.exp(-min(x, 80.0)))
+        return x * gate, gate * (1.0 + x * (1.0 - gate))
+    c, k = np.sqrt(2.0 / np.pi), 0.044715971
+    t = np.tanh(c * x * (1.0 + k * x * x))
+    return 0.5 * x * (1.0 + t), 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * c * (1.0 + 3 * k * x * x)
+
+
+def soft_cap(x: Float32Array, cap: float) -> Float32Array:
+    """Squeeze scores smoothly into ``-cap .. cap``; 0 leaves them alone."""
+    return np.tanh(x / np.float32(cap)) * np.float32(cap) if cap else x
+
+
+def rms_gain(x: NDArray[np.float32], eps: float) -> Float32Array:
+    """What an RMS norm multiplies ``x`` by, before its weights: (..., 1)."""
+    ms = np.mean(np.asarray(x, dtype=np.float32) ** 2, axis=-1, keepdims=True, dtype=np.float32)
+    return 1.0 / np.sqrt(ms + np.float32(eps), dtype=np.float32)
+
+
+def as_added(read, norm: str | None, vector: Float32Array) -> Float32Array:
+    """Bring channel weights of a layer's output into the stream's terms.
+
+    Gemma 2 and 3 normalize what attention and the feed-forward part produce
+    before adding it. With the norm's gain held at its recorded value that is
+    one factor per channel: these weights, times the gain. A direction in the
+    stream is brought into the output's terms by the same factors.
+    """
+    return vector if norm is None else vector * read(norm)
+
+
 def softmax(x: NDArray[np.float32], axis: int = -1) -> Float32Array:
     """Stabilized float32 softmax."""
     x = np.asarray(x, dtype=np.float32)
@@ -50,16 +94,20 @@ def softmax(x: NDArray[np.float32], axis: int = -1) -> Float32Array:
     return (e / np.sum(e, axis=axis, keepdims=True, dtype=np.float32)).astype(np.float32)
 
 
-def rope_table(theta: float, head_dim: int, n_positions: int) -> tuple[Float32Array, Float32Array]:
+def rope_table(theta: float, head_dim: int, n_positions: int, stretch: float = 1.0,
+               factors: Float32Array | None = None) -> tuple[Float32Array, Float32Array]:
     """Precompute RoPE cos/sin tables.
 
     Returns ``(cos, sin)``, each of shape ``(n_positions, head_dim // 2)``.
     Frequencies are ``theta ** (-2i / head_dim)`` for ``i`` in
     ``[0, head_dim // 2)`` — the ggml/llama.cpp layout (shared by both the
-    interleaved and neox pairing styles).
+    interleaved and neox pairing styles). ``stretch`` divides the positions
+    (linear context scaling), ``factors`` each frequency (Llama 3.1 and later).
     """
     freqs = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
-    positions = np.arange(n_positions, dtype=np.float32)
+    if factors is not None:
+        freqs = freqs / np.asarray(factors, dtype=np.float32)
+    positions = np.arange(n_positions, dtype=np.float32) / np.float32(stretch)
     angles = positions[:, None] * freqs[None, :]  # (n_positions, head_dim // 2)
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
@@ -93,17 +141,17 @@ def rope_apply(
 
 
 def attention_scores(
-    queries: Float32Array, keys: Float32Array, head_dim: int
+    queries: Float32Array, keys: Float32Array, scale: float
 ) -> Float32Array:
     """Scaled dot-product attention scores.
 
     ``queries``: ``(n_heads, head_dim)``; ``keys``: ``(n_heads, n_pos, head_dim)``
     — i.e. GQA head repetition must already be applied by the caller via
-    :func:`repeat_kv`. Returns ``(n_heads, n_pos)``.
+    :func:`repeat_kv`. ``scale`` is usually ``1 / sqrt(head_dim)``. Returns
+    ``(n_heads, n_pos)``.
     """
-    scale = 1.0 / np.sqrt(head_dim, dtype=np.float32)
     scores = np.einsum("hd,hpd->hp", queries, keys)
-    return (scores * scale).astype(np.float32)
+    return (scores * np.float32(scale)).astype(np.float32)
 
 
 def repeat_kv(x: NDArray[np.float32], n_repeat: int) -> NDArray[np.float32]:

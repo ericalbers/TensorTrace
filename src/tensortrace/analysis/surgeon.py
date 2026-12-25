@@ -21,6 +21,7 @@ import numpy as np
 
 from tensortrace.edits.surgery import check_supported
 from tensortrace.exec.batch import BatchRunner, generate
+from tensortrace.exec.ops import as_added
 
 if TYPE_CHECKING:
     from tensortrace.edits import PatchTable
@@ -41,8 +42,8 @@ class Group:
 
     prompts: list[str]
     streams: np.ndarray       # (prompts, layers, channels), leaving each layer
-    neurons: np.ndarray       # (prompts, layers, neurons)
-    heads: np.ndarray         # (prompts, layers, heads, head_dim)
+    neurons: np.ndarray       # (prompts, layers, neurons), with the post-norm's gain
+    heads: np.ndarray         # (prompts, layers, heads, head_dim), likewise
 
 
 @dataclass(frozen=True)
@@ -130,8 +131,9 @@ def run_group(gguf: "GGUFFile", tokenizer, prompts: list[str],
     streams, neurons, heads = [], [], []
 
     def keep(layer, active, mixed, stream):
-        neurons.append(active)
-        heads.append(mixed)
+        attention, feed_forward = runner.gains
+        neurons.append(active * feed_forward)
+        heads.append(mixed * np.asarray(attention).reshape(-1, 1, 1))
         streams.append(stream)
 
     runner.begin([tokenizer.encode(p) for p in prompts], keep)
@@ -162,9 +164,9 @@ def find_writers(found: Study, read, model, layer: int, count: int = 30) -> list
     writers: list[Writer] = []
     for n in range(layer + 1):
         roles = model.layers[n]
-        reads = (direction @ read(roles.attn_o)).reshape(model.n_heads, model.head_dim)
+        reads = (as_added(read, roles.attn_post_norm, direction) @ read(roles.attn_o)).reshape(model.n_heads, model.head_dim)
         heads = [(g.heads[:, n].mean(axis=0) * reads).sum(axis=1) for g in (found.a, found.b)]
-        reads = direction @ read(roles.ffn_down)
+        reads = as_added(read, roles.ffn_post_norm, direction) @ read(roles.ffn_down)
         neurons = [g.neurons[:, n].mean(axis=0) * reads for g in (found.a, found.b)]
         for kind, (one, two) in (("head", heads), ("ffn", neurons)):
             share = (two - one) / gap

@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .ops import soft_cap
+
 if TYPE_CHECKING:
     from .stepper import ExecutionStepper
 
@@ -38,7 +40,7 @@ def read_as_words(stepper: "ExecutionStepper", streams: np.ndarray, count: int =
     total = np.zeros(len(rows))          # sum of exp(score - peak)
     for start in range(0, vocab, chunk):
         stop = min(start + chunk, vocab)
-        scores = stepper.read(name, (slice(start, stop),)) @ states
+        scores = soft_cap(stepper.read(name, (slice(start, stop),)) @ states, model.final_cap)
         top = scores.max(axis=0).astype(np.float64)
         new_peak = np.maximum(peak, top)
         total = (total * np.exp(peak - new_peak)

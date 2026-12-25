@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from . import ops
 from .events import OpType, StepEvent
 from .flow import _top
 
@@ -71,6 +72,14 @@ class LayerPass:
     before: np.ndarray | None = None       # the stream entering the layer
     mid: np.ndarray | None = None          # the stream between attention and FFN
     after: np.ndarray | None = None        # the stream leaving it
+    attn_out: np.ndarray | None = None     # what attention and the FFN produced,
+    ffn_out: np.ndarray | None = None      # before any post-norm
+
+    def gain(self, roles, kind: str, eps: float) -> float:
+        """What the post-norm of "head" or "ffn" output multiplied it by."""
+        norm, out = ((roles.attn_post_norm, self.attn_out) if kind == "head"
+                     else (roles.ffn_post_norm, self.ffn_out))
+        return 1.0 if norm is None else float(ops.rms_gain(out, eps)[0])
 
 
 class PassRecorder:
@@ -105,6 +114,10 @@ class PassRecorder:
             run.attention = ev.attention_weights
         elif op == OpType.ATTN_VALUE_AGG:
             run.mixed = ev.values
+        elif op == OpType.ATTN_OUT_PROJ:
+            run.attn_out = ev.values
+        elif op == OpType.FFN_DOWN:
+            run.ffn_out = ev.values
         elif op == OpType.ACTIVATION and not roles.is_moe:
             run.neurons = ev.values
         elif op == OpType.RESIDUAL_ADD:
@@ -146,6 +159,10 @@ class _Trace:
             "residual": self.run.after}[kind] is not None
         if not done:
             self.run = None
+        self.gain = {part: self.run.gain(self.roles, part, self.model.norm_eps)
+                     if self.run is not None and (self.run.attn_out if part == "head"
+                                                  else self.run.ffn_out) is not None else 1.0
+                     for part in ("head", "ffn")}
         {"ffn": self._neuron, "head": self._head, "residual": self._residual}[kind]()
         return ObjectTrace(kind, self.layer, self.index, done,
                            self._strongest(self.inputs), self._strongest(self.outputs))
@@ -175,6 +192,15 @@ class _Trace:
         return self.stepper.read(
             tensor, (slice(None), slice(column, column + 1))).reshape(-1)
 
+    def _added(self, part: str, values: np.ndarray) -> np.ndarray:
+        """What a layer's output vectors amount to in the stream."""
+        norm = self.roles.attn_post_norm if part == "head" else self.roles.ffn_post_norm
+        return ops.as_added(self.stepper.read, norm, values) * np.float32(self.gain[part])
+
+    def _share(self, part: str, channel: int) -> float:
+        """The same factor for one channel."""
+        return float(self._added(part, np.ones(self.model.hidden_dim, np.float32))[channel])
+
     def _products(self, into: list[Link], kind: str, layer: int, weights: np.ndarray,
                   factor) -> None:
         """Links for ``weights * factor`` (or bare weights when there is none)."""
@@ -193,7 +219,7 @@ class _Trace:
                        self._row(self.roles.ffn_gate or self.roles.ffn_up, self.index),
                        run and run.ffn_in)
         self._products(self.outputs, "residual", layer,
-                       self._column(self.roles.ffn_down, self.index),
+                       self._added("ffn", self._column(self.roles.ffn_down, self.index)),
                        run and run.neurons[self.index])
 
     def _query_strength(self, layer: int, channel: int) -> np.ndarray:
@@ -223,6 +249,7 @@ class _Trace:
 
         columns = self.stepper.read(
             self.roles.attn_o, (slice(None), slice(head * size, (head + 1) * size)))
+        columns = self._added("head", columns.T).T
         written = (np.linalg.norm(columns, axis=1) if run is None
                    else columns @ run.mixed[head])
         for channel in _top(written, self.k):
@@ -234,6 +261,7 @@ class _Trace:
         run, layer, channel = self.run, self.layer, self.index
         by_head = self._row(self.roles.attn_o, channel).reshape(
             self.model.n_heads, self.model.head_dim)
+        by_head = by_head * self._share("head", channel)
         if run is not None:
             below = "residual" if layer > 0 else "embedding"
             self.inputs.append(Link(below, layer - 1, channel, float(run.before[channel])))
@@ -245,7 +273,8 @@ class _Trace:
                                     WEIGHT if run is None else ADDS))
         if not self.roles.is_moe:
             self._products(self.inputs, "ffn", layer,
-                           self._row(self.roles.ffn_down, channel), run and run.neurons)
+                           self._row(self.roles.ffn_down, channel) * self._share("ffn", channel),
+                           run and run.neurons)
             self._products(self.outputs, "ffn", layer,
                            self._column(self.roles.ffn_gate or self.roles.ffn_up, channel),
                            run and run.ffn_in[channel])

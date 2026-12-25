@@ -7,7 +7,7 @@ matrix-vector product reads its weights in row chunks, and every read goes
 through :meth:`ExecutionStepper.read` — the single choke point where
 the patch table substitutes edit overrides after dequantization.
 
-Execution model (Llama/Qwen2-family, dense or MoE-aggregate):
+Execution model (Llama, Qwen and Gemma families, dense or MoE-aggregate):
 
     embed -> per layer:
         attn: rms_norm -> q/k/v proj (+bias) -> RoPE -> KV cache ->
@@ -15,6 +15,9 @@ Execution model (Llama/Qwen2-family, dense or MoE-aggregate):
         ffn:  rms_norm -> (dense: gate*up -> silu -> down
                            | MoE: router -> top-k experts -> aggregate) -> residual
     -> output rms_norm -> logits
+
+Gemma 2 and 3 normalize what attention and the FFN produced (POST_NORM) before
+adding it to the residual.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from tensortrace.gguf import GGUFFile
 
 from . import ops
 from .events import ExecPoint, OpType, StepEvent
-from .model import LayerRoles, ModelDesc
+from .model import GEMMAS, LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
 
 if TYPE_CHECKING:
@@ -88,6 +91,10 @@ class ExecutionStepper:
             raise ValueError(
                 f"cannot execute {self.model.architecture}: its shared expert is not "
                 "implemented, and the results would be wrong without it")
+        if self.model.architecture.startswith("gemma") and self.model.architecture not in GEMMAS:
+            raise ValueError(
+                f"cannot execute {self.model.architecture}: of the Gemma family only "
+                "Gemma 1, 2 and 3 are supported")
         if patch_table is not None:
             patch_table.bind(self.edit_targets)
         self.chunk_size = chunk_size
@@ -97,13 +104,13 @@ class ExecutionStepper:
         self._kv_capacity = min(int(max_kv), max(1, self.model.context_length))
 
         head_dim = self.model.head_dim
-        n_ctx = self.model.context_length
         if head_dim <= 0:
             raise ValueError(
                 f"cannot execute architecture {self.model.architecture!r}: "
                 "head_dim unresolved (missing metadata?)"
             )
-        self._cos, self._sin = ops.rope_table(self.model.rope_theta, head_dim, n_ctx)
+        self._activate = ops.ACTIVATIONS[self.model.activation]
+        self._rope_tables: dict[bool, tuple[Float32Array, Float32Array]] = {}
 
         self._kv: dict[int, tuple[Float32Array, Float32Array]] = {}
         self._kv_len = 0
@@ -118,6 +125,25 @@ class ExecutionStepper:
         self.token_ids: list[int] = []
         # Per-op context for step_into: tensor name + input vector + output rows.
         self._proj_ctx: dict[OpType, tuple[str, Float32Array, int]] = {}
+
+    def rope(self, layer: int, n_positions: int) -> tuple[Float32Array, Float32Array]:
+        """The rotation tables of a layer, for at least ``n_positions`` tokens."""
+        model = self.model
+        own = model.is_windowed(layer) and model.window_rope is not None
+        table = self._rope_tables.get(own)
+        if table is None or len(table[0]) < n_positions:
+            theta, stretch = (model.window_rope if own
+                              else (model.rope_theta, model.rope_stretch))
+            size = max(256, n_positions, 2 * len(table[0]) if table else 0)
+            factors = self.read(model.rope_freqs) if model.rope_freqs else None
+            table = ops.rope_table(theta, model.head_dim, size, stretch, factors)
+            self._rope_tables[own] = table
+        return table
+
+    def embed(self, token_id: int) -> Float32Array:
+        """A token's vector, as it enters the stream."""
+        row = self.read(self.model.token_embd, (int(token_id),)).reshape(-1)
+        return row if self.model.embed_scale == 1.0 else row * np.float32(self.model.embed_scale)
 
     @cached_property
     def edit_targets(self) -> dict[str, tuple[int, ...]]:
@@ -281,6 +307,10 @@ class ExecutionStepper:
         The rest of a head's attention is shared among what it may still read;
         a head with nothing left reads nothing.
         """
+        beyond = scores.shape[-1] - self.model.window
+        if self.model.is_windowed(layer) and beyond > 0:
+            scores = scores.copy()
+            scores[:, :beyond] = -np.inf
         if self.patch_table is None:
             return ops.softmax(scores)
         masked = self.patch_table.mask_attention(layer, scores)
@@ -327,7 +357,7 @@ class ExecutionStepper:
             r1 = min(r0 + self.logits_chunk, vocab)
             w = self.read(out_name, (slice(r0, r1),))
             logits[r0:r1] = w @ h
-        return logits
+        return ops.soft_cap(logits, self.model.final_cap)
 
     # ------------------------------------------------------------ execution
 
@@ -464,7 +494,7 @@ class ExecutionStepper:
         model = self.model
         self.token_ids.append(token_id)
 
-        x = self.read(model.token_embd, (token_id,)).reshape(-1)
+        x = self.embed(token_id)
         yield StepEvent(ExecPoint(-1, OpType.EMBED_LOOKUP, token_idx), model.token_embd,
                         values=x.copy())
 
@@ -491,13 +521,11 @@ class ExecutionStepper:
                 k = ops.rms_norm(k, self.read(lr.attn_k_norm), model.norm_eps,
                                  axis=-1)
 
-            # RoPE pairing layout: Llama interleaves adjacent pairs; the
-            # Qwen2/Qwen3 family uses the split-half (neox) layout.
-            rope_style = ("neox"
-                          if self.model.architecture.startswith("qwen")
-                          else "interleaved")
-            q = ops.rope_apply(q, position, self._cos, self._sin, style=rope_style)
-            k = ops.rope_apply(k, position, self._cos, self._sin, style=rope_style)
+            # RoPE pairing layout: Llama interleaves adjacent pairs; the Qwen
+            # and Gemma families use the split-half (neox) layout.
+            cos, sin = self.rope(lr.index, position + 1)
+            q = ops.rope_apply(q, position, cos, sin, style=model.rope_style)
+            k = ops.rope_apply(k, position, cos, sin, style=model.rope_style)
             v = v.reshape(model.n_kv_heads, model.head_dim)
 
             k_cache, v_cache = self._kv[lr.index]
@@ -506,7 +534,8 @@ class ExecutionStepper:
 
             n_pos = self._kv_len + 1
             k_rep = ops.repeat_kv(k_cache[:, :n_pos], model.n_kv_repeat)
-            scores = ops.attention_scores(q, k_rep, model.head_dim)
+            scores = ops.soft_cap(ops.attention_scores(q, k_rep, model.attn_scale),
+                                  model.attn_cap)
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
                             lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
 
@@ -523,6 +552,10 @@ class ExecutionStepper:
             attn_out = self._proj(lr.attn_o, attn.reshape(-1), OpType.ATTN_OUT_PROJ)
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_OUT_PROJ, token_idx),
                             lr.attn_o, values=attn_out.copy())
+            if lr.attn_post_norm is not None:
+                attn_out = ops.rms_norm(attn_out, self.read(lr.attn_post_norm), model.norm_eps)
+                yield StepEvent(ExecPoint(lr.index, OpType.POST_NORM, token_idx),
+                                lr.attn_post_norm, values=attn_out.copy())
 
             x = self.write("residual", (x + attn_out).astype(np.float32), layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
@@ -534,6 +567,10 @@ class ExecutionStepper:
                             lr.ffn_norm, values=h.copy())
 
             ffn_out = yield from self._forward_ffn(lr, h, token_idx)
+            if lr.ffn_post_norm is not None:
+                ffn_out = ops.rms_norm(ffn_out, self.read(lr.ffn_post_norm), model.norm_eps)
+                yield StepEvent(ExecPoint(lr.index, OpType.POST_NORM, token_idx),
+                                lr.ffn_post_norm, values=ffn_out.copy())
             x = self.write("residual", (x + ffn_out).astype(np.float32), layer=lr.index)
             x = self.write(f"act.blk.{lr.index}.residual", x, layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
@@ -566,7 +603,7 @@ class ExecutionStepper:
             u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
             yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                             lr.ffn_up, values=u.copy())
-            a = (ops.silu(g) * u).astype(np.float32)
+            a = (self._activate(g) * u).astype(np.float32)
             a = self.write(f"act.blk.{lr.index}.ffn", a, layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
                             lr.ffn_gate, values=a.copy())
@@ -574,7 +611,7 @@ class ExecutionStepper:
             u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
             yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                             lr.ffn_up, values=u.copy())
-            a = self.write(f"act.blk.{lr.index}.ffn", ops.silu(u), layer=lr.index)
+            a = self.write(f"act.blk.{lr.index}.ffn", self._activate(u), layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
                             lr.ffn_up, values=a.copy())
 
@@ -611,7 +648,7 @@ class ExecutionStepper:
             gates.append(g)
             u = self._expert_matvec(lr, "up", int(e), h)
             ups.append(u)
-            a = (ops.silu(g) * u).astype(np.float32)
+            a = (self._activate(g) * u).astype(np.float32)
             neurons.append(a)
             d = self._expert_matvec(lr, "down", int(e), a)
             out = (out + float(w) * d).astype(np.float32)

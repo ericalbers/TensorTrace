@@ -61,6 +61,7 @@ _OP_COLORS = {
     OpType.FFN_DOWN: (0.95, 0.78, 0.45),
     OpType.LAYERNORM: (0.62, 0.66, 0.72),
     OpType.RESIDUAL_ADD: (0.62, 0.66, 0.72),
+    OpType.POST_NORM: (0.62, 0.66, 0.72),
     OpType.LOGITS: (0.45, 0.80, 0.55),
     OpType.ROUTER: (0.85, 0.60, 0.90),
 }

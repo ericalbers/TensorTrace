@@ -75,4 +75,5 @@ class ChatTokenizer:
 
     @property
     def eos_token_id(self) -> int:
-        return self.inner.eos_token_id
+        """What ends an answer: the end of a turn, where the model has a token for it."""
+        return getattr(self.inner, "end_of_turn_id", None) or self.inner.eos_token_id

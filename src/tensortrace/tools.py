@@ -612,6 +612,7 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
     from tensortrace.analysis.roles import LOOKS
     from tensortrace.edits.recipe import parse_part, part_name
     from tensortrace.exec import Recording
+    from tensortrace.exec.ops import as_added
 
     stepper = session.stepper(table, chat)
     model = stepper.model
@@ -633,7 +634,8 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
             special = [n for n in found.neurons if (n.layer, n.index) == (layer, index)]
             if special:
                 row["prefers"] = {"group": special[0].group, "apart": round(special[0].apart, 3)}
-            column = stepper.read(roles.ffn_down)[:, index]
+            column = as_added(stepper.read, roles.ffn_post_norm,
+                              stepper.read(roles.ffn_down)[:, index])
             # many neurons answer to a word by going far below zero
             sign = -1.0 if values[order[0]] < 0 else 1.0
             row["when"] = "negative" if sign < 0 else "positive"
@@ -658,7 +660,8 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
                         for t in np.argsort(-share)[:5].tolist() if share[t] >= 0.01]}
                 size = model.head_dim
                 columns = stepper.read(roles.attn_o)[:, index * size:(index + 1) * size]
-                row["in_prompt"] |= _pushes(session, stepper, columns @ here.mixed[index], top)
+                written = as_added(stepper.read, roles.attn_post_norm, columns @ here.mixed[index])
+                row["in_prompt"] |= _pushes(session, stepper, written, top)
         out.append(row)
     return {"parts": out}
 

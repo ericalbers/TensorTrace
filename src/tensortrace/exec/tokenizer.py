@@ -89,6 +89,12 @@ class LlamaCppTokenizer:
     def eos_token_id(self) -> int:
         return int(self._llm.token_eos())
 
+    @property
+    def end_of_turn_id(self) -> int | None:
+        """The token that ends a chat answer, e.g. Gemma's <end_of_turn>."""
+        found = int(self._llm._model.token_eot())
+        return found if found >= 0 else None
+
     def encode(self, text: str) -> list[int]:
         return list(self._llm.tokenize(text.encode("utf-8"), add_bos=True))
 

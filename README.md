@@ -212,9 +212,11 @@ and the [Python API](MANUAL.md#8-python-api).
 
 ## 5. Supported Models and Formats
 
-**Llama-family** and **Qwen2 / Qwen3** models can be run, including grouped-query attention and
-Mixtral-style and Qwen3 mixture-of-experts layers. Results are checked against `llama.cpp` with
-`tensortrace parity`; most testing has been on Qwen3-0.6B.
+**Llama-family**, **Qwen2 / Qwen3** and **Gemma 1, 2 and 3** (text) models can be run, including
+grouped-query attention and Mixtral-style and Qwen3 mixture-of-experts layers. Results are checked
+against `llama.cpp` with `tensortrace parity`; most testing has been on Qwen3-0.6B. Gemma was checked
+on Gemma 2 2B and Gemma 3 270M and 1B; the larger sizes only through tiny models with their settings.
+Gemma 3n, Gemma 4 and the Gemma embedding models are refused, and pictures are not read.
 
 `inspect` lists the tensors of any GGUF file whose formats are supported. `describe` lists
 tensors it does not recognize. Layers of other kinds, such as the linear-attention layers of

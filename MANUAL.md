@@ -117,8 +117,19 @@ model's small text files. TensorTrace does not use it.
 
 ### 4.2 Any other model
 
-Any llama.cpp-converted GGUF of a Llama- or Qwen-family model works. Use
+Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3 or Gemma 1, 2 or 3 model works. Use
 quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
+
+**Gemma** differs in ways you will notice while stepping:
+
+- Gemma 2 and 3 have two more operations per layer, `POST_NORM`: what attention and the feed-forward
+  part produced is normalized before it is added. Amounts in the Inspector, the flow lines, the
+  prediction chain and the Surgeon are what reaches the stream, after that step. Scaling a head or
+  neuron by 2 therefore adds less than twice as much; silencing it works as usual.
+- Most layers see only the last tokens (512 in Gemma 3 270M and 1B, 4,096 in Gemma 2). Attention to
+  anything earlier is 0 there.
+- Gemma 2 limits its next-token scores softly to 30. The scores in an explanation are from before
+  that limit.
 
 ---
 

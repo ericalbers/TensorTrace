@@ -129,12 +129,13 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
     ends = np.stack([runner.stepper.read(model.output or model.token_embd, (t,)).reshape(-1)
                      for t in (wanted, other)])
     bias = runner.stepper._bias(model.output or model.token_embd)
-    offset = 0.0 if bias is None else float(bias[wanted] - bias[other])
+    bias = np.float32(0.0) if bias is None else bias[[wanted, other]]
     norm = runner.stepper.read(model.output_norm)
 
     def effects(streams: np.ndarray) -> np.ndarray:
         h = ops.rms_norm(streams, norm, model.norm_eps, axis=-1)
-        return (h @ (ends[0] - ends[1]) + offset - start) / (goal - start)
+        scores = ops.soft_cap(h @ ends.T + bias, model.final_cap)
+        return (scores[:, 0] - scores[:, 1] - start) / (goal - start)
 
     def rerun(first: int, copies: int, prepare) -> np.ndarray:
         """Final streams of ``copies`` runs of the target from layer ``first`` on.
@@ -200,7 +201,8 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
         layer = int(layer)
         progress(f"neurons of layer {layer}")
         change_in = np.abs(a.neurons[layer][from_] - b.neurons[layer][into + same]).max(axis=0)
-        size = np.linalg.norm(runner.stepper.read(model.layers[layer].ffn_down), axis=0)
+        roles, read = model.layers[layer], runner.stepper.read
+        size = np.linalg.norm(ops.as_added(read, roles.ffn_post_norm, read(roles.ffn_down).T), axis=1)
         tried = [int(i) for i in np.argsort(-change_in * size)[:_NEURONS]]
         ends_here = rerun(layer, len(tried), swap(layer, lambda n: ("ffn", tried[n])))
         for index, effect, final in zip(tried, effects(ends_here), ends_here):

@@ -31,6 +31,8 @@ def step_index(ev: StepEvent, model: ModelDesc) -> int:
         if layer >= model.n_layers:
             return 14
         return 1 if ev.tensor == model.layers[layer].attn_norm else 8
+    if op == OpType.POST_NORM:       # part of adding: the box lights up a step early
+        return 7 if ev.tensor == model.layers[layer].attn_post_norm else 13
     if op == OpType.RESIDUAL_ADD:
         return 7 if ev.tensor == model.layers[layer].attn_o else 13
     return _BY_OP[op]

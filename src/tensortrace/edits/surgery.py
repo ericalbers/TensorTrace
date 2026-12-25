@@ -119,13 +119,18 @@ def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
     size = float(np.linalg.norm(unit))
     if not np.isfinite(size) or size < 1e-12:
         raise ValueError("this direction is zero: the prompts do not differ there")
-    unit = unit / size
-    column = unit[:, None]
+    direction = unit / size
     changes: list[LowRank] = []
     for layer in layers:
         roles = model.layers[layer]
-        for name in (roles.attn_o, roles.ffn_down):
+        for name, norm in ((roles.attn_o, roles.attn_post_norm),
+                           (roles.ffn_down, roles.ffn_post_norm)):
             weights = read(name)
+            unit = direction
+            if norm is not None:        # its weights turn what the matrix writes
+                unit = direction * read(norm)
+                unit = unit / float(np.linalg.norm(unit))
+            column = unit[:, None]
             changes.append(LowRank(name, column, -strength * (unit @ weights)[None, :]))
             bias_name = name.replace(".weight", ".bias")
             bias = read(bias_name, optional=True) if bias_name != name else None
@@ -134,8 +139,8 @@ def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
                 changes.append(LowRank(bias_name, column, amount))
     if embeddings:
         name = model.token_embd
-        changes.append(LowRank(name, -strength * (read(name) @ unit)[:, None],
-                               unit[None, :]))
+        changes.append(LowRank(name, -strength * (read(name) @ direction)[:, None],
+                               direction[None, :]))
     return Surgery(label or f"remove a direction at {strength:.0%}", tuple(changes))
 
 

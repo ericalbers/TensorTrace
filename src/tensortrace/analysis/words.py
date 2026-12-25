@@ -140,7 +140,7 @@ def read_states(gguf, tokenizer, words, table=None, stop=lambda: False,
         prompts = [tokenizer.encode(f"{SENTENCE} {w}") for w in words[start:start + _BATCH]]
         for row, ids in enumerate(prompts, start):
             own = ids[len(lead):] if ids[:len(lead)] == lead else ids[-1:]
-            states[row, 0] = np.mean([stepper.read(model.token_embd, (int(i),)).reshape(-1)
+            states[row, 0] = np.mean([stepper.embed(i)
                                       for i in own or ids[-1:]], axis=0)
         if runner is not None:
             def keep(layer, _neurons, _heads, stream, rows=slice(start, start + len(prompts))):

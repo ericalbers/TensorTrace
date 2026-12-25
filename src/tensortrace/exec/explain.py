@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Callable
 import numpy as np
 
 from .flow import _top
+from .ops import activation_slope, as_added
 from .trace import LayerPass
 
 if TYPE_CHECKING:
@@ -173,8 +174,8 @@ class Explainer:
             if stop():
                 return None, 0.0
             run, roles = layers[layer], self.model.layers[layer]
-            by_head = ((toward @ self.stepper.read(roles.attn_o)).reshape(-1, size)
-                       * run.mixed).sum(axis=1)
+            by_head = ((self._onto(toward, layer, "head", run) @ self.stepper.read(roles.attn_o)
+                        ).reshape(-1, size) * run.mixed).sum(axis=1)
             total += float(by_head.sum())
             found += [Part("head", layer, int(i), token, float(by_head[i]))
                       for i in range(len(by_head))]
@@ -185,7 +186,7 @@ class Explainer:
                 total += amount
                 found.append(Part("experts", layer, 0, token, amount))
                 continue
-            by_neuron = (toward @ self.stepper.read(roles.ffn_down)) * run.neurons
+            by_neuron = (self._onto(toward, layer, "ffn", run) @ self.stepper.read(roles.ffn_down)) * run.neurons
             total += float(by_neuron.sum())
             found += [Part("ffn", layer, int(i), token, float(by_neuron[i]))
                       for i in _top(by_neuron, 16)]
@@ -204,7 +205,8 @@ class Explainer:
         """The token a head copied from, and the direction it read there."""
         size, roles = self.model.head_dim, self.model.layers[part.layer]
         columns = slice(part.index * size, (part.index + 1) * size)
-        output = toward @ self.stepper.read(roles.attn_o, (slice(None), columns))
+        output = (self._onto(toward, part.layer, "head", passes[part.token][part.layer])
+                  @ self.stepper.read(roles.attn_o, (slice(None), columns)))
         group = part.index // self.model.n_kv_repeat   # heads may share values
         values = output @ self.stepper.read(
             roles.attn_v, (slice(group * size, (group + 1) * size),))
@@ -222,18 +224,25 @@ class Explainer:
         def row(name: str) -> np.ndarray:
             return self.stepper.read(name, (slice(part.index, part.index + 1),)).reshape(-1)
 
-        writes = float(toward @ self.stepper.read(
+        writes = float(self._onto(toward, part.layer, "ffn", run) @ self.stepper.read(
             roles.ffn_down, (slice(None), slice(part.index, part.index + 1))).reshape(-1))
         up = row(roles.ffn_up)
         if roles.ffn_gate:
             gate = row(roles.ffn_gate)
-            opened, slope = _silu(float(gate @ run.ffn_in))
+            opened, slope = activation_slope(self.model.activation, float(gate @ run.ffn_in))
             slopes = slope * float(up @ run.ffn_in) * gate + opened * up
         else:
-            slopes = _silu(float(up @ run.ffn_in))[1] * up
+            slopes = activation_slope(self.model.activation, float(up @ run.ffn_in))[1] * up
         return writes * slopes * self._scale(roles.ffn_norm, run.mid)
 
     # -------------------------------------------------------------- weights
+
+    def _onto(self, toward: np.ndarray, layer: int, kind: str, run: LayerPass) -> np.ndarray:
+        """A direction in the stream, for what "head" or "ffn" weights produce."""
+        roles = self.model.layers[layer]
+        norm = roles.attn_post_norm if kind == "head" else roles.ffn_post_norm
+        return as_added(self.stepper.read, norm, toward) * np.float32(
+            run.gain(roles, kind, self.model.norm_eps))
 
     def _scale(self, norm: str, stream: np.ndarray) -> np.ndarray:
         """What an RMS norm multiplied each channel of ``stream`` by."""
@@ -252,9 +261,3 @@ class Explainer:
             self._mean_row = (total / count).astype(np.float32)
         return self.stepper.read(name, (slice(token_id, token_id + 1),)
                                  ).reshape(-1) - self._mean_row
-
-
-def _silu(x: float) -> tuple[float, float]:
-    """SiLU and its slope."""
-    gate = 1.0 / (1.0 + np.exp(-np.clip(x, -80.0, 80.0)))
-    return x * gate, gate * (1.0 + x * (1.0 - gate))

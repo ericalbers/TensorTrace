@@ -58,7 +58,7 @@ def test_rope_known_two_dimensional_rotation() -> None:
 def test_attention_scores_scale() -> None:
     q = np.ones((2, 8), dtype=np.float32)
     k = np.ones((2, 3, 8), dtype=np.float32)  # heads already repeated
-    scores = ops.attention_scores(q, k, head_dim=8)
+    scores = ops.attention_scores(q, k, scale=1 / np.sqrt(8))
     assert scores.shape == (2, 3)
     np.testing.assert_allclose(scores, np.full((2, 3), 8 / np.sqrt(8)), rtol=1e-6)
 

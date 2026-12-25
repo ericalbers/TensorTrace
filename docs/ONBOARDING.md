@@ -147,14 +147,14 @@ flowchart TD
         scores --> soft["ATTN_SOFTMAX<br/>attention per head and token"]
         soft --> agg["ATTN_VALUE_AGG<br/>one vector per head"]
         agg --> out["ATTN_OUT_PROJ"]
-        out --> add1["RESIDUAL_ADD<br/>x + attention"]
+        out -. "Gemma 2, 3: POST_NORM" .-> add1["RESIDUAL_ADD<br/>x + attention"]
         add1 --> norm2["LAYERNORM"]
         norm2 --> gate["FFN_GATE"]
         norm2 --> up["FFN_UP"]
-        gate --> act["ACTIVATION<br/>silu(gate) * up = the neurons"]
+        gate --> act["ACTIVATION<br/>silu(gate) * up (Gemma: gelu) = the neurons"]
         up --> act
         act --> down["FFN_DOWN"]
-        down --> add2["RESIDUAL_ADD<br/>x + feed-forward"]
+        down -. "Gemma 2, 3: POST_NORM" .-> add2["RESIDUAL_ADD<br/>x + feed-forward"]
         stream1 -->|"skip"| add1
         add1 -->|"skip"| add2
     end
@@ -173,7 +173,7 @@ flowchart TD
 Source: [02-forward-pass.mmd](diagrams/02-forward-pass.mmd)
 
 A dense layer gives 13 events. Add the embedding, the final norm and the logits, and
-Qwen3-0.6B, with 28 layers, gives 367 events per token.
+Qwen3-0.6B, with 28 layers, gives 367 events per token. Gemma 2 and 3 layers give 15.
 
 Things that surprise people:
 
@@ -184,6 +184,9 @@ Things that surprise people:
 - Qwen models rotate positions with a different pairing (`neox`) from Llama, and Qwen3 also
   normalizes queries and keys per head. Getting either wrong still produces fluent-looking
   numbers, so check with `tensortrace parity`.
+- Gemma 2 and 3 normalize what a layer adds. Code that asks what a head or neuron contributes to
+  the stream must go through `ops.as_added` and the norm's gain. `ModelDesc` holds all other
+  per-family rules, and `tests/test_family_parity.py` checks each against llama.cpp.
 - Mixture-of-experts layers have a `ROUTER` event first and report all chosen experts together.
 
 ## 5. How edits take effect

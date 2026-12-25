@@ -75,6 +75,10 @@ class BatchRunner:
     token of every prompt, its neurons ``(prompts, neurons)``, head outputs
     ``(prompts, heads, head_dim)`` and the stream leaving the layer.
 
+    During ``on_layer``, ``gains`` holds what the layer's post-norms multiplied
+    each prompt's attention and feed-forward output by, before their weights
+    (1 for models without them; see :func:`~tensortrace.exec.ops.as_added`).
+
     ``on_pass(layer, attention, stream)`` receives every new token instead:
     each prompt's attention ``(heads, new tokens, tokens so far)`` and the
     stream leaving the layer, the prompts' tokens one after another.
@@ -104,6 +108,7 @@ class BatchRunner:
         self.stop = stop
         self.change: Callable[[str, int, np.ndarray], np.ndarray] | None = None
         self.lengths: list[int] = []
+        self.gains: tuple = (np.float32(1.0), np.float32(1.0))
         self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
 
     def begin(self, prompts: list[list[int]], on_layer=None,
@@ -130,8 +135,7 @@ class BatchRunner:
 
     def embed(self, ids) -> np.ndarray:
         """The embedding of every token, one per row."""
-        return np.stack([self.stepper.read(self.model.token_embd, (int(i),)).reshape(-1)
-                         for i in ids])
+        return np.stack([self.stepper.embed(i) for i in ids])
 
     def extend(self, which: list[int], new: list[list[int]], on_layer=None,
                scores: bool = True, on_pass=None) -> np.ndarray | None:
@@ -160,9 +164,8 @@ class BatchRunner:
         last = ends - 1
         positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + count)
                                     for p, count in zip(which, counts)])
-        style = "neox" if model.architecture.startswith("qwen") else "interleaved"
-        cos, sin = self.stepper._cos, self.stepper._sin
-        head_dim = model.head_dim
+        activate = ops.ACTIVATIONS[model.activation]
+        style, head_dim = model.rope_style, model.head_dim
 
         for roles in model.layers[first:end]:
             if self.stop():
@@ -176,6 +179,7 @@ class BatchRunner:
             if roles.attn_k_norm is not None:
                 k = ops.rms_norm(k, read(roles.attn_k_norm), model.norm_eps, axis=-1)
             q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
+            cos, sin = self.stepper.rope(roles.index, int(positions.max()) + 1)
             q = ops.rope_apply(q, positions, cos, sin, style=style)
             k = ops.rope_apply(k, positions, cos, sin, style=style)
             mixed = np.empty((len(x), model.n_heads, head_dim), dtype=np.float32)
@@ -189,9 +193,12 @@ class BatchRunner:
                 self._cache[p][roles.index] = (keys, values)
                 keys = ops.repeat_kv(keys, model.n_kv_repeat)
                 values = ops.repeat_kv(values, model.n_kv_repeat)
-                match = q[:, span] @ keys.transpose(0, 2, 1) / np.sqrt(np.float32(head_dim))
+                match = q[:, span] @ keys.transpose(0, 2, 1) * np.float32(model.attn_scale)
+                match = ops.soft_cap(match, model.attn_cap)
                 queries, seen = match.shape[1:]
                 future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
+                if model.is_windowed(roles.index):
+                    future |= np.tri(queries, seen, seen - queries - model.window, dtype=bool)
                 match[:, future] = -np.inf
                 weights = ops.softmax(match)
                 mixed[span] = (weights @ values).transpose(1, 0, 2)
@@ -199,28 +206,41 @@ class BatchRunner:
                     attention.append(weights)
             if self.change is not None:
                 mixed = self.change("head", roles.index, mixed)
-            x = x + project(roles.attn_o, mixed.reshape(len(x), -1))
+            out, attn_gain = self._normed(roles.attn_post_norm,
+                                          project(roles.attn_o, mixed.reshape(len(x), -1)))
+            x = x + out
 
             h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
             neurons = project(roles.ffn_up, h)
-            neurons = (ops.silu(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
-                       else ops.silu(neurons))
+            neurons = (activate(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
+                       else activate(neurons))
             if self.change is not None:
                 neurons = self.change("ffn", roles.index, neurons)
-            x = x + project(roles.ffn_down, neurons)
+            out, ffn_gain = self._normed(roles.ffn_post_norm, project(roles.ffn_down, neurons))
+            x = x + out
             if self.change is not None:
                 x = self.change("stream", roles.index, x)
             if on_layer is not None:
+                self.gains = tuple(g if np.ndim(g) == 0 else g[last]
+                                   for g in (attn_gain, ffn_gain))
                 on_layer(roles.index, neurons[last], mixed[last], x[last])
             if on_pass is not None:
                 on_pass(roles.index, attention, x)
         return x
 
+    def _normed(self, norm: str | None, out: np.ndarray):
+        """What reaches the stream of a layer's output, and the gain in that."""
+        if norm is None:
+            return out, np.float32(1.0)
+        gain = ops.rms_gain(out, self.model.norm_eps)
+        return out * gain * self.stepper.read(norm), gain
+
     def next_scores(self, streams: np.ndarray) -> np.ndarray:
         """Next-token scores if the model ended with these streams, one per row."""
         model = self.model
         h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
-        return self._project(model.output or model.token_embd, h, self.stepper.logits_chunk)
+        return ops.soft_cap(self._project(model.output or model.token_embd, h,
+                                          self.stepper.logits_chunk), model.final_cap)
 
     def _project(self, tensor: str, x: np.ndarray, chunk: int = 0) -> np.ndarray:
         rows = self.stepper.gguf.tensor_infos[tensor].shape[0]

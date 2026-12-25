@@ -108,7 +108,7 @@ def read_text(gguf, tokenizer, passages: list[list[str]], stop=lambda: False,
             offset += len(ids)
         every = [i for ids in prompts for i in ids]
         for r, t in zip(rows, tokens):
-            states[r, 0] = runner.stepper.read(model.token_embd, (int(every[t]),)).reshape(-1)
+            states[r, 0] = runner.stepper.embed(every[t])
 
         def keep(layer, _attention, stream, rows=rows, tokens=tokens):
             states[rows, layer + 1] = stream[tokens]
