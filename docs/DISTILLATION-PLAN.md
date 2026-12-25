@@ -1,6 +1,7 @@
 # Distillation plan: one model with the skills of two
 
-**Status:** step 0 is done (2026-12-25) and passed; steps 1 to 6 are not started. **Written:** 2026-12-24.
+**Status:** steps 0 and 1 are done (2026-12-25). Step 1 suggests a different student, see its
+result in section 6; that choice is open. Steps 2 to 6 are not started. **Written:** 2026-12-24.
 
 ## 1. Goal
 
@@ -116,6 +117,24 @@ convert and load the result in TensorTrace. Measure memory and speed.
 **Step 1: where do we start?** Run the public tests on the student and the teacher.
 *Go on if* the teacher solves at least 15 points more HumanEval and MBPP tasks than the student.
 Otherwise there is nothing to gain; choose another student or teacher.
+
+> **Result: go on, but with Qwen3-1.7B as the student** (proposed, not decided).
+>
+> | Model | Code tasks solved (of 421) | Translation (chrF++, mean of 10 directions) |
+> |---|---|---|
+> | EuroLLM-1.7B | 64 (15%) | **57.3** |
+> | Qwen3-1.7B | 268 (64%) | 52.2 |
+> | Qwen2.5-Coder-7B | **354 (84%)** | not measured |
+>
+> The teacher is far ahead of both. But EuroLLM would have to learn 49 points of code just to reach
+> where Qwen3 starts, while Qwen3 is only 5 points behind in translation, mostly when translating
+> *out of* English (4 to 10 points). So: start from Qwen3-1.7B, learn code from the 7B coder (20
+> points ahead, 95% interval 16 to 25) and translation from EuroLLM. Success would then mean clearly
+> better code *and* clearly better translation than Qwen3-1.7B.
+>
+> The 20 code questions of our blend trial were too easy: EuroLLM passed 18 of them. They misled
+> section 2, where the 0.5B coder is said to have little to teach. It solves 210 of these 421 tasks.
+> EuroLLM and the 7B coder ran as Q4_K_M files, Qwen3 as Q8_0, which favors Qwen3 slightly.
 
 **Step 2: data.** Write, filter and mix the examples. Read 50 of them by hand.
 *Go on if* at least half of the code answers pass and the samples read well.
