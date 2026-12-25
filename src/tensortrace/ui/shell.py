@@ -71,6 +71,7 @@ try:
     )
 
     from .common_ground import CommonGroundTab
+    from .concepts import ConceptsTab
     from .flow_panels import OperationBar, PredictionPanel
     from .latent_space import LatentSpace
     from .layer_roles import LayerRoles
@@ -516,6 +517,7 @@ class TensorTraceShell(QObject):
         self.common = CommonGroundTab(self)
         self.patching = PatchingTab(self)
         self.steering = SteeringTab(self)
+        self.concepts = ConceptsTab(self)
         for title, view, tip in (
                 ("Vectors", self.vectors, "each token's hidden state as a vector"),
                 ("Words by layer", self.words, "what each layer would predict"),
@@ -528,6 +530,9 @@ class TensorTraceShell(QObject):
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.roles.widget, "Layers && heads"),
             "what every layer, head and neuron mostly does")
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.concepts.widget, "Concepts"),
+            "what a prompt activates, in parts more readable than neurons")
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.common.widget, "Common ground"),
             "how far another model's latent space maps onto this one's")
@@ -801,6 +806,8 @@ class TensorTraceShell(QObject):
             self.roles.opened()
         elif self.tabs.currentWidget() is self.common.widget:
             self.common.sync()
+        elif self.tabs.currentWidget() is self.concepts.widget:
+            self.concepts.opened()
         elif self.tabs.currentWidget() in (self.patching.widget, self.steering.widget):
             self.patching.sync()
             self.steering.sync()
@@ -902,7 +909,7 @@ class TensorTraceShell(QObject):
             self.roles.say(f"{self._job_title}: {text}")
         elif self.tabs.currentWidget() is self.common.widget:
             self.common.say(f"{self._job_title}: {text}")
-        for tab in (self.patching, self.steering):
+        for tab in (self.patching, self.steering, self.concepts):
             if self.tabs.currentWidget() is tab.widget:
                 tab.say(f"{self._job_title}: {text}")
 
@@ -917,6 +924,7 @@ class TensorTraceShell(QObject):
         self.common.sync()
         self.patching.sync()
         self.steering.sync()
+        self.concepts.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:
@@ -950,14 +958,18 @@ class TensorTraceShell(QObject):
 
     # ------------------------------------------------------------- camera
 
-    def _set_view(self, name: str) -> None:
+    def _set_view(self, name: str, layer: int | None = None) -> None:
         self._show_model()
         self.follow_action.setChecked(False)
         self.changes_action.setChecked(False)
         self.highlight_label.clear()
         self._focused = None
-        self.renderer.view(name)
+        self.renderer.view(name, layer)
         self.renderer.update()
+        self._focus_viewport()
+
+    def _show_layer(self, layer: int) -> None:
+        self._set_view("layer", layer)
 
     def _toggle_follow(self, on: bool) -> None:
         self._followed_layer = None

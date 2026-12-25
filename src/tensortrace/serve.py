@@ -21,7 +21,8 @@ from tensortrace import __version__, tools
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _NOT_OFFERED = {"help", "model", "tokenizer"}       # the server has its model
-_FILES = {"patch", "out", "tests", "check", "direction", "words", "text", "other"}     # options that name one file
+_FILES = {"patch", "out", "tests", "check", "direction", "words", "text", "other",
+          "set_folder"}         # options that name one file
 _PROMPTS = {"prompt", "a", "b"}                     # these may be "@file"
 
 _INTRO = """\

@@ -539,9 +539,9 @@ def tab(name):
 def job():
     wait(lambda: not shell.job_running, "job did not end")
 
-assert [shell.tabs.tabText(i) for i in range(8)] == [
+assert [shell.tabs.tabText(i) for i in range(9)] == [
     "Model", "Vectors", "Words by layer", "Attention", "Latent space",
-    "Layers && heads", "Common ground", "Tensor Surgeon"]
+    "Layers && heads", "Concepts", "Common ground", "Tensor Surgeon"]
 for name in ("Vectors", "Words by layer", "Attention", "Model"):
     tab(name)                                   # nothing has run yet
 shell.generate_spin.setValue(0)
@@ -840,3 +840,56 @@ def test_tabs_end_to_end(llama_model_path: Path, qwen3_style_model_path: Path,
                          tmp_path: Path) -> None:
     """Every tab above the scene, and a whole operation in the Tensor Surgeon."""
     _run_script(_TABS_SCRIPT, llama_model_path, tmp_path, qwen3_style_model_path)
+
+
+_CONCEPTS_SCRIPT = _TABS_SCRIPT.split("assert [shell.tabs.tabText")[0] + """
+desk = shell.concepts
+shell.generate_spin.setValue(0)
+tab("Concepts")                                 # nothing lies beside the model
+assert "none lies beside" in desk.message.text() and not desk.read_button.isEnabled()
+desk.open_set(sys.argv[2] + "/nothing")
+assert "not a concept set" in desk.message.text()
+desk.open_set(sys.argv[2] + "/set")
+desk.prompt.setText("abcd")
+click(desk.read_button); job(); job()
+assert desk.run is not None and desk.tokens.count() == 4, desk.message.text()
+assert desk.table.rowCount() == len(desk.rows) > 3 and "next word" in desk.message.text()
+assert all(desk.table.item(n, 5).text() for n in range(desk.table.rowCount()))
+sizes = [a.size for a in desk.rows]
+assert sizes == sorted(sizes, reverse=True)
+desk.order.setCurrentIndex(1); job()
+pushes = [abs(a.push) for a in desk.rows]
+assert pushes == sorted(pushes, reverse=True)
+desk.layer.setCurrentIndex(2); job()
+assert {a.layer for a in desk.rows} == {1} and "this layer" in desk.fit.text()
+desk.tokens.setCurrentRow(1); job()
+assert desk.rows == sorted(desk.run.active[1][1], key=lambda a: -abs(a.push))
+desk.tokens.setCurrentRow(3); job()
+
+# a change and its result, then the layer in the scene
+assert not desk.test_button.isEnabled()
+desk.table.selectRow(0)
+name = desk.rows[0].name
+click(desk.test_button); job()
+assert desk.answers.rowCount() == 1 and desk.answers.item(0, 0).text() == name + " off"
+desk.factor.setValue(1); click(desk.test_button); job()
+before, after = desk.answers.item(0, 2).text().split(" → ")
+assert before == after and desk.answers.item(0, 4).text() == desk.answers.item(0, 5).text()
+click(desk.fly_button)
+assert shell.tabs.currentWidget() is shell.viewport
+print("SHELL-OK", flush=True)
+os._exit(0)
+"""
+
+
+def test_concepts_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
+    """Open a set, read a prompt, change a concept and see the layer."""
+    from test_concepts import make_set
+    from tensortrace.exec import ModelDesc
+
+    folder = tmp_path / "own"               # not beside the model
+    folder.mkdir()
+    with GGUFFile(llama_model_path) as gguf:
+        make_set(folder / "set", ModelDesc.from_gguf(gguf))
+    (folder / "nothing").mkdir()
+    _run_script(_CONCEPTS_SCRIPT, llama_model_path, folder)

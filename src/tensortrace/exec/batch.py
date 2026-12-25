@@ -89,6 +89,10 @@ class BatchRunner:
     before the output projection), ``"ffn"`` (rows x neurons) or ``"stream"``
     (rows x channels, leaving the layer). It may change ``values`` in place.
 
+    ``mlp(layer, before, after)``, if set, receives what a feed-forward layer
+    reads (normed) and what it writes (before any post-norm), one row per new
+    token, and returns what it should write.
+
     ``keep_weights`` makes further passes much faster (:class:`KeepingStepper`);
     ``base`` also shares the weights that the edits leave alone.
     """
@@ -107,6 +111,7 @@ class BatchRunner:
             raise ValueError("mixture-of-experts models are not supported here yet")
         self.stop = stop
         self.change: Callable[[str, int, np.ndarray], np.ndarray] | None = None
+        self.mlp: Callable[[int, np.ndarray, np.ndarray], np.ndarray] | None = None
         self.lengths: list[int] = []
         self.gains: tuple = (np.float32(1.0), np.float32(1.0))
         self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
@@ -216,7 +221,10 @@ class BatchRunner:
                        else activate(neurons))
             if self.change is not None:
                 neurons = self.change("ffn", roles.index, neurons)
-            out, ffn_gain = self._normed(roles.ffn_post_norm, project(roles.ffn_down, neurons))
+            written = project(roles.ffn_down, neurons)
+            if self.mlp is not None:
+                written = self.mlp(roles.index, h, written)
+            out, ffn_gain = self._normed(roles.ffn_post_norm, written)
             x = x + out
             if self.change is not None:
                 x = self.change("stream", roles.index, x)

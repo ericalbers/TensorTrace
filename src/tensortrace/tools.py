@@ -20,7 +20,7 @@ import numpy as np
 from tensortrace.gguf import GGUFFile
 
 COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "search", "log", "explain", "survey",
-            "look", "swap", "steer", "align", "merge")
+            "look", "swap", "steer", "concepts", "align", "merge")
 _LONG = 300                 # characters of a continuation that are shown
 
 
@@ -35,6 +35,7 @@ class Session:
         self._fingerprint = ""
         self._originals: dict[tuple, tuple] = {}
         self._surveys: dict[tuple, object] = {}
+        self._concepts: dict[str, tuple] = {}
 
     def __enter__(self) -> "Session":
         return self
@@ -100,6 +101,23 @@ class Session:
             self._surveys[key] = survey(self.gguf, self.tokenizer(), table,
                                         own_words=own_words, base=self.base)
         return self._surveys[key]
+
+    def concepts(self, folder: str, say=lambda text: None) -> tuple:
+        """The concept set in ``folder`` (or beside the model) and its triggers."""
+        from tensortrace.analysis.concepts import ConceptSet, find_set, known_triggers
+
+        if folder not in self._concepts:
+            model = self.base.model
+            where = folder or find_set(self.gguf.path, model)
+            if where is None:
+                raise ValueError("no concept set for this model lies beside it; download one "
+                                 "(manual, section 5.20) or name its folder with --set")
+            found = ConceptSet(where)
+            found.check(model)
+            self._concepts[folder] = found, known_triggers(
+                self.gguf, self.tokenizer(), found, self.fingerprint, progress=say,
+                base=self.base)
+        return self._concepts[folder]
 
 
 # ------------------------------------------------------------------ the tools
@@ -726,6 +744,84 @@ def steer(session: Session, direction: str, prompts: list[str], layer: int | Non
                 "way. The weights are unchanged, and patch export does not include steering."}
 
 
+def concepts(session: Session, names: list[str], prompt: str = "", folder: str = "",
+             factors: list[float] | None = None, at: int | None = None, layers=None,
+             table=None, chat: bool = False, tokens: int = 12, top: int = 15,
+             say=lambda text: None) -> dict:
+    """Which concepts are active in a prompt, what they stand for, and what
+    changing them does."""
+    from tensortrace.analysis.concepts import (
+        Turn, concept_name, favored, read_concepts, try_turns,
+    )
+
+    if not names and not prompt:
+        raise ValueError("give a --prompt, or name concepts such as L20.C1234")
+    if factors and not (names and prompt):
+        raise ValueError("--factor needs concepts to change and a --prompt to test them on")
+    found, triggers = session.concepts(folder, say)
+    parts = [found.parse(name) for name in names]
+    tokenizer = session.tokenizer(chat)
+    stepper = session.stepper(table)
+
+    def about(layer: int, index: int) -> dict:
+        return {"concept": concept_name(layer, index),
+                "words": {w: round(v, 2) for w, v in triggers.of(layer, index)},
+                "active_for": round(float(triggers.share[layer, index]), 3)}
+
+    def described(rows: list[dict], pairs: list[tuple[int, int]]) -> list[dict]:
+        if pairs:
+            writes = np.concatenate([found.writes(n, [i]) for n, i in pairs])
+            for row, words in zip(rows, favored(stepper, writes)):
+                row["raises"] = words
+        return rows
+
+    out: dict = {"set": found.folder.name}
+    if parts:
+        out["concepts"] = described([about(*part) for part in parts], parts)
+    if prompt:
+        run = read_concepts(session.gguf, tokenizer, found, prompt, table, base=session.base)
+        last = len(run.tokens) - 1
+        at = last if at is None else at
+        if not 0 <= at <= last:
+            raise ValueError(f"--at {at}: the prompt has tokens 0-{last}")
+        for n in layers or []:
+            if not 0 <= n < found.n_layers:
+                raise ValueError(f"layer {n} does not exist; use 0-{found.n_layers - 1}")
+        out["tokens"] = dict(enumerate(run.tokens))
+        out["answer"], out["p"] = tokenizer.decode([run.answer]), round(run.chance, 4)
+        out["explained"] = [round(run.fit(n), 2) for n in range(found.n_layers)]
+        if parts:
+            for row, (layer, index) in zip(out["concepts"], parts):
+                row["in_prompt"] = {t: round(a.activity, 2) for t in range(last + 1)
+                                    for a in run.active[t][layer] if a.index == index}
+        else:
+            best = run.strongest(at, top, layers)
+            rows = [about(a.layer, a.index) | {"activity": round(a.activity, 2),
+                                               "size": round(a.size, 2),
+                                               "push": round(a.push, 3)} for a in best]
+            out["at"], out["concepts"] = at, described(rows, [(a.layer, a.index) for a in best])
+        out["note"] = ("words: sample words that activate the concept most, so names are guesses; "
+                       "size: how much it writes at this token; push: what that adds directly to "
+                       "the answer's score; explained: share of each layer's output that its "
+                       "concepts account for (1 is all, the first token left out)")
+    if factors:
+        out["tests"] = []
+        for factor in factors:
+            result, = try_turns(session.gguf, tokenizer, found, [prompt],
+                                [Turn(*part, factor) for part in parts], tokens, table,
+                                base=session.base)
+            if "before" not in out:
+                out["before"] = {"text": result.texts[0][:_LONG], "top": _odds(result.likely[0])}
+            out["tests"].append({"factor": factor, "text": result.texts[1][:_LONG],
+                                 "p_answer": round(result.chances[1], 4),
+                                 "top": _odds(result.likely[1])})
+    return out
+
+
+def _odds(likely: list[tuple[str, float]]) -> list[dict]:
+    return [{"text": text, "p": round(chance, 4)} for text, chance in likely]
+
+
 def align(session: Session, other: str, own: str = "", text: str = "", count: int = 1500,
           top: int = 10, tokenizer: str = "auto", say=lambda text: None, base=None) -> dict:
     """How far another model's latent space maps onto this one's."""
@@ -1284,6 +1380,24 @@ def add_parsers(sub) -> None:
     p.add_argument("--tokens", type=int, default=24, help="tokens to write")
     running(p)
 
+    p = sub.add_parser("concepts", help="JSON: the concepts active in a prompt, from a published "
+                                        "concept set, and what changing them does")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("names", nargs="*", metavar="CONCEPT",
+                   help="look only at these, e.g. L20.C1234 (default: the strongest)")
+    p.add_argument("--prompt", default="", metavar="TEXT", help="prompt to read")
+    p.add_argument("--set", dest="set_folder", default="", metavar="FOLDER",
+                   help="folder of the concept set (default: one beside the model that fits)")
+    p.add_argument("--at", type=int, default=None, metavar="N",
+                   help="token to list concepts for, counted from 0 (default: the last)")
+    p.add_argument("--layers", default="", metavar="A-B", help="only these layers")
+    p.add_argument("--factor", default="", metavar="F,F",
+                   help="answer the prompt with the named concepts multiplied by this; "
+                        "0 switches them off")
+    p.add_argument("--tokens", type=int, default=12, help="tokens to write with --factor")
+    p.add_argument("--top", type=int, default=15, help="concepts to list")
+    running(p)
+
     p = sub.add_parser("patch", help="JSON: make, change, show and export patch files")
     todo = p.add_subparsers(dest="action", required=True)
     q = todo.add_parser("new", help="start an empty patch for a model")
@@ -1506,6 +1620,9 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
     elif args.command == "swap":
         if not args.source or not args.target:
             raise ValueError("a prompt is empty")
+    elif args.command == "concepts":
+        factors = _numbers(args.factor) if args.factor else []
+        layers = _layers(args.layers) if args.layers else None
     elif args.command == "contrast":
         a, b = read_prompts(args.a), read_prompts(args.b)
     elif args.command in ("explain", "survey", "look"):
@@ -1560,6 +1677,10 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
         if args.command == "swap":
             return swap(session, args.source, args.target, table, args.chat, args.token,
                         args.against, args.top)
+        if args.command == "concepts":
+            return concepts(session, args.names, args.prompt, args.set_folder, factors, args.at,
+                            layers, table, args.chat, args.tokens, args.top,
+                            lambda text: print(text, file=sys.stderr))
         if args.command == "steer":
             return steer(session, args.direction, prompts, args.layer, strengths, table,
                          args.chat, args.tokens)

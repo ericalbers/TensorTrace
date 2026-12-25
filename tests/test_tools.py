@@ -439,3 +439,33 @@ def test_samples(tool, tests_file, llama_model_path) -> None:
     assert "need --samples" in tool(*ask, "--seed", 1, fails=True)
     assert "temperature 0" in tool(*ask, "--samples", 2, "--temperature", 0, fails=True)
     assert "top-p" in tool(*ask, "--samples", 2, "--top-p", 0, fails=True)
+
+
+def test_concepts(tool, llama_model_path, tmp_path) -> None:
+    from test_concepts import make_set
+    from tensortrace.exec import ModelDesc
+
+    model = llama_model_path
+    assert "no concept set" in tool("concepts", model, "--prompt", "abcd", fails=True)
+    with GGUFFile(model) as gguf:
+        make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
+    given = ("--prompt", "abcd", "--set", "set")
+    found = tool("concepts", model, *given, "--top", 4)
+    assert found["at"] == 3 and len(found["concepts"]) == 4 and len(found["explained"]) == 2
+    sizes = [c["size"] for c in found["concepts"]]
+    assert sizes == sorted(sizes, reverse=True) and all(c["raises"] for c in found["concepts"])
+    only = tool("concepts", model, *given, "--layers", "1", "--at", 0)
+    assert only["at"] == 0 and all(c["concept"].startswith("L1.") for c in only["concepts"])
+    name = found["concepts"][0]["concept"]
+    tested = tool("concepts", model, name, *given, "--factor", "0,1", "--tokens", 3)
+    concept, = tested["concepts"]
+    assert concept["in_prompt"]["3"] == found["concepts"][0]["activity"]
+    off, same = tested["tests"]
+    assert same["text"] == tested["before"]["text"] and same["p_answer"] == pytest.approx(
+        tested["p"], abs=1e-4)
+    assert off["factor"] == 0 and off["p_answer"] != same["p_answer"]
+    assert "words" in tool("concepts", model, name, "--set", "set")["concepts"][0]
+    for wrong, said in ((("L1.N3", *given), "write it like"), (given[2:], "--prompt"),
+                        ((*given, "--at", 9), "tokens 0-3"), ((*given, "--layers", 7), "layer 7"),
+                        ((*given, "--factor", 0), "--factor needs")):
+        assert said in tool("concepts", model, *wrong, fails=True)
