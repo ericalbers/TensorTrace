@@ -1389,7 +1389,7 @@ def add_parsers(sub) -> None:
     p = sub.add_parser("concepts", help="JSON: the concepts active in a prompt, from a published "
                                         "concept set, and what changing them does")
     p.add_argument("model", help="path to a .gguf file")
-    p.add_argument("names", nargs="*", metavar="CONCEPT",
+    p.add_argument("names", nargs="*", default=[], metavar="CONCEPT",
                    help="look only at these, e.g. L20.C1234 (default: the strongest)")
     p.add_argument("--prompt", default="", metavar="TEXT", help="prompt to read")
     p.add_argument("--set", dest="set_folder", default="", metavar="FOLDER",

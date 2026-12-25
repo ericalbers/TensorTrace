@@ -125,3 +125,14 @@ def test_concepts_over_mcp(server, tmp_path) -> None:
     tested = _call(server, "concepts", names=names, **given, factor="0")
     assert [row["concept"] for row in tested["concepts"]] == names and len(tested["tests"]) == 1
     assert "outside" in _call(server, "concepts", prompt="abcd", set_folder="..", fails=True)
+
+
+def test_a_relative_model_path_survives_the_change_of_folder(llama_model_path, tmp_path) -> None:
+    (tmp_path / "work").mkdir()
+    code = ("import sys, os, tensortrace.tools as t\n"
+            "from tensortrace.serve import Server, serve\n"
+            "Server.run = lambda self, *_: print('AT', self.session.gguf.path, file=sys.stderr)\n"
+            "serve(sys.argv[1], 'char', sys.argv[2])")
+    done = subprocess.run([sys.executable, "-c", code, llama_model_path.name, str(tmp_path / "work")],
+                          cwd=llama_model_path.parent, capture_output=True, text=True, timeout=60)
+    assert f"AT {llama_model_path}" in done.stderr, done.stderr

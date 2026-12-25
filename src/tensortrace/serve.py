@@ -185,8 +185,8 @@ def serve(model: str, tokenizer: str = "auto", folder: str = ".") -> int:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
         sys.stdin.reconfigure(encoding="utf-8")
         with contextlib.redirect_stdout(sys.stderr), tools.Session(model, tokenizer) as session:
+            session.gguf.path = session.gguf.path.absolute()     # before the folder changes
             os.chdir(folder)
-            session.gguf.path = session.gguf.path.absolute()
             print(f"tensortrace: serving {session.gguf.name} in {os.getcwd()}", file=sys.stderr)
             with contextlib.suppress(KeyboardInterrupt, BrokenPipeError):
                 Server(session, ".").run(sys.stdin, target)
