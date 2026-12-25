@@ -65,6 +65,7 @@ tensortrace/
 │   ├── breakpoints.py      # Breakpoint, BreakpointManager
 │   ├── checkpoint.py       # state after a finished token
 │   ├── branch.py           # checkpoint + edits + rules, replayable
+│   ├── weights.py          # keeps decoded weights between tokens
 │   ├── batch.py            # BatchRunner: many prompts at once
 │   ├── sampling.py         # Sampler: draws the next token
 │   ├── vocabulary.py       # one model's predictions in another's tokens
@@ -106,6 +107,7 @@ tensortrace/
 │   ├── activity.py         # which neurons and heads write a word's vector
 │   ├── common_ground.py    # two models: which layers correspond, and a map between them
 │   ├── merge.py            # fits a child of two models and compares it with both
+│   ├── average.py          # one set of weights from two fine-tunes of a model
 │   ├── roles.py            # what every layer, head and neuron mostly does
 │   ├── probe.py, ablation.py        # the probe and ablate commands
 │   └── intervention_log.py
@@ -115,9 +117,11 @@ tensortrace/
 │   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py  # the tabs with their own data
 │   ├── surgeon_search.py   # the Surgeon's search dialog and job
 │   ├── word_light.py       # lighting up a word in the scene
+│   ├── flow_panels.py      # operation bar and next-token predictions
+│   ├── recordings.py       # timeline, recordings and prediction chain
 │   ├── inspector.py        # the Inspector and edit bar
 │   └── token_strip.py, scope_selector.py, ledger_view.py (empty)
-└── util/                   # NaN and divergence checks
+└── util/finite.py          # NaN and divergence checks
 ```
 
 **Layering.** `gguf` depends on nothing here. `edits` does not import `exec` when loaded
