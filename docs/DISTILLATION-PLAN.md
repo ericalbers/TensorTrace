@@ -1,7 +1,7 @@
 # Distillation plan: one model with the skills of two
 
 **Status:** steps 0 and 1 are done (2026-12-25). After step 1 the student
-was changed from EuroLLM-1.7B to Qwen3-1.7B. Step 2 is prepared and tried on a sample. **Written:** 2026-12-24.
+was changed from EuroLLM-1.7B to Qwen3-1.7B. Step 2 is done. **Written:** 2026-12-24.
 
 ## 1. Goal
 
@@ -145,9 +145,19 @@ Otherwise there is nothing to gain; choose another student or teacher.
 **Step 2: data.** Write, filter and mix the examples. Read 50 of them by hand.
 *Go on if* at least half of the code answers pass and the samples read well.
 
-> **So far, on a sample:** 63 of 68 code answers passed their test, and 235 of 240 translations
-> (all French to English) survived the filter. The full run takes an estimated hour and a half with
-> the laptop plugged in; on battery the teacher wrote at half speed.
+> **Result (2026-12-25): go on.** 4,857 of 6,000 code answers (81%) passed their test. The set
+> has 10,810 examples: 4,826 code, 3,317 human-written and 1,667 teacher-written translations, and
+> 1,000 of the student's own answers. 540 of them are held out for validation.
+>
+> Reading 53 of them by hand led to one more filter, which drops translations with a sentence cut
+> at a German date, a changed number or an odd length (263 of 8,420). What remains:
+>
+> - **Code:** about 4 of the 22 answers read pass their test without doing all that was asked,
+>   because the tests are thin.
+> - **Translation:** some human pairs are loose (one side says a little more), and the teacher
+>   makes an occasional grammar mistake.
+> - **Own answers:** several state wrong facts. The student already believes them, so they teach
+>   nothing new, but they are not reference answers. Say so if the data is published.
 
 **Step 3: a small run.** Train on a tenth, a third and all of the data.
 *Go on if* the validation score still rises with more data, and languages hold.
