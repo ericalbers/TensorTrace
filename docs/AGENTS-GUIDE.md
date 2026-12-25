@@ -49,6 +49,29 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
    tensortrace patch export best.json edited.gguf
    ```
 
+## Understanding the model
+
+- **`tensortrace explain MODEL --prompt "The capital of France is"`** lists the heads and
+  neurons that produced the likeliest next word. `amount` is each part's exact share of the
+  word's score; negative ones work against it. `p_without` is the word's probability when
+  that part is silenced, which is the better guide to what a patch would do. `chain` follows the
+  strongest part back to where it got its information. `--token Lyon` explains another word,
+  `--against Berlin` why the word was preferred to that one, and `--at 2` the prediction after
+  token 2, counting from 0.
+- **`tensortrace look MODEL L23.N2252 L20.H13 --prompt "..."`** shows single parts: the sample
+  words that move a neuron furthest from its usual value, the next words its output favors, what a head looks at, and
+  with `--prompt` what they do there.
+- **`tensortrace survey MODEL`** shows what each layer can tell apart and what heads look at.
+  `--group animals` finds the neurons and heads for one group of words. To test your own
+  concept, put a line such as `birds: owl, crow, ...` with 12 or more words in a file and pass
+  `--words FILE --group birds`.
+
+`raises` and `lowers` in `look` are the direct effect on the next word. A neuron can act by going
+negative: L23.N2252 of Qwen3-0.6B is at -43 for *France* and near 0 for most words, and raises
+*French* when negative. `when` says which sign the two lists are for. Parts in early layers
+mostly work through later ones, so there they often look like noise. Only sample words are tested: a
+neuron that prefers animals may respond to other things too.
+
 ## Sweeps and the log
 
 `sweep` tries every combination of `--layer`, `--strength` and `--layers` (repeat `--layers` to
@@ -74,7 +97,7 @@ between calls. To add it to Claude Code:
 claude mcp add tensortrace -- /path/to/.venv/bin/tensortrace serve /path/to/model.gguf --folder /path/to/work
 ```
 
-The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `patch_new`, `patch_add`, `patch_undo`,
+The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `explain`, `look`, `survey`, `patch_new`, `patch_add`, `patch_undo`,
 `patch_show` and `patch_export`. They take the options of the commands without the dashes, and
 no model. They can only read and write files inside `--folder` (by default the folder it was
 started in). One request is carried out at a time.
@@ -119,4 +142,5 @@ tell whether a failing patch is getting closer. Only failed tests are listed; `-
 Operations apply in order. `patch show` lists them and `patch undo` removes the last. A patch
 is a small JSON file that belongs to one exact model file; other models are refused.
 
-Mixture-of-experts models are not supported by these commands.
+Mixture-of-experts models are not supported by these commands, except that `explain` works
+without `p_without`.

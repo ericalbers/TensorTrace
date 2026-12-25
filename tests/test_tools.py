@@ -271,3 +271,94 @@ def test_sweep_mistakes(tool, tests_file, llama_model_path) -> None:
     assert "--limit" in tool(*sweep, "--factor", "0,1,2", "--limit", 5, fails=True)
     assert "numbers" in tool(*sweep, "--factor", "0;1", fails=True)
     assert "no attempt 7" in tool("log", tests_file, "--restore", 7, "--out", "x.json", fails=True)
+
+
+def test_explain(tool, llama_model_path) -> None:
+    model = llama_model_path
+    found = tool("explain", model, "--prompt", "abcd", "--top", 5)
+    shown = CharTokenizer(64)               # it does not give back the letters it was given
+    assert found["tokens"] == [shown.decode([i]) for i in shown.encode("abcd")]
+    assert found["at"] == 3
+    asked = tool("ask", model, "--prompt", "abcd", "--tokens", 0, "--top", 1)["results"][0]
+    assert found["token"] == asked["next"][0]["token"]
+    assert found["p"] == pytest.approx(asked["next"][0]["p"], abs=2e-4)
+
+    # what it says about silencing a part is what a patch does
+    row = next(r for r in found["parts"] if "p_without" in r)
+    tool("patch", "new", model, "p.json")
+    tool("patch", "add", "p.json", "--scale", row["part"])
+    after = tool("explain", model, "--prompt", "abcd", "--patch", "p.json", "--token",
+                 found["token"])
+    assert after["p"] == pytest.approx(row["p_without"], abs=2e-4)
+
+    # preferring x to y is the opposite of preferring y to x
+    one = tool("explain", model, "--prompt", "abcd", "--token", "x", "--against", "y")
+    two = tool("explain", model, "--prompt", "abcd", "--token", "y", "--against", "x")
+    assert (one["token"], one["against"]) == (two["against"], two["token"])
+    assert one["token"] != one["against"]
+    assert one["score"] == pytest.approx(-two["score"], abs=2e-3)
+    assert one["against_p"] == two["p"]
+    amounts = {r["part"]: r["amount"] for r in two["parts"]}
+    assert all(r["amount"] == pytest.approx(-amounts[r["part"]], abs=2e-3)
+               for r in one["parts"] if r["part"] in amounts)
+
+    early = tool("explain", model, "--prompt", "abcd", "--at", 1)
+    assert early["at"] == 1 and early["p"] == pytest.approx(
+        tool("explain", model, "--prompt", "ab")["p"], abs=2e-4)
+    assert "use 0-3" in tool("explain", model, "--prompt", "abcd", "--at", 4, fails=True)
+    assert "same token" in tool("explain", model, "--prompt", "abcd", "--token", "x",
+                                "--against", "x", fails=True)
+
+
+def test_explain_a_mixture_of_experts(tool, llama_moe_model_path) -> None:
+    found = tool("explain", llama_moe_model_path, "--prompt", "ab")
+    assert found["parts"] and not any("p_without" in r for r in found["parts"])
+
+
+OWN = "birds: owl, crow, raven, robin, swan, duck, goose, finch, heron, stork, kite, wren\n"
+
+
+def test_survey(tool, llama_model_path, tmp_path) -> None:
+    model = llama_model_path
+    (tmp_path / "own.txt").write_text(OWN)
+    found = tool("survey", model, "--words", "own.txt")
+    assert "birds" in found["groups"] and "animals" in found["groups"]
+    assert [row["layer"] for row in found["layers"]] == [0, 1]
+    assert [r["layer"] for r in tool("survey", model, "--layers", "1")["layers"]] == [1]
+    one = tool("survey", model, "--words", "own.txt", "--group", "birds")
+    assert one["neurons_found"] == sum(one["neurons_by_layer"]) and "heads" in one
+    assert "--words" in tool("survey", model, "--group", "birds", fails=True)
+    assert "use 0-1" in tool("survey", model, "--layers", "0-5", fails=True)
+    (tmp_path / "few.txt").write_text("birds: owl, crow")
+    assert "at least 12" in tool("survey", model, "--words", "few.txt", fails=True)
+    (tmp_path / "few.txt").write_text("owl, crow")
+    assert "name" in tool("survey", model, "--words", "few.txt", fails=True)
+
+
+def test_look(tool, llama_model_path) -> None:
+    model = llama_model_path
+    neuron, head = tool("look", model, "L1.N7", "L0.H2", "--prompt", "abc", "--top", 3)["parts"]
+    assert (neuron["part"], head["part"]) == ("L1.N7", "L0.H2")
+    with GGUFFile(model) as gguf:
+        tokenizer = CharTokenizer(64)
+        kept = {}
+        BatchRunner(gguf, tokenizer).begin(
+            [tokenizer.encode("This is about dog"), tokenizer.encode("abc")],
+            lambda layer, neurons, heads, stream: kept.update({layer: neurons}))
+        stepper = ExecutionStepper(gguf, tokenizer)
+        weights = [ev.attention_weights for ev in stepper.run("abc")
+                   if ev.point.op.name == "ATTN_SOFTMAX" and ev.point.layer == 0][-1]
+        out = stepper.read(stepper.model.layers[1].ffn_down)[:, 7]
+        rows = stepper.read(stepper.model.output or stepper.model.token_embd)
+        push = rows @ (out * stepper.read(stepper.model.output_norm))
+    last = next(r for r in neuron["in_prompt"] if r["at"] == 2)
+    assert last["activation"] == pytest.approx(float(kept[1][1, 7]), abs=2e-3)
+    values = list(neuron["words"].values())
+    away = [abs(v - neuron["usual"]) for v in values]
+    assert len(values) == len(neuron["raises"]) == 3 and away[0] >= away[1] - 0.02
+    assert neuron["when"] == ("negative" if values[0] < 0 else "positive")
+    best = int(np.argmax(-push if neuron["when"] == "negative" else push))
+    assert neuron["raises"][0] == CharTokenizer(64).decode([best])
+    shares = {r["at"]: r["share"] for r in head["in_prompt"]["attends_to"]}
+    assert shares == pytest.approx({t: float(weights[2, t]) for t in shares}, abs=2e-3)
+    assert "L18.N2549" in tool("look", model, "dog", fails=True)

@@ -21,7 +21,7 @@ from tensortrace import __version__, tools
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _NOT_OFFERED = {"help", "model", "tokenizer"}       # the server has its model
-_FILES = {"patch", "out", "tests", "direction"}     # options that name one file
+_FILES = {"patch", "out", "tests", "direction", "words"}     # options that name one file
 _PROMPTS = {"prompt", "a", "b"}                     # these may be "@file"
 
 _INTRO = """\
@@ -29,6 +29,7 @@ Study and patch the language model {name}. Heads and neurons are named L16.H14 a
 The loop: write tests (JSON lines: {{"prompt": .., "kind": "change" or "keep", "expect": ..,
 "avoid": ..}}) to a file; contrast two sets of prompts and save the direction with "out"; sweep
 over layers and strengths; restore the best with log; patch_export writes the model.
+To understand it: explain a prediction, look at the parts it names, survey the layers.
 "keep" tests guard what must stay the same. File names are relative to {folder}, and only
 files inside it can be used. Prompts may be "@file" with one prompt per line."""
 
@@ -96,7 +97,7 @@ class Server:
         for key, value in values.items():
             if key in _FILES and value:
                 values[key] = self._inside(value)
-            elif key in _PROMPTS and value:
+            elif key in _PROMPTS and isinstance(value, list):
                 values[key] = ["@" + self._inside(v[1:]) if v.startswith("@") else v
                                for v in value]
         return tools.perform(argparse.Namespace(**values), self.session)

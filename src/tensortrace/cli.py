@@ -11,7 +11,7 @@ Current subcommands:
 ``tensortrace record MODEL.gguf --prompt TEXT --out FILE``  save a run's recording
 ``tensortrace compare A.ttrec B.ttrec``       what differs between two recordings
 
-``tensortrace ask, contrast, patch, eval, sweep, log``  JSON tools for scripts and LLM agents
+``tensortrace ask, explain, survey, look, contrast, patch, eval, sweep, log``  JSON tools for scripts and LLM agents
 ``tensortrace serve MODEL.gguf``              the same tools over MCP
 
 ``tensortrace --help`` lists the rest.

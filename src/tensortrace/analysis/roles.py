@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 import numpy as np
@@ -39,6 +39,7 @@ MAIN_LOOK = 0.4
 SURE = 5.2
 _FEWEST = 8                 # words that must share a first letter for it to be tested
 _SHUFFLES = 5
+FEWEST_OWN = 12             # words in a group of the user's
 
 
 @dataclass
@@ -66,6 +67,8 @@ class Roles:
     tells: np.ndarray       # (layers, heads, groups), as ``NeuronRole.apart``
     tells_bar: float        # what shuffled groups reach in 1 head of 100
     neurons: list[NeuronRole]       # surest first
+    words: list[str] = field(default_factory=list)      # the sample words
+    activity: np.ndarray | None = None      # (words, layers, neurons); float16
 
     def main_look(self, layer: int, head: int) -> str:
         """The key in ``LOOKS`` that describes this head best, or "".
@@ -180,13 +183,31 @@ def _looks(runner: BatchRunner, singles: list[int]):
     return looks, np.array(settled)
 
 
+def _check_groups(pairs: list[tuple[str, str]], own: list[tuple[str, str]]) -> None:
+    """Too few words could never stand out surely enough to be reported."""
+    for name in dict.fromkeys(group for _, group in own):
+        if not name:
+            raise ValueError("give each group of words a name, as in: birds: owl, crow, ...")
+        size = sum(group == name for _, group in pairs)
+        if size < FEWEST_OWN:
+            raise ValueError(f"the group {name!r} has {size} words; "
+                             f"it needs at least {FEWEST_OWN} to be measured")
+
+
 def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
            stop: Callable[[], bool] = lambda: False,
-           progress: Callable[[str], None] = lambda text: None) -> Roles:
-    """Measure what every layer, head and neuron does with the sample words and text."""
-    runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True)
+           progress: Callable[[str], None] = lambda text: None,
+           own_words: str = "", base=None) -> Roles:
+    """Measure what every layer, head and neuron does with the sample words and text.
+
+    ``own_words`` adds groups, one ``name: word, word, ...`` per line. ``base``
+    shares decoded weights (:class:`~tensortrace.exec.KeepingStepper`).
+    """
+    pairs = parse_words(own_words + "\n" + STARTER_WORDS)
+    _check_groups(pairs, parse_words(own_words))
+    runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
+                         base=base)
     model, read = runner.model, runner.stepper.read
-    pairs = parse_words(STARTER_WORDS)
     words = [word for word, _ in pairs]
     groups = list(dict.fromkeys(group for _, group in pairs))
     labels = np.array([groups.index(group) for _, group in pairs])
@@ -217,10 +238,12 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
                                    for i in ids[lead:] or ids[-1:]], axis=0) for ids in prompts])
     tells = np.empty((model.n_layers, model.n_heads, len(groups)), dtype=np.float32)
     by_chance, neurons = [], []
+    activity = np.empty((len(words), model.n_layers, model.intermediate_dim), dtype=np.float16)
 
     def keep(layer, active, heads, stream):
         progress(f"layer {layer + 1} of {model.n_layers}")
         states[layer + 1] = stream[:len(words)]
+        activity[:, layer] = active[:len(words)]
         outputs = heads[:len(words)].transpose(1, 0, 2)
         tells[layer] = _heads_apart(outputs, labels, len(groups))
         capital = _heads_apart(heads[capitals].transpose(1, 0, 2), labels, len(groups))
@@ -250,4 +273,4 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
         meaning=_told(states, labels, len(groups)), settled=settled,
         chance=(1 / len(letters), 1 / len(groups)), looks=looks, tells=tells,
         tells_bar=float(np.quantile(np.concatenate(by_chance), 0.99)),
-        neurons=[neuron for _, neuron in neurons])
+        neurons=[neuron for _, neuron in neurons], words=words, activity=activity)

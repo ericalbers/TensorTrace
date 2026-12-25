@@ -50,7 +50,7 @@ written. The model file is never written to. Saving an edited model creates a ne
 ```text
 tensortrace/
 ├── cli.py                  # all commands
-├── tools.py                # ask, contrast, patch, eval, sweep, log: JSON for agents
+├── tools.py                # ask, contrast, patch, eval, explain...: JSON for agents
 ├── serve.py                # the same tools over MCP
 ├── gguf/
 │   ├── reader.py           # GGUFFile: header, metadata, tensor index

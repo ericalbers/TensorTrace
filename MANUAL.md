@@ -877,7 +877,8 @@ come from the same model. Section 5.10 has an example.
 ### 5.17 Tools for scripts and LLM agents
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
-`tensortrace sweep` and `tensortrace log` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
+`tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look` and
+`tensortrace survey` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
 them together.
 
 | Command | Does |
@@ -887,6 +888,9 @@ them together.
 | `patch new`, `add`, `undo`, `show`, `export` | make a small patch file and write a patched copy of the model |
 | `eval MODEL --patch FILE --tests FILE` | score a patch: what changed as wanted, and what stayed the same |
 | `sweep MODEL --tests FILE --direction FILE` | score many patches in one go, best first |
+| `explain MODEL --prompt TEXT` | which heads and neurons produced a prediction, and what silencing each does |
+| `look MODEL L16.H14 L18.N2549` | what single heads and neurons respond to and write |
+| `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
 | `log TESTS` | list the patches scored so far, or restore one |
 
 Prompts can be given as text or as `@file` with one prompt per line. `ask`, `contrast` and

@@ -17,7 +17,8 @@ import numpy as np
 
 from tensortrace.gguf import GGUFFile
 
-COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "log")
+COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "log", "explain", "survey",
+            "look")
 _LONG = 300                 # characters of a continuation that are shown
 
 
@@ -31,6 +32,7 @@ class Session:
         self._base = None
         self._fingerprint = ""
         self._originals: dict[tuple, tuple] = {}
+        self._surveys: dict[tuple, object] = {}
 
     def __enter__(self) -> "Session":
         return self
@@ -76,6 +78,26 @@ class Session:
             self._originals[key] = run_tests(
                 self.gguf, self.tokenizer(chat), tests, None, tokens, self.base)
         return self._originals[key]
+
+    def stepper(self, table=None, chat: bool = False, max_kv: int | None = None):
+        """A stepper that shares the decoded weights."""
+        from tensortrace.exec import KeepingStepper
+
+        more = {} if max_kv is None else {"max_kv": max_kv}
+        return KeepingStepper(self.gguf, self.tokenizer(chat), patch_table=table,
+                              base=self.base, **more)
+
+    def survey(self, patch=None, table=None, own_words: str = ""):
+        """What the parts of the model do; measured once per patch and word list."""
+        from tensortrace.analysis import survey
+
+        key = (json.dumps(patch.ops if patch is not None else []), own_words)
+        if key not in self._surveys:
+            if len(self._surveys) >= 4:
+                self._surveys.pop(next(iter(self._surveys)))
+            self._surveys[key] = survey(self.gguf, self.tokenizer(), table,
+                                        own_words=own_words, base=self.base)
+        return self._surveys[key]
 
 
 # ------------------------------------------------------------------ the tools
@@ -285,6 +307,213 @@ def restore(tests_file: str, number: int, out: str, force: bool = False) -> dict
     return show_patch(patch, out)
 
 
+def explain(session: Session, prompt: str, table=None, chat: bool = False,
+            token: str = "", against: str = "", at: int | None = None, top: int = 8) -> dict:
+    """Which heads and neurons produced a prediction, checked by silencing each."""
+    from tensortrace.edits.recipe import part_name
+    from tensortrace.exec import Explainer, Recording, read_as_words
+
+    stepper = session.stepper(table, chat)
+    run = Recording.of_run(stepper, prompt)
+    texts = [text for _, text in run.tokens]
+    at = len(texts) - 1 if at is None else at
+    if not 0 <= at < len(texts):
+        raise ValueError(f"there is no token {at}; use 0-{len(texts) - 1}")
+    scores = run.logits(at)
+    wanted = _token(session, token, scores) if token else int(np.argmax(scores))
+    other = _token(session, against, scores) if against else None
+    if wanted == other:
+        raise ValueError("the two words begin with the same token")
+    found = Explainer(stepper).explain(run, at, parts=top, token=wanted, against=other)
+    layers = run.passes(at)
+    ids, _ = read_as_words(stepper, np.stack([layers[n].after for n in sorted(layers)]), 1)
+    leads = len(ids)
+    while leads and ids[leads - 1, 0] == wanted:
+        leads -= 1
+
+    def name(part) -> str:
+        if part.kind in ("embedding", "experts"):
+            return part.kind if part.kind == "embedding" else f"L{part.layer}.experts"
+        return part_name(part.kind, part.layer, part.index)
+    out = {"tokens": texts, "at": at, "token": found.text, "p": round(found.probability, 4)}
+    if other is not None:
+        out["against"] = session.tokenizer().decode([other])
+        out["against_p"] = round(_chance(scores, other), 4)
+    if leads < len(ids):
+        out["leads_from_layer"] = leads
+    out["score"] = round(found.score, 3)
+    out["parts"] = [{"part": name(p), "amount": round(p.amount, 3)} for p in found.parts]
+    if not stepper.model.is_moe:
+        _silence_each(session, stepper, run, at, wanted, other, found.parts, out["parts"], table)
+    out["chain"] = []
+    for part in found.chain:
+        step: dict = {"part": name(part)}
+        if part.source >= 0:
+            step |= {"at": part.token, "copies_from": part.source, "text": texts[part.source]}
+        else:
+            step |= {"at": part.token, "text": texts[part.token]}
+        out["chain"].append(step)
+    return out
+
+
+def _silence_each(session, stepper, run, at, wanted, other, parts, rows, table) -> None:
+    """Add to each row what the prediction becomes without that part."""
+    from tensortrace.edits import PatchTable, scale_parts
+    from tensortrace.exec.batch import BatchRunner
+
+    ids = [i for i, _ in run.tokens[:at + 1]]
+    for part, row in zip(parts, rows):
+        if part.kind == "embedding":
+            continue
+        without = table.surgeries_only() if table is not None else PatchTable()
+        without.add_surgery(scale_parts(
+            stepper.model, [(part.kind, part.layer, part.index)], 0.0))
+        scores = BatchRunner(session.gguf, session.tokenizer(), without,
+                             base=session.base).begin([ids])[0]
+        row["p_without"] = round(_chance(scores, wanted), 4)
+        if other is not None:
+            row["against_p_without"] = round(_chance(scores, other), 4)
+
+
+def _chance(scores: np.ndarray, token: int) -> float:
+    scores = scores.astype(np.float64)
+    chances = np.exp(scores - scores.max())
+    return float(chances[token] / chances.sum())
+
+
+def _token(session: Session, text: str, scores: np.ndarray) -> int:
+    """The first token of a word, with or without a space before it, whichever
+    is likelier here."""
+    tokenizer = session.tokenizer()
+    encode = getattr(tokenizer, "encode_special", tokenizer.encode)
+    choices = [encode(form)[0] for form in dict.fromkeys((text, " " + text.lstrip(" ")))
+               if form and encode(form)]
+    if not choices:
+        raise ValueError(f"{text!r} is not a word")
+    return int(max(choices, key=lambda i: scores[i]))
+
+
+def show_survey(found, model, group: str = "", layers: list[int] | None = None,
+                top: int = 10) -> dict:
+    """What every layer does, or which parts respond to one group of words."""
+    from tensortrace.analysis.roles import LOOKS
+    from tensortrace.edits.recipe import part_name
+
+    chosen = list(range(model.n_layers)) if layers is None else layers
+    if group:
+        names = dict.fromkeys(n.group for n in found.neurons)
+        if group not in found.groups and group not in names:
+            raise ValueError(f"no group {group!r}; use one of {', '.join(found.groups)}, or "
+                             "give your own with --words")
+        neurons = [n for n in found.neurons_of(group=group) if n.layer in chosen]
+        out = {"group": group, "neurons_found": len(neurons),
+               "neurons_by_layer": [sum(n.layer == layer for n in neurons) for layer in chosen],
+               "neurons": [_neuron_row(n) for n in neurons[:top]]}
+        if group in found.groups:
+            tells = found.tells[:, :, found.groups.index(group)]
+            order = sorted(((float(tells[layer, head]), layer, head) for layer in chosen
+                            for head in range(tells.shape[1])), reverse=True)
+            out["heads"] = [{"part": part_name("head", layer, head), "apart": round(value, 3)}
+                            for value, layer, head in order[:top] if value > found.tells_bar]
+        return out
+    counts = found.counts().sum(axis=1)
+    habits: dict[str, list] = {look: [] for look in LOOKS if look != "first"}
+    resting = 0
+    for layer in chosen:
+        for head in range(found.looks.shape[1]):
+            look = found.main_look(layer, head)
+            resting += look == "first"
+            if look in habits:
+                habits[look].append((float(found.looks[layer, head, LOOKS.index(look)]),
+                                     part_name("head", layer, head)))
+    return {
+        "groups": found.groups,
+        "chance": {"first_letter": round(found.chance[0], 3),
+                   "word_group": round(found.chance[1], 3)},
+        "layers": [{"layer": n, "first_letter": round(float(found.spelling[n + 1]), 2),
+                    "word_group": round(float(found.meaning[n + 1]), 2),
+                    "next_word_settled": round(float(found.settled[n + 1]), 2),
+                    "group_neurons": int(counts[n])} for n in chosen],
+        "heads_that_look_at": {look: [{"part": name, "share": round(share, 2)}
+                                      for share, name in sorted(rows, reverse=True)[:top]]
+                               for look, rows in habits.items()},
+        "heads_resting_on_first_token": resting}
+
+
+def _neuron_row(neuron) -> dict:
+    from tensortrace.edits.recipe import part_name
+
+    return {"part": part_name("ffn", neuron.layer, neuron.index),
+            "apart": round(neuron.apart, 3), "words": neuron.words}
+
+
+def look(session: Session, names: list[str], table=None, patch=None, chat: bool = False,
+         prompt: str = "", own_words: str = "", top: int = 8) -> dict:
+    """What single heads and neurons respond to, write, and do in a prompt."""
+    from tensortrace.analysis.roles import LOOKS
+    from tensortrace.edits.recipe import parse_part, part_name
+    from tensortrace.exec import Recording
+
+    stepper = session.stepper(table, chat)
+    model = stepper.model
+    parts = [parse_part(name, model) for name in names]
+    found = session.survey(patch, table, own_words)
+    run = Recording.of_run(stepper, prompt) if prompt else None
+    texts = [text for _, text in run.tokens] if run is not None else []
+    passes = [run.passes(t) for t in range(len(texts))] if run is not None else []
+    out = []
+    for kind, layer, index in parts:
+        row: dict = {"part": part_name(kind, layer, index)}
+        roles = model.layers[layer]
+        if kind == "ffn":
+            values = found.activity[:, layer, index].astype(np.float64)
+            usual = float(np.median(values))    # one extreme word would pull the mean
+            order = np.argsort(-np.abs(values - usual), kind="stable")
+            row["words"] = {found.words[i]: round(float(values[i]), 2) for i in order[:top]}
+            row["usual"] = round(usual, 2)
+            special = [n for n in found.neurons if (n.layer, n.index) == (layer, index)]
+            if special:
+                row["prefers"] = {"group": special[0].group, "apart": round(special[0].apart, 3)}
+            column = stepper.read(roles.ffn_down)[:, index]
+            # many neurons answer to a word by going far below zero
+            sign = -1.0 if values[order[0]] < 0 else 1.0
+            row["when"] = "negative" if sign < 0 else "positive"
+            row |= _pushes(session, stepper, sign * column, top)
+            if run is not None:
+                active = [float(p[layer].neurons[index]) for p in passes]
+                row["in_prompt"] = [{"at": t, "text": texts[t], "activation": round(active[t], 3)}
+                                    for t in np.argsort(-np.abs(active))[:top].tolist()]
+        else:
+            row["looks_at"] = {key: round(float(share), 3)
+                               for key, share in zip(LOOKS, found.looks[layer, index])}
+            order = np.argsort(-found.tells[layer, index])
+            row["tells_apart"] = {found.groups[g]: round(float(found.tells[layer, index, g]), 3)
+                                  for g in order[:3]
+                                  if found.tells[layer, index, g] > found.tells_bar}
+            if run is not None:
+                here = passes[-1][layer]
+                share = here.attention[index]
+                row["in_prompt"] = {
+                    "at": len(texts) - 1, "attends_to": [
+                        {"at": t, "text": texts[t], "share": round(float(share[t]), 3)}
+                        for t in np.argsort(-share)[:5].tolist() if share[t] >= 0.01]}
+                size = model.head_dim
+                columns = stepper.read(roles.attn_o)[:, index * size:(index + 1) * size]
+                row["in_prompt"] |= _pushes(session, stepper, columns @ here.mixed[index], top)
+        out.append(row)
+    return {"parts": out}
+
+
+def _pushes(session: Session, stepper, vector: np.ndarray, top: int) -> dict:
+    """The next words that adding a vector to the last stream favors directly."""
+    model = stepper.model
+    scores = stepper.read(model.output or model.token_embd) @ (
+        vector * stepper.read(model.output_norm))
+    decode, order = session.tokenizer().decode, np.argsort(-scores)
+    return {"raises": [decode([int(i)]) for i in order[:top]],
+            "lowers": [decode([int(i)]) for i in order[::-1][:top]]}
+
+
 def _model(session: Session, patch) -> dict:
     return {"name": patch.model_name, "file": str(session.gguf.path.resolve())}
 
@@ -344,11 +573,11 @@ def _mean(values) -> float:
 
 def add_parsers(sub) -> None:
     """Add the commands to the ``tensortrace`` parser."""
-    def running(parser, patch: bool = True) -> None:
-        if patch:
-            parser.add_argument("--patch", default="", help="use the model with this patch")
-        parser.add_argument("--chat", action="store_true",
-                            help="send prompts as chat messages (for instruction-tuned models)")
+    def running(parser, chat: bool = True) -> None:
+        parser.add_argument("--patch", default="", help="use the model with this patch")
+        if chat:
+            parser.add_argument("--chat", action="store_true", help="send prompts as chat "
+                                "messages (for instruction-tuned models)")
         parser.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
 
     p = sub.add_parser("ask", help="JSON: what the model says and its likeliest next tokens")
@@ -414,6 +643,40 @@ def add_parsers(sub) -> None:
                    help="write this attempt to a patch file")
     p.add_argument("--out", default="", metavar="FILE", help="for --restore: the patch file")
     p.add_argument("--force", action="store_true", help="for --restore: replace an existing file")
+
+    p = sub.add_parser("explain", help="JSON: which heads and neurons produced a prediction")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("--prompt", required=True, metavar="TEXT", help="one prompt")
+    p.add_argument("--token", default="", metavar="WORD",
+                   help="explain this next word (its first token), not the likeliest")
+    p.add_argument("--against", default="", metavar="WORD",
+                   help="explain why the word was preferred to this one")
+    p.add_argument("--at", type=int, default=None, metavar="N",
+                   help="explain the prediction after token N, from 0 (default: the last)")
+    p.add_argument("--top", type=int, default=8, help="heads and neurons to list")
+    running(p)
+
+    def words(parser) -> None:
+        parser.add_argument("--words", default="", metavar="FILE",
+                            help="also test your own groups: lines of 'name: word, word, ...', "
+                                 "12 or more words each")
+
+    p = sub.add_parser("survey", help="JSON: what each layer, head and neuron mostly does")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("--group", default="", metavar="NAME",
+                   help="find the neurons and heads for one group of words, e.g. animals")
+    p.add_argument("--layers", default="", metavar="A-B", help="only these layers")
+    p.add_argument("--top", type=int, default=10, help="heads and neurons to list")
+    words(p)
+    running(p, chat=False)
+
+    p = sub.add_parser("look", help="JSON: what single heads and neurons respond to and write")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("parts", nargs="+", metavar="PART", help="e.g. L16.H14 L18.N2549")
+    p.add_argument("--prompt", default="", metavar="TEXT", help="also show what they do here")
+    p.add_argument("--top", type=int, default=8, help="words to list")
+    words(p)
+    running(p)
 
     p = sub.add_parser("patch", help="JSON: make, change, show and export patch files")
     todo = p.add_subparsers(dest="action", required=True)
@@ -538,6 +801,7 @@ def _opened(session: Session | None, model, tokenizer: str = "auto"):
 
 def _run(args: argparse.Namespace, session: Session | None) -> dict:
     from tensortrace.edits import Patch
+    from tensortrace.edits.recipe import check_layers
     from tensortrace.exec import ModelDesc
 
     # anything wrong with the input should show before the model is loaded
@@ -545,6 +809,12 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
         prompts = read_prompts(args.prompt)
     elif args.command == "contrast":
         a, b = read_prompts(args.a), read_prompts(args.b)
+    elif args.command in ("explain", "survey", "look"):
+        if args.command == "explain" and not args.prompt:
+            raise ValueError("the prompt is empty")
+        own = (Path(args.words).read_text(encoding="utf-8")
+               if getattr(args, "words", "") else "")
+        layers = _layers(args.layers) if args.command == "survey" else None
     else:
         from tensortrace.analysis.evaluate import load_tests
         tests = load_tests(args.tests)
@@ -567,6 +837,16 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
             return sweep(session, args.tests, tests, patches, args.chat, args.tokens,
                          args.max_shift, args.top, lambda text: print(text, file=sys.stderr))
         table = patch.table(gguf, session.base) if patch is not None else None
+        if args.command == "explain":
+            return explain(session, args.prompt, table, args.chat, args.token, args.against,
+                           args.at, args.top)
+        if args.command == "survey":
+            model = ModelDesc.from_gguf(gguf)
+            check_layers(layers or [], model)
+            return show_survey(session.survey(patch, table, own), model, args.group, layers,
+                               args.top)
+        if args.command == "look":
+            return look(session, args.parts, table, patch, args.chat, args.prompt, own, args.top)
         tokenizer = session.tokenizer(args.chat)
         if args.command == "ask":
             return ask(gguf, tokenizer, prompts, table, args.tokens, args.top, session.base)

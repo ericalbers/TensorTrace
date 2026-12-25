@@ -105,15 +105,29 @@ class Explainer:
         self._mean_row: np.ndarray | None = None
 
     def explain(self, recording: "Recording", position: int, *, parts: int = 12,
-                hops: int = 8, stop: Callable[[], bool] = lambda: False
+                hops: int = 8, stop: Callable[[], bool] = lambda: False,
+                token: int | None = None, against: int | None = None
                 ) -> Explanation | None:
-        """Explain the top prediction after ``position`` (``None``: stopped)."""
+        """Explain the top prediction after ``position`` (``None``: stopped).
+
+        ``token`` asks about another one instead. With ``against``, scores are
+        taken relative to that token rather than to the average one, which
+        shows why the first was preferred to the second.
+        """
         if not recording.complete(position):
             raise ValueError(f"token {position + 1} has no prediction yet")
         passes = [recording.passes(t) for t in range(position + 1)]
         token_id, text, probability = recording.top[position][0]
+        if token is not None and token != token_id:
+            scores = recording.logits(position).astype(np.float64)
+            chances = np.exp(scores - scores.max())
+            token_id, text = token, self.stepper.tokenizer.decode([token])
+            probability = float(chances[token] / chances.sum())
         final = passes[position][self.model.n_layers - 1].after
-        toward = self._output_row(token_id) * self._scale(self.model.output_norm, final)
+        toward = self._output_row(token_id)
+        if against is not None:
+            toward = toward - self._output_row(against)
+        toward = toward * self._scale(self.model.output_norm, final)
         score = float(toward @ final)
         found, other = self._split(toward, passes[position], self.model.n_layers,
                                    False, position, stop)

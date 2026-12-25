@@ -30,7 +30,8 @@ def _call(server, name, fails=False, **arguments):
 def test_tools_describe_the_command_line(server) -> None:
     listed = server.answer({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     by_name = {tool["name"]: tool for tool in listed}
-    assert set(by_name) == {"ask", "contrast", "eval", "sweep", "log", "patch_new", "patch_add",
+    assert set(by_name) == {"ask", "contrast", "eval", "sweep", "log", "explain", "survey",
+                            "look", "patch_new", "patch_add",
                             "patch_undo", "patch_show", "patch_export"}
     ask = by_name["ask"]["inputSchema"]
     assert ask["required"] == ["prompt"] and ask["properties"]["prompt"]["type"] == "array"
@@ -58,6 +59,22 @@ def test_the_loop_over_mcp(server, tmp_path) -> None:
     first = _call(server, "ask", prompt=["abc"])
     assert _call(server, "ask", prompt=["abc"], patch="p.json") != first
     assert _call(server, "ask", prompt=["abc"]) == first
+
+
+def test_understanding_over_mcp(server, tmp_path) -> None:
+    found = _call(server, "explain", prompt="abc", top=3)
+    part = next(r["part"] for r in found["parts"] if r["part"] != "embedding")
+    assert _call(server, "look", parts=[part])["parts"][0]["part"] == part
+    # a survey is kept, but not for another patch
+    plain = _call(server, "survey")
+    assert len(server.session._surveys) == 1
+    _call(server, "patch_new", patch="p.json")
+    _call(server, "patch_add", patch="p.json", weights="blk.0.ffn_down.weight", how="scale",
+          value=-9)
+    assert _call(server, "survey", patch="p.json") != plain
+    assert _call(server, "survey") == plain and len(server.session._surveys) == 2
+    assert "outside" in _call(server, "survey", fails=True, words="/etc/passwd")
+    assert "cannot be" in _call(server, "explain", fails=True, prompt=["a"])
 
 
 def test_mistakes_are_answers_not_crashes(server, tmp_path) -> None:
