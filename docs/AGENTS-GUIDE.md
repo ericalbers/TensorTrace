@@ -70,7 +70,7 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
   `match` is how often a word, translated by a map made without it, lands nearest to itself in
   the other model; compare it with `match_by_spelling`. `layers` says which layers correspond,
   and `right_occurrence` whether context is understood alike. Without `--text` it compares single
-  words, which is easier. Layers count from 0. Over MCP, OTHER must be inside `--folder`.
+  words, which is easier (`--count` sets how many). Layers count from 0. Over MCP, OTHER must be inside `--folder`.
 
 `raises` and `lowers` in `look` are the direct effect on the next word. A neuron can act by going
 negative: L23.N2252 of Qwen3-0.6B is at -43 for *France* and near 0 for most words, and raises
@@ -156,8 +156,13 @@ tell whether a failing patch is getting closer. Only failed tests are listed; `-
 | `--direction found.npz --layer 21 --layers 10-27 --strength 1` | takes the direction found at layer 21 out of what layers 10-27 write; a negative strength boosts it |
 | `--weights TENSOR --index 5 0:10 --how set --value 0` | sets, adds to or scales single weights |
 
+With `--direction`, `--whole` also removes what the A prompts share, which often breaks the model,
+and `--embeddings` changes the word vectors too.
+
 Operations apply in order. `patch show` lists them and `patch undo` removes the last. A patch
 is a small JSON file that belongs to one exact model file; other models are refused.
+If the model has moved, `patch add` and `patch export` take its new place with `--model`.
+Commands that write a file refuse to replace one unless you add `--force`.
 
 Mixture-of-experts models are not supported by these commands, except that `explain` works
 without `p_without`.

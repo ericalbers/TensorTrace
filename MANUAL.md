@@ -13,6 +13,8 @@ read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 | remove a behavior from the weights | [5.14](#514-tensor-surgeon) |
 | look up a command | [5](#5-command-reference) |
 | use it from Python | [8](#8-python-api) |
+| let an LLM agent use it | [5.17](#517-tools-for-scripts-and-llm-agents) |
+| compare or merge two models | [5.10](#common-ground-do-two-models-understand-alike) and [5.19](#519-merging-two-models) |
 
 ---
 
@@ -35,6 +37,8 @@ activation/down, and the final logits). You can:
 - **record, replay and compare** runs, and trace what produced a prediction
 - **edit** neurons, channels, heads and weights, and save an edited model as a
   new file
+- **compare and merge** two different models
+- **let scripts and LLM agents** study and patch a model with JSON commands or over MCP
 - **render** the 3D scene to PNG frames without a display
 
 The tool is *intentionally slow*: it is built for seeing and understanding,
@@ -193,7 +197,8 @@ parity check against gguf-py oracle (Qwen3-0.6B-Q4_K_M.gguf, 310 tensors)
 checked 197 tensors, 0 failures, 0 Q8_K tensors checked structurally (no gguf-py oracle)
 ```
 
-The other 113 tensors are stored in full precision and need no decoding.
+The other 113 tensors are stored in full precision and need no decoding. `--max-tensors N` checks
+only the first N tensors, and `--samples N` sets how many slices of each large one are checked.
 
 **Probe a value** with `--tensor` and `--index` (model path must come before
 `--index`, since the latter accepts multiple values):
@@ -584,8 +589,9 @@ tensortrace compare france.ttrec germany.ttrec
 
 #### The tabs above the scene
 
-All but the last two follow the timeline, the chips and a comparison, and work on live
-runs and on recordings. Clicking in one goes to that token and layer in all of them.
+The first four follow the timeline, the chips and a comparison, and work on live
+runs and on recordings. Clicking in one goes to that token and layer in the others. The last four
+do not depend on the run.
 
 - **Model** — the 3-D scene.
 - **Vectors** — each token's hidden state as a vector, flattened to three dimensions
@@ -716,7 +722,7 @@ Every word is translated by a map that was made without it. Compare the match ra
 controls: a map from *spelling alone*, and one from pairs that were *mixed up*. Only what lies
 above the spelling rate shows a shared understanding.
 
-**Use running text...** compares on a text file of 300 words or more. This is the harder test,
+**Use words** goes back to single words. **Use running text...** compares on a text file of 300 words or more. This is the harder test,
 because the same word must be told apart in different places, which takes context. For merging,
 trust it more than single words.
 
@@ -915,8 +921,8 @@ come from the same model. Section 5.10 has an example.
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
 `tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
-`tensortrace survey`, `tensortrace align` and `tensortrace merge` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
-them together.
+`tensortrace survey`, `tensortrace align` and `tensortrace merge` print JSON and work without the window.
+[docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use them together.
 
 | Command | Does |
 |---|---|
@@ -965,7 +971,8 @@ There are two methods:
 - **Blend** (the default): both parents read the text, each in its own tokens, and predict what
   comes next. A small gate decides at every token how much each counts, from how well each has
   predicted so far and how sure it is. One parent, the *writer*, supplies the tokens; without
-  `--writer` both ways round are tried.
+  `--writer` both ways round are tried. `--count` sets how many passages of each text are used.
+  `merge show child.npz` prints what a child is made of.
 - **Stitch** (`--method stitch`): A's early layers read the text, a linear map translates their
   result, and B's late layers finish. This is an experiment to find out how much meaning the map
   carries. Compare `child` with `b_without_a`, the same stitch without A. Expect it to be worse
@@ -1105,7 +1112,8 @@ This tool is **intentionally slow** ([README, section 6](README.md#6-performance
 
 - `inspect` / `describe`: instant (metadata only)
 - `dequant` (every tensor): several seconds
-- `step`, `parity`, `record`: one to a few seconds per token (367 operations)
+- `step`, `parity`, `record`: about a second for the first token (367 operations), then well under
+  a second while the decoded weights fit in memory
 - `ask`, `contrast`, `eval`: 4 to 15 seconds; `sweep`: about 4 seconds per patch with 10 tests;
   4 to 6 GB of memory each, so run only one
   or two at a time

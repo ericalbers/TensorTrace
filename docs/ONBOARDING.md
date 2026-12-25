@@ -102,7 +102,8 @@ inside the function, to avoid a circular import.
 | which edits are refused, and why | `edits/check.py`; the names and sizes are `ExecutionStepper.edit_targets` |
 | where spheres and arcs go | `scene/scene_graph.py`; drawing them is `scene/render.py` |
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
-| the window, buttons and threads | `ui/shell.py` |
+| the window, buttons and threads | `ui/shell.py`; the operation bar and predictions are `ui/flow_panels.py` |
+| stopping when a value becomes NaN or infinite | `util/finite.py` |
 | a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
 | comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |

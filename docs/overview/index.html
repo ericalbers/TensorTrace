@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TensorTrace overview</title>
+<meta name="claude:search" content="One-page overview of TensorTrace, a desktop program for looking inside language models: what it shows, what it can change, a worked example with a bar chart, and its limits. Dark picture of a model layer as spheres at the top, white page below. Also: product sheet, one-pager, feature summary, LLM interpretability tool.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0b0b0c);--ink:light-dark(#141414,#f1f1ef);--soft:light-dark(#55565a,#a9abb0);--line:light-dark(#d9d9d6,#2e2f33);--field:light-dark(#f3f3f0,#17181b);--fire:light-dark(#c9500a,#ff9142);--cool:light-dark(#1f5fc4,#6ea8ff)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+section,header>div{padding-inline:max(5vw,16px)}
+.in{max-width:1180px;margin-inline:auto}
+h1,h2,h3{font-family:"Inter Tight",Inter,system-ui,sans-serif;font-weight:600;line-height:1.08;margin:0;text-wrap:balance}
+h1{font-size:clamp(34px,5vw,52px)}h2{font-size:clamp(24px,3vw,32px)}h3{font-size:21px;margin-bottom:8px}
+p{margin:0}
+header{background:#000;color:#f4f4f2}
+header .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px 48px;align-items:end;padding-block:32px 4px}
+header p{color:#c9cacd;font-size:17px;max-width:60ch}
+header h1 small{display:block;font-size:20px;color:#ff9142;margin-bottom:10px}
+figure{margin:0}
+figure img{display:block;width:100%;height:clamp(200px,34vw,430px);object-fit:cover;object-position:50% 72%}
+figcaption{color:#a9abb0;font-size:14px;padding:8px max(5vw,16px) 18px;max-width:1310px;margin:auto}
+.do{padding-block:36px}
+.do .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:28px 36px}
+.do ul{margin:0;padding-left:18px}.do li{margin-bottom:7px}.do li::marker{color:var(--fire)}
+.ex{background:var(--field);padding-block:36px}
+.ex .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px 56px;align-items:center}
+.ex p{margin-top:14px;max-width:60ch}
+.row{display:grid;grid-template-columns:minmax(0,11.5em) minmax(0,1fr);gap:12px;align-items:center;margin-bottom:9px;font-size:15px}
+.bar{display:flex;align-items:center;gap:8px;font-weight:600}
+.bar i{display:block;height:24px;background:var(--cool);flex:none}
+.row.now i{background:var(--soft)}.row.up i{background:var(--fire)}
+.note{color:var(--soft);font-size:14px}
+.end{padding-block:36px}
+.end .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:28px 48px}
+@media print{@page{size:A4;margin:0}:root{color-scheme:light}body{font-size:11.5px;line-height:1.4;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+h1{font-size:30px}h1 small,header h1 small{font-size:14px;margin-bottom:5px}h2{font-size:21px}h3{font-size:16px;margin-bottom:5px}header p{font-size:13px}
+header .in{padding-block:20px 0;gap:4px 24px;grid-template-columns:1fr 1fr}figure img{height:205px}figcaption,.note{font-size:10.5px}figcaption{padding-block:4px 8px}
+.do,.ex,.end{padding-block:15px}.do .in{grid-template-columns:1fr 1fr;gap:12px 28px}.do li{margin-bottom:3px}.ex .in{grid-template-columns:1fr 1.1fr;gap:20px}.ex p{margin-top:6px}
+.row{font-size:12px;margin-bottom:6px}.bar i{height:17px}.end .in{grid-template-columns:repeat(3,1fr);gap:20px}}
+</style>
+</head>
+<body>
+<header>
+<div><div class="in">
+<h1><small>TensorTrace</small>See inside a language model, and change what you find</h1>
+<p>A desktop program that runs an AI language model one operation at a time and draws what happens. You can stop anywhere, find out why it chose a word, edit it and see the difference.</p>
+</div></div>
+<figure><img src="scene.png" alt="One layer of a model drawn as rows of colored spheres joined by orange and blue lines">
+<figcaption>One layer of the model Qwen3-0.6B at work. Spheres are neurons and channels, larger and brighter when more active. Orange lines add to a value, blue lines subtract from it. The colored curves show which earlier words are being read.</figcaption></figure>
+</header>
+
+<section class="do"><div class="in">
+<div><h3>Watch it work</h3><ul>
+<li>Fly through the model in 3D while it reads your text</li>
+<li>Step by operation, layer or token, or press play</li>
+<li>Click any neuron, head or connection for its exact value</li>
+<li>Record runs and replay them</li></ul></div>
+<div><h3>Find out why</h3><ul>
+<li>Trace a predicted word back to the parts that produced it</li>
+<li>See the likeliest next word after every layer</li>
+<li>See which earlier words each attention head reads</li>
+<li>Map how the model groups words by meaning</li></ul></div>
+<div><h3>Change it</h3><ul>
+<li>Silence, scale or set any neuron, head or weight, and undo it</li>
+<li>Remove a behavior found by comparing two sets of prompts</li>
+<li>Test the change against what should stay the same</li>
+<li>Save a new model file; the original is never touched</li></ul></div>
+<div><h3>Compare and combine</h3><ul>
+<li>See where two prompts, or a model before and after an edit, part ways</li>
+<li>Measure how much two different models understand alike</li>
+<li>Blend two models so that both predict together (experimental)</li></ul></div>
+</div></section>
+
+<section class="ex"><div class="in">
+<div><h2>One neuron holds back the right answer</h2>
+<p>Given “The capital of France is”, Qwen3-0.6B says “Paris” with 63% confidence. TensorTrace lists the parts that pushed for and against that word, then switches each one off to see what changes.</p>
+<p>Without one neuron in the last layer, confidence in “Paris” rises to 94%. Without another, five layers earlier, it falls to 27%. The model has 86,016 such neurons.</p></div>
+<div id="bars" role="img" aria-label="Confidence in Paris: 63% normally, 94% without layer 27 neuron 1330, 48% without layer 26 head 0, 36% without layer 24 neuron 2997, 27% without layer 22 neuron 2246"></div>
+</div></section>
+
+<section class="end"><div class="in">
+<div><h3>Who it is for</h3><p>Researchers studying how models work, teachers showing it, and engineers tracking down or correcting a behavior. AI agents can use it too: they can study, patch and score a model through commands or an MCP server.</p></div>
+<div><h3>What it needs</h3><p>Linux, Python 3.12 and about 4 GB of free memory for a small model. No special graphics card is needed, and models run on your own computer. It opens GGUF files of the Llama, Qwen2 and Qwen3 families.</p></div>
+<div><h3>What to know</h3><p>It is built for seeing, not for speed, and has mostly been tested on small models. Blended models run only inside TensorTrace. Mixture-of-experts models are only partly supported.</p></div>
+</div></section>
+<script>
+{
+const rows=[["As it is",63,"now"],["Without neuron 1330, layer 27",94,"up"],["Without head 0, layer 26",48,""],["Without neuron 2997, layer 24",36,""],["Without neuron 2246, layer 22",27,""]];
+document.getElementById("bars").innerHTML='<p class="note" style="margin:0 0 12px">Confidence in “Paris”, with one part switched off at a time</p>'+rows.map(([n,v,c])=>`<div class="row ${c}"><span>${n}</span><div class="bar"><i style="width:calc((100% - 3.2em)*${v/100})"></i>${v}%</div></div>`).join("");
+}
+</script>
+</body>
+</html>

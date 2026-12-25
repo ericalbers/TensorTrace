@@ -1,6 +1,9 @@
 """Render docs/screenshot.png from a real model, without a window.
 
     python scripts/screenshot.py models/Qwen3-0.6B-Q4_K_M.gguf [out.png]
+    python scripts/screenshot.py models/Qwen3-0.6B-Q4_K_M.gguf docs/overview/scene.png bare
+
+``bare`` leaves out the overlay, for docs/overview/index.html.
 """
 
 from __future__ import annotations
@@ -17,19 +20,22 @@ from tensortrace.scene import SceneGraph, SceneRenderer
 PROMPT = "The capital of France is"
 
 
-def main(model: str, out: str = "docs/screenshot.png") -> None:
+def main(model: str, out: str = "docs/screenshot.png", style: str = "") -> None:
+    hud = style != "bare"
     with GGUFFile(model) as gguf:
         stepper = ExecutionStepper(gguf, LlamaCppTokenizer(model))
         graph = SceneGraph(stepper.model)
         renderer = SceneRenderer(graph, off_screen=True, window_size=(1500, 640))
-        renderer.enable_hud(gguf)
+        if hud:
+            renderer.enable_hud(gguf)
         tracer = FlowTracer(stepper)
         last = len(stepper.tokenizer.encode(PROMPT)) - 1
         stop = (last, stepper.model.n_layers * 3 // 4, OpType.FFN_DOWN)
         for ev in stepper.run(PROMPT):
             tracer.trace(ev)
             graph.on_event(ev)
-            renderer.hud.on_event(ev)
+            if hud:
+                renderer.hud.on_event(ev)
             if (ev.point.token_pos, ev.point.layer, ev.point.op) == stop:
                 break
         renderer.view("layer")
