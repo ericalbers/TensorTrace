@@ -32,18 +32,39 @@ class ChatTokenizer:
         self.inner = tokenizer
         tokens = metadata.get("tokenizer.ggml.tokens")
         bos = metadata.get("tokenizer.ggml.bos_token_id")
+        self._start = (int(bos) if bos is not None
+                       and metadata.get("tokenizer.ggml.add_bos_token") else None)
+        self._spaces = metadata.get("tokenizer.ggml.model") == "llama"     # SentencePiece
         self._bos = "" if bos is None or tokens is None else str(tokens[int(bos)])
 
     def render(self, text: str) -> str:
-        try:
+        def fill(ask: bool) -> str:
             return self._template.render(
-                messages=[{"role": "user", "content": text}], add_generation_prompt=True,
+                messages=[{"role": "user", "content": text}], add_generation_prompt=ask,
                 enable_thinking=False, bos_token=self._bos)
+        try:
+            out = fill(True)
+            if out == fill(False) and out.rstrip().endswith("<|im_end|>"):
+                # the template leaves it to the caller to open the answer
+                out = out.rstrip() + "\n<|im_start|>assistant\n"
+            return out
         except Exception as exc:
             raise ValueError(f"the model's chat template failed: {exc}") from exc
 
     def encode(self, text: str) -> list[int]:
-        return self.inner.encode_special(self.render(text))   # has its own start token
+        return self._encode(self.render(text))
+
+    def _encode(self, rendered: str) -> list[int]:
+        ids = self.inner.encode_special(rendered)
+        if self._start is not None and ids[:1] != [self._start]:
+            ids = [self._start, *ids]           # most templates spell it out
+        return ids
+
+    def encode_answer(self, text: str, answer: str) -> list[int]:
+        """The same, with the beginning of the model's answer."""
+        if self._spaces:        # by itself, the answer would get a space in front
+            return self._encode(self.render(text) + answer)
+        return [*self.encode(text), *self.inner.encode_special(answer)]
 
     def decode(self, ids: Sequence[int]) -> str:
         return self.inner.decode(ids)

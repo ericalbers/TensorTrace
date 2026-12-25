@@ -319,3 +319,29 @@ def test_paths_and_projections(model) -> None:
         assert np.isfinite(project(few)(few)).all()
     assert similarity(flat[0], flat[:1] * 5)[0] == pytest.approx(1.0)
     assert np.linalg.norm(unit(flat), axis=1) == pytest.approx(1.0)
+
+
+def test_chat_formats_that_leave_things_to_the_caller() -> None:
+    from tensortrace.exec import ChatTokenizer
+
+    class Inner:                    # one id per character, as SentencePiece: a space in front
+        eos_token_id = 0
+
+        def encode_special(self, text):
+            return [ord(c) for c in (text if text.startswith("<") else " " + text)]
+
+        def decode(self, ids):
+            return "".join(map(chr, ids))
+    bare = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
+    metadata = {"tokenizer.chat_template": bare, "tokenizer.ggml.model": "llama",
+                "tokenizer.ggml.tokens": ["a", "<s>"], "tokenizer.ggml.bos_token_id": 1,
+                "tokenizer.ggml.add_bos_token": True}
+    chat = ChatTokenizer(Inner(), metadata)
+    asked = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    assert chat.render("Hi") == asked
+    ids = chat.encode("Hi")
+    assert ids[0] == 1 and chat.decode(ids[1:]) == asked        # the start token is added
+    assert chat.decode(chat.encode_answer("Hi", "Yes")[1:]) == asked + "Yes"    # and no space
+    spelled = ChatTokenizer(Inner(), metadata | {"tokenizer.chat_template": bare
+                            + "{% if add_generation_prompt %}<|im_start|>bot\n{% endif %}"})
+    assert spelled.render("Hi").endswith("<|im_end|>\n<|im_start|>bot\n")

@@ -157,9 +157,8 @@ def _chances(runner: BatchRunner, tokenizer, asked: list[tuple[str, list[int], s
     """The probability that each text comes right after its prompt."""
     full, starts = [], []
     for prompt, ids, text in asked:
-        inner = getattr(tokenizer, "inner", None)
-        if inner is not None:                   # a chat turn: the answer starts afresh
-            whole = [*ids, *inner.encode_special(text)]
+        if hasattr(tokenizer, "encode_answer"):     # a chat turn: the answer starts afresh
+            whole = tokenizer.encode_answer(prompt, text)
         else:
             space = "" if prompt[-1:].isspace() or text[:1].isspace() else " "
             whole = tokenizer.encode(prompt + space + text)

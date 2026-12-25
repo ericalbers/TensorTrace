@@ -975,6 +975,13 @@ With Qwen3-0.6B, SmolLM2-360M-Instruct and 30 passages for each text, the blend 
 parent by 0.6% on English, 0.5% on French and 3.3% on code. The best stitch tried was about 26% worse
 than the better parent.
 
+Parents with different strengths gain more in answers than in bits. Qwen2.5-Coder-0.5B-Instruct
+and EuroLLM-1.7B-Instruct were blended with code, French and English texts. Of 20 short
+questions about code and 20 in or about other languages, the coder passed 17 and 10, EuroLLM 18
+and 19, and the child 19 and 19. That is one more than EuroLLM alone, too few to be sure of a
+gain. In bits per word the child was 3.2% behind the better parent on code and 0.5% behind on French, and
+0.3% ahead on English.
+
 `merge eval` counts the tests that the child and both parents pass. `passed_by_a_or_b` is the
 most that picking the right parent every time could reach. A test needs `expect`, `avoid` or
 `next`; here `next` is what the answer must begin with.
@@ -984,7 +991,8 @@ What to know before you use a child:
 - It is not a new set of weights. The child file is small and holds the gate or the map and
   where its parents are. Both must stay where they are, or move together with it.
 - It runs only in TensorTrace and cannot be exported as a `.gguf` file. A blend needs the
-  memory and time of both parents.
+  memory and time of both parents: about 12 GB for the pair above.
+- Give `merge eval` enough `--tokens`. With 48, many answers were cut off before their code.
 - To change a parent first, export a patched copy (`patch export`) and merge that.
 - Mixture-of-experts models cannot be merged yet.
 - The licences of both parents apply to what you do with the child.

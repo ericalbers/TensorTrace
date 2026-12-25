@@ -124,7 +124,7 @@ class Reader:
         in between; the last two only where that token can still become longer.
         """
         if self.chat:
-            ids = [*self.start, *self.parent.chat.inner.encode_special(written)]
+            ids = self.parent.chat.encode_answer(self.prompt, written)
         else:
             ids = self.parent.tokenizer.encode(self.prompt + written)
         same = 0
