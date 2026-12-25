@@ -396,3 +396,46 @@ def test_swap_and_steer(tool, llama_model_path, tmp_path) -> None:
     np.savez(tmp_path / "old.npz", **old)
     assert "run contrast again" in tool("steer", model, "--direction", "old.npz",
                                         "--prompt", "abc", fails=True)
+
+
+def test_search(tool, tests_file, llama_model_path, tmp_path) -> None:
+    model = llama_model_path
+    tool("contrast", model, "--a", "ab", "--a", "abc", "--b", "xy", "--b", "xyz", "--out", "d.npz")
+    ask = ("search", model, "--tests", tests_file, "--direction", "d.npz", "--tokens", 2)
+    found = tool(*ask, "--trials", 9, "--min-keep", 0, "--check", tests_file, "--out", "best.json")
+    assert found["tried"] == 9 and found["already_in_log"] == 0 and found["enough_kept"]
+    assert found["best"]["score"] == max(r["score"] for r in [found["best"], *found["runners_up"]])
+    assert found["check"]["score"] == found["best"]["score"]        # the same tests here
+    again = tool("eval", model, "--tests", tests_file, "--patch", "best.json", "--tokens", 2)
+    assert again["score"] == found["best"]["score"]
+    # it goes on from the log, and a saved patch is not replaced by accident
+    more = tool(*ask, "--trials", 9, "--min-keep", 0)
+    assert more["already_in_log"] == 9
+    assert {**more["best"], "id": 0} == {**found["best"], "id": 0}
+    assert "best.json" in tool(*ask, "--out", "best.json", fails=True)
+    assert "between 0 and 1" in tool(*ask, "--min-keep", 2, fails=True)
+
+
+def test_samples(tool, tests_file, llama_model_path) -> None:
+    model = llama_model_path
+    ask = ("ask", model, "--prompt", "abc", "--tokens", 1)
+    plain = tool(*ask)["results"][0]
+    found = tool(*ask, "--samples", 400, "--top", 3)
+    row = found["results"][0]
+    assert found["temperature"] == 1 and row["text"] == plain["text"]
+    assert found == tool(*ask, "--samples", 400, "--top", 3)
+    assert found != tool(*ask, "--samples", 400, "--top", 3, "--seed", 1)
+    likely = plain["next"][0]           # comes about as often as the model says
+    times = {r["text"]: r["times"] for r in tool(
+        *ask, "--samples", 400, "--top", 400)["results"][0]["sampled"]}
+    assert sum(times.values()) == 400
+    assert abs(times.get(likely["token"], 0) / 400 - likely["p"]) < 0.1
+    cold = tool(*ask, "--samples", 20, "--temperature", 0.001)["results"][0]
+    assert cold["sampled"] == [{"text": plain["text"], "times": 20}]
+
+    scored = tool("eval", model, "--tests", tests_file, "--samples", 10, "--tokens", 2)
+    assert scored["sampled"]["samples"] == 10
+    assert all(0 <= r["rate"] <= 1 for r in scored["sampled"]["tests"])
+    assert "need --samples" in tool(*ask, "--seed", 1, fails=True)
+    assert "temperature 0" in tool(*ask, "--samples", 2, "--temperature", 0, fails=True)
+    assert "top-p" in tool(*ask, "--samples", 2, "--top-p", 0, fails=True)

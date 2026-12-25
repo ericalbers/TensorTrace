@@ -711,6 +711,25 @@ panel.map.clicked(panel.map._box().center())
 assert shell.tabs.currentIndex() == 0 and shell.diff is not None
 tab("Tensor Surgeon")
 
+# search for the best settings by itself
+from tensortrace.exec import BatchRunner, generate
+ids = generate(BatchRunner(shell.gguf, shell.tokenizer), [shell.tokenizer.encode("xyz")], 3)[0][0]
+ask, before = desk.dialog, panel.done.count()
+click(panel.search_button); assert ask.dialog.isVisible()
+click(ask.start_button); assert "must not say" in ask.message.text()
+ask.avoid.setText("not there"); click(ask.start_button); job()
+assert "already are" in panel.message.text() and not ask.dialog.isVisible()
+ask.avoid.setText(shell.tokenizer.decode(ids[:1])); ask.keep.setValue(0); ask.trials.setValue(6)
+ask.guard.setPlainText("cab"); panel.count.setValue(3)
+click(panel.search_button); click(ask.start_button); job()
+assert panel.tries.rowCount() == 6 and "best of 6" in panel.message.text(), panel.message.text()
+at = desk._tries[3].setting
+panel.tries.cellClicked.emit(3, 0); job()
+assert (panel.layer.value(), panel.strength.value()) == (at.layer, round(at.strength * 100))
+assert panel.done.count() == before                             # nothing is changed yet
+panel.first.setValue(0); panel.last.setValue(shell.desc.n_layers - 1)
+tab("Tensor Surgeon")
+
 # operate, test, run with it, save it, undo it
 panel.strength.setValue(300)
 click(panel.remove_button); job()
@@ -737,6 +756,11 @@ assert "never overwritten" in panel.message.text()
 click(panel.undo_button); assert len(shell.patch_table.surgeries) == 1
 click(panel.clear_button); assert shell.patch_table.is_clean()
 assert np.array_equal(run("abc").logits(2), first.logits(2))
+shell.generate_spin.setValue(4)
+shell.temperature_spin.setValue(2.0)            # new tokens are drawn, and drawn anew
+drawn = {tuple(t for _, t in run("abc").tokens) for _ in range(4)}
+shell.temperature_spin.setValue(0); shell.generate_spin.setValue(0)
+assert len(drawn) > 1, drawn
 
 # replay & diff works on the worker; its button stops it meanwhile
 from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime

@@ -82,10 +82,10 @@ def restore(stepper: "ExecutionStepper", cp: Checkpoint) -> None:
 
 def resume_stream(stepper: "ExecutionStepper",
                   max_new_tokens: int) -> Iterator["StepEvent"]:
-    """Greedily generate from the current state (must have logits)."""
+    """Generate from the current state (must have logits)."""
     for _ in range(max_new_tokens):
         assert stepper._logits is not None, "resume requires a checkpoint with logits"
-        next_id = int(np.argmax(stepper._logits))
+        next_id = stepper.next_token()
         if next_id == stepper.tokenizer.eos_token_id:
             break
         position = stepper._kv_len

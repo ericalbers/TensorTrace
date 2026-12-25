@@ -59,9 +59,9 @@ most of what is described below.
 flowchart TD
     agents(["scripts and LLM agents"]) -.-> cli
     agents -.->|"MCP"| serve
-    cli["cli<br/>28 commands"]
+    cli["cli<br/>29 commands"]
     serve["serve<br/>the JSON commands as MCP tools"]
-    tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, sweep, explain, align, merge ..."]
+    tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, search, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]
     scene["scene<br/>spheres, arcs, camera, mouse"]
     analysis["analysis<br/>surgeon, patching, steering, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
@@ -109,6 +109,8 @@ inside the function, to avoid a circular import.
 | recordings and the `.ttrec` format | `exec/recording.py` |
 | why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
 | fast runs of many prompts | `exec/batch.py` |
+| choosing the next token | `exec/sampling.py`, `ExecutionStepper.next_token`, `batch.sample` |
+| the search for the best settings | `analysis/search.py` (the strategy); `tools.search` and `ui/surgeon_search.py` measure |
 | what an edit does | `edits/patch_table.py`, `edits/surgery.py` |
 | which edits are refused, and why | `edits/check.py`; the names and sizes are `ExecutionStepper.edit_targets` |
 | where spheres and arcs go | `scene/scene_graph.py`; drawing them is `scene/render.py` |
@@ -159,7 +161,7 @@ flowchart TD
 
     add2 --> norm3["LAYERNORM<br/>layer n_layers"]
     norm3 --> logits["LOGITS<br/>a score for every word"]
-    logits --> next(["likeliest token, when generating"])
+    logits --> next(["likeliest token, or drawn by a Sampler,<br/>when generating"])
 
     mask["act.blk.N.attention<br/>MASK"] -.-> soft
     head["act.blk.N.head"] -.-> agg
@@ -793,6 +795,9 @@ flowchart TD
 
 Source: [11-tensor-surgeon.mmd](diagrams/11-tensor-surgeon.mmd)
 
+`analysis/search.py` picks the settings of `remove_direction` by itself. It knows nothing about models: it
+is given a `measure(setting)` function and tries settings until the budget is used up.
+
 Two neighbors change activity, not weights, through the `BatchRunner.change` hook, which is called
 with every head output, neuron activation and stream:
 
@@ -825,7 +830,7 @@ flowchart TD
     tests[("tests.jsonl<br/>what should change,<br/>what should stay")] --> eval
     file --> eval["eval<br/>one patch"]
     direction --> steer["steer<br/>push without changing weights"]
-    direction --> sweep["sweep<br/>many patches"]
+    direction --> sweep["search, sweep<br/>many patches"]
     tests --> sweep
     eval --> log[("tests.log.jsonl<br/>every patch scored")]
     sweep --> log

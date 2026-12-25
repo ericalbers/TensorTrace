@@ -12,13 +12,14 @@ import json
 import os
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from tensortrace.gguf import GGUFFile
 
-COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "log", "explain", "survey",
+COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "search", "log", "explain", "survey",
             "look", "swap", "steer", "align", "merge")
 _LONG = 300                 # characters of a continuation that are shown
 
@@ -103,21 +104,67 @@ class Session:
 
 # ------------------------------------------------------------------ the tools
 
+@dataclass(frozen=True)
+class Sampling:
+    """Answers drawn at random, as asked for with ``--samples``."""
+
+    samples: int
+    temperature: float
+    top_p: float
+    seed: int
+
+    def sampler(self):
+        from tensortrace.exec import Sampler
+
+        return Sampler(self.temperature, self.top_p, self.seed)
+
+    def shown(self) -> dict:
+        return {"samples": self.samples, "temperature": self.temperature, "top_p": self.top_p,
+                "seed": self.seed}
+
+    @classmethod
+    def asked(cls, args: argparse.Namespace) -> "Sampling | None":
+        given = [args.temperature, args.top_p, args.seed]
+        if args.samples < 0 or args.samples > 1000:
+            raise ValueError("--samples must be from 1 to 1000")
+        if not args.samples:
+            if any(value is not None for value in given):
+                raise ValueError("--temperature, --top-p and --seed need --samples")
+            return None
+        out = cls(args.samples, *(usual if value is None else value
+                                  for value, usual in zip(given, (1.0, 1.0, 0))))
+        if out.temperature == 0:
+            raise ValueError("at temperature 0 every sample is the same; leave out --samples")
+        out.sampler()               # refuses what makes no sense
+        return out
+
+
 def ask(gguf: GGUFFile, tokenizer, prompts: list[str], table=None, tokens: int = 16,
-        top: int = 5, base=None) -> dict:
+        top: int = 5, base=None, sampling: "Sampling | None" = None) -> dict:
     """What the model says, and its likeliest next tokens."""
-    from tensortrace.exec.batch import BatchRunner, generate
+    from collections import Counter
+
+    from tensortrace.exec.batch import BatchRunner, generate, sample
 
     runner = BatchRunner(gguf, tokenizer, patch_table=table, keep_weights=tokens > 1, base=base)
     written, scores = generate(runner, [tokenizer.encode(p) for p in prompts], max(tokens, 1))
     scores = scores.astype(np.float64)
     chances = np.exp(scores - scores.max(axis=1, keepdims=True))
     chances /= chances.sum(axis=1, keepdims=True)
-    return {"results": [
+    results = [
         {"prompt": prompt, "text": tokenizer.decode(ids) if tokens else "",
          "next": [{"token": tokenizer.decode([int(i)]), "p": round(float(row[i]), 4)}
                   for i in np.argsort(-row)[:top]]}
-        for prompt, ids, row in zip(prompts, written, chances)]}
+        for prompt, ids, row in zip(prompts, written, chances)]
+    if sampling is None:
+        return {"results": results}
+    drawn = sample(runner, [tokenizer.encode(p) for p in prompts], max(tokens, 1),
+                   sampling.sampler(), sampling.samples)
+    for result, mine in zip(results, drawn):
+        texts = Counter(tokenizer.decode(ids) for ids in mine)
+        result["different_texts"] = len(texts)
+        result["sampled"] = [{"text": text, "times": n} for text, n in texts.most_common(top)]
+    return {**sampling.shown(), "results": results}
 
 
 def contrast(gguf: GGUFFile, tokenizer, a: list[str], b: list[str], table=None,
@@ -207,6 +254,36 @@ def score(session: Session, tests: list, table=None, chat: bool = False, tokens:
     return out
 
 
+def sampled(session: Session, tests: list, table, chat: bool, tokens: int,
+            sampling: Sampling) -> dict:
+    """How often the texts are as wanted when the model does not always say the
+    likeliest thing. Tests that ask nothing of the text are left out."""
+    from tensortrace.analysis.evaluate import sampled_rates
+
+    mine = [t for t in tests if t.expect or t.avoid or t.next]
+    if not mine:
+        raise ValueError("--samples needs tests with expect, avoid or next")
+
+    def rates(edits) -> list[float]:
+        return sampled_rates(session.gguf, session.tokenizer(chat), mine, edits, tokens,
+                             sampling.sampler(), sampling.samples, session.base)
+    now = rates(table)
+    before = rates(None) if table is not None else now
+    out = sampling.shown()
+    for kind in ("change", "keep"):
+        which = [i for i, t in enumerate(mine) if t.kind == kind]
+        if which:
+            out[kind] = {"tests": len(which), "rate": _mean(now[i] for i in which)}
+            if table is not None:
+                out[kind]["rate_before"] = _mean(before[i] for i in which)
+    out["tests"] = [{"prompt": t.prompt, "kind": t.kind, "rate": round(now[i], 3),
+                     **({"rate_before": round(before[i], 3)} if table is not None else {})}
+                    for i, t in enumerate(mine)]
+    if len(mine) < len(tests):
+        out["left_out"] = len(tests) - len(mine)
+    return out
+
+
 def candidates(session: Session, start, model, scale: list[str], factors: list[float],
                together: bool, direction: str, found_at: list[int] | None,
                spans: list[list[int] | None], strengths: list[float]) -> list:
@@ -235,32 +312,113 @@ def candidates(session: Session, start, model, scale: list[str], factors: list[f
     return out
 
 
+class _Scored:
+    """Scores patches with one tests file. Those in its log are not run again."""
+
+    def __init__(self, session: Session, tests_file: str, tests: list, chat: bool, tokens: int,
+                 max_shift: float) -> None:
+        from tensortrace.analysis.attempts import read_attempts, settings
+
+        self.session, self.file, self.tests = session, tests_file, tests
+        self.how = (chat, tokens, max_shift)
+        self.used = settings(tests_file, session.fingerprint, *self.how)
+        self.known = {entry["key"]: entry for entry in read_attempts(tests_file)}
+        self.reused = 0
+
+    def __call__(self, patch) -> tuple[int, dict]:
+        """The patch's number in the log, and its result."""
+        from tensortrace.analysis.attempts import add_attempt, attempt_key
+
+        entry = self.known.get(attempt_key(patch.ops, self.used))
+        if entry is not None:
+            self.reused += 1
+            return entry["id"], entry["result"]
+        session = self.session
+        result = _summary(score(session, self.tests, patch.table(session.gguf, session.base),
+                                *self.how))
+        return (add_attempt(self.file, patch.ops, self.used, _model(session, patch), result),
+                result)
+
+
+def search(session: Session, tests_file: str, tests: list, start, model, direction: str,
+           trials: int = 30, min_keep: float = 0.8, chat: bool = False, tokens: int = 16,
+           max_shift: float = 0.5, top: int = 5, check: list | None = None, out: str = "",
+           say=None) -> dict:
+    """Find the layer, strength and layers to change by itself."""
+    from copy import copy
+
+    from tensortrace.analysis.search import Setting, Trial, trade_offs
+    from tensortrace.analysis.search import search as look_for
+    from tensortrace.edits import Direction
+
+    if not any(t.kind == "change" for t in tests):
+        raise ValueError("the tests need at least one of kind change")
+    found = Direction.load(direction)
+    scored = _Scored(session, tests_file, tests, chat, tokens, max_shift)
+
+    def made(setting: Setting):
+        patch = copy(start)
+        patch.ops = list(start.ops)
+        patch.add_direction(model, found, setting.layer,
+                            list(range(setting.first, setting.last + 1)), setting.strength)
+        return patch
+    count = 0
+
+    def measure(setting: Setting) -> Trial:
+        nonlocal count
+        name, result = scored(made(setting))
+        parts = {}
+        for kind in ("change", "keep"):
+            part = result.get(kind)
+            parts[kind] = part["passed"] / part["tests"] if part else 1.0
+            parts[kind + "_shift"] = part["mean_shift_bits"] if part else 0.0
+        count += 1
+        if say is not None:
+            say(f"{count}/{trials}: score {result['score']} {setting}")
+        return Trial(setting, **parts, note=(name, result))
+    results = look_for(model.n_layers, found.suggested, measure, trials, min_keep,
+                       lambda layer: float(np.linalg.norm(found.vectors[layer])) > 0)
+
+    def row(trial: Trial) -> dict:
+        s, (name, result) = trial.setting, trial.note
+        return {"id": name, **_brief(result), "layer": s.layer, "strength": s.strength,
+                "layers": f"{s.first}-{s.last}"}
+    best = results[0]
+    answer = {"tried": len(results), "already_in_log": scored.reused,
+              "score_before": best.note[1]["score_before"], "best": row(best),
+              "enough_kept": best.keep >= min_keep - 1e-9,
+              "runners_up": [row(t) for t in results[1:top]],
+              "trade_offs": [row(t) for t in trade_offs(results)]}
+    patch = made(best.setting)
+    if check:
+        fresh = score(session, check, patch.table(session.gguf, session.base), chat, tokens,
+                      max_shift)
+        answer["check"] = {**_brief(fresh), "score_before": fresh["score_before"]}
+    if out:
+        patch.model_file = _model_path(session, out)
+        patch.save(out)
+        answer["patch"] = out
+    else:
+        answer["next"] = f"tensortrace log {tests_file} --restore {best.note[0]} --out best.json"
+    return answer
+
+
 def sweep(session: Session, tests_file: str, tests: list, patches: list, chat: bool = False,
           tokens: int = 16, max_shift: float = 0.5, top: int = 10, say=None) -> dict:
     """Score many patches, best first. Those in the log are not run again."""
-    from tensortrace.analysis.attempts import (
-        add_attempt, attempt_key, rank, read_attempts, settings,
-    )
+    from tensortrace.analysis.attempts import rank
     from tensortrace.edits.recipe import describe_op
 
-    used = settings(tests_file, session.fingerprint, chat, tokens, max_shift)
-    known = {entry["key"]: entry for entry in read_attempts(tests_file)}
-    rows, reused = [], 0
+    scored = _Scored(session, tests_file, tests, chat, tokens, max_shift)
+    rows = []
     for number, patch in enumerate(patches, 1):
-        entry = known.get(attempt_key(patch.ops, used))
-        if entry is not None:
-            reused += 1
-            name, result = entry["id"], entry["result"]
-        else:
-            result = _summary(score(session, tests, patch.table(session.gguf, session.base),
-                                    chat, tokens, max_shift))
-            name = add_attempt(tests_file, patch.ops, used, _model(session, patch), result)
+        name, result = scored(patch)
         rows.append({"id": name, **_brief(result), "operation": describe_op(patch.ops[-1], short=True)})
         rows[-1]["_rank"] = rank(result)
         if say is not None:
             say(f"{number}/{len(patches)}: score {result['score']} {rows[-1]['operation']}")
     rows.sort(key=lambda row: row.pop("_rank"))
-    return {"tried": len(rows), "already_in_log": reused,
+    return {"tried": len(rows), "already_in_log": scored.reused,
             "score_before": result["score_before"], "results": rows[:top],
             "next": f"tensortrace log {tests_file} --restore {rows[0]['id']} --out best.json"}
 
@@ -783,8 +941,15 @@ def _model(session: Session, patch) -> dict:
     return {"name": patch.model_name, "file": str(session.gguf.path.resolve())}
 
 
+def _model_path(session: Session, out: str) -> str:
+    """The open model, as a patch file at ``out`` names it."""
+    from tensortrace.edits import Patch
+
+    return Patch.new(session.gguf, out).model_file
+
+
 def _summary(result: dict) -> dict:
-    return {k: v for k, v in result.items() if k not in ("failed", "tests")}
+    return {k: v for k, v in result.items() if k not in ("failed", "tests", "sampled")}
 
 
 def _brief(result: dict) -> dict:
@@ -845,12 +1010,25 @@ def add_parsers(sub) -> None:
                                 "messages (for instruction-tuned models)")
         parser.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
 
+    def drawing(parser) -> None:
+        parser.add_argument("--samples", type=int, default=0, metavar="N",
+                            help="also draw N answers at random, to see how often each comes")
+        parser.add_argument("--temperature", type=float, default=None, metavar="T",
+                            help="for --samples: 1 (default) uses the model's own "
+                                 "probabilities, less favors likely words")
+        parser.add_argument("--top-p", type=float, default=None, metavar="P",
+                            help="for --samples: only the likeliest tokens that together "
+                                 "reach this probability (default: 1, all)")
+        parser.add_argument("--seed", type=int, default=None,
+                            help="for --samples: another number draws other answers (default: 0)")
+
     p = sub.add_parser("ask", help="JSON: what the model says and its likeliest next tokens")
     p.add_argument("model", help="path to a .gguf file")
     p.add_argument("--prompt", action="append", required=True, metavar="TEXT|@FILE",
                    help="repeatable; @FILE reads one prompt per line")
     p.add_argument("--tokens", type=int, default=16, help="tokens to write (0 = none)")
     p.add_argument("--top", type=int, default=5, help="next tokens to list")
+    drawing(p)
     running(p)
 
     p = sub.add_parser("contrast", help="JSON: what separates prompts A from prompts B")
@@ -877,6 +1055,22 @@ def add_parsers(sub) -> None:
     p = sub.add_parser("eval", help="JSON: score a patch on test prompts and log it")
     scoring(p)
     p.add_argument("--all", action="store_true", help="list every test, not only failed ones")
+    drawing(p)
+    running(p)
+
+    p = sub.add_parser("search", help="JSON: find the best layer and strength for removing a "
+                                      "direction, by itself")
+    scoring(p)
+    p.add_argument("--direction", required=True, metavar="FILE",
+                   help="directions saved by contrast --out")
+    p.add_argument("--trials", type=int, default=30, help="patches to try at most")
+    p.add_argument("--min-keep", type=float, default=0.8, metavar="SHARE",
+                   help="share of the keep tests that must still pass")
+    p.add_argument("--check", default="", metavar="FILE",
+                   help="other tests, to score the winner on: it was chosen by luck in part")
+    p.add_argument("--out", default="", metavar="FILE", help="save the best as a patch file")
+    p.add_argument("--force", action="store_true", help="for --out: replace an existing file")
+    p.add_argument("--top", type=int, default=5, help="results to list")
     running(p)
 
     p = sub.add_parser("sweep", help="JSON: score many patches in one go, best first")
@@ -1167,6 +1361,7 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
     # anything wrong with the input should show before the model is loaded
     if args.command in ("ask", "steer"):
         prompts = read_prompts(args.prompt)
+        sampling = Sampling.asked(args) if args.command == "ask" else None
         strengths = _numbers(args.strength) if args.command == "steer" else []
     elif args.command == "swap":
         if not args.source or not args.target:
@@ -1182,16 +1377,27 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
     else:
         from tensortrace.analysis.evaluate import load_tests
         tests = load_tests(args.tests)
+        sampling = Sampling.asked(args) if args.command == "eval" else None
+    if args.command == "search":
+        check = load_tests(args.check) if args.check else None
+        if args.out:
+            _refuse_existing(args.out, args.force)
     if args.command == "sweep":
         found_at, strengths = _layers(args.layer), _numbers(args.strength)
         factors, spans = _numbers(args.factor), [_layers(text) for text in args.layers] or [None]
     patch = Patch.load(args.patch) if args.patch else None
     with _opened(session, args.model, args.tokenizer) as session:
         gguf = session.gguf
-        if args.command == "sweep":
+        if args.command in ("sweep", "search"):
             if patch is None:
                 patch = Patch.new(gguf, "patch.json")
             patch.check_model(gguf)
+        if args.command == "search":
+            return search(session, args.tests, tests, patch, ModelDesc.from_gguf(gguf),
+                          args.direction, args.trials, args.min_keep, args.chat, args.tokens,
+                          args.max_shift, args.top, check, args.out,
+                          lambda text: print(text, file=sys.stderr))
+        if args.command == "sweep":
             patches = candidates(session, patch, ModelDesc.from_gguf(gguf), args.scale or [],
                                  factors, args.together, args.direction, found_at, spans,
                                  strengths)
@@ -1219,11 +1425,14 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
                          args.chat, args.tokens)
         tokenizer = session.tokenizer(args.chat)
         if args.command == "ask":
-            return ask(gguf, tokenizer, prompts, table, args.tokens, args.top, session.base)
+            return ask(gguf, tokenizer, prompts, table, args.tokens, args.top, session.base,
+                       sampling)
         if args.command == "contrast":
             return contrast(gguf, tokenizer, a, b, table, args.layer, args.top, args.out,
                             session.base)
         result = score(session, tests, table, args.chat, args.tokens, args.max_shift, args.all)
+        if sampling is not None:
+            result["sampled"] = sampled(session, tests, table, args.chat, args.tokens, sampling)
         if patch is not None:
             from tensortrace.analysis.attempts import add_attempt, settings
             result["id"] = add_attempt(

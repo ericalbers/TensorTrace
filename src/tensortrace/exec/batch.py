@@ -22,6 +22,10 @@ if TYPE_CHECKING:
     from tensortrace.edits import PatchTable
     from tensortrace.gguf import GGUFFile
 
+    from .sampling import Sampler
+
+_TOGETHER = 64              # sampled continuations written at once; each holds its own cache
+
 
 class KeepingStepper(ExecutionStepper):
     """A stepper that holds on to decoded weights, for repeated passes.
@@ -236,12 +240,36 @@ def generate(runner: BatchRunner, prompts: list[list[int]], count: int,
 
     Returns the new ids and the scores after each prompt's last own token.
     """
-    first = scores = runner.begin(prompts)
-    written: list[list[int]] = [[] for _ in prompts]
-    active = list(range(len(prompts)))
+    first = runner.begin(prompts)
+    return _continue(runner, first, count, lambda scores: np.argmax(scores, axis=1),
+                     on_step), first
+
+
+def sample(runner: BatchRunner, prompts: list[list[int]], count: int, sampler: "Sampler",
+           samples: int) -> list[list[list[int]]]:
+    """Continue every prompt ``samples`` times with tokens that ``sampler`` draws.
+
+    Every prompt is read once; its continuations share what was read.
+    """
+    first = runner.begin(prompts)
+    lengths, caches = runner.lengths, runner._cache
+    todo = [p for p in range(len(prompts)) for _ in range(samples)]
+    out: list[list[list[int]]] = [[] for _ in prompts]
+    for start in range(0, len(todo), _TOGETHER):
+        mine = todo[start:start + _TOGETHER]
+        runner.lengths = [lengths[p] for p in mine]
+        runner._cache = [dict(caches[p]) for p in mine]
+        for p, ids in zip(mine, _continue(runner, first[mine], count, sampler.pick)):
+            out[p].append(ids)
+    return out
+
+
+def _continue(runner: BatchRunner, scores: np.ndarray, count: int, choose,
+              on_step=lambda written: None) -> list[list[int]]:
+    written: list[list[int]] = [[] for _ in scores]
+    active = list(range(len(scores)))
     for step in range(count):
-        chosen = np.argmax(scores, axis=1)
-        going = [(p, int(i)) for p, i in zip(active, chosen)
+        going = [(p, int(i)) for p, i in zip(active, choose(scores))
                  if int(i) != runner.stepper.tokenizer.eos_token_id]
         for p, i in going:
             written[p].append(i)
@@ -250,4 +278,4 @@ def generate(runner: BatchRunner, prompts: list[list[int]], count: int,
             break
         active = [p for p, _ in going]
         scores = runner.extend(active, [[i] for _, i in going])
-    return written, first
+    return written

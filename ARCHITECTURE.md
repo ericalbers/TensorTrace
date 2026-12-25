@@ -66,6 +66,7 @@ tensortrace/
 │   ├── checkpoint.py       # state after a finished token
 │   ├── branch.py           # checkpoint + edits + rules, replayable
 │   ├── batch.py            # BatchRunner: many prompts at once
+│   ├── sampling.py         # Sampler: draws the next token
 │   ├── vocabulary.py       # one model's predictions in another's tokens
 │   ├── child.py            # Blend and Stitch: two models that write together
 │   ├── recording.py        # Recording, .ttrec files
@@ -97,6 +98,7 @@ tensortrace/
 │   ├── compare.py          # RecordingDiff
 │   ├── surgeon.py          # Tensor Surgeon: study, find writers, try out
 │   ├── patching.py         # activation patching: copy activity between two prompts
+│   ├── search.py           # looks for the best direction edit
 │   ├── steering.py         # push the stream along a direction
 │   ├── evaluate.py         # scoring a patch on test prompts
 │   ├── attempts.py         # the log of scored patches
@@ -111,6 +113,7 @@ tensortrace/
 │   ├── shell.py            # main window and ExecutionController
 │   ├── views.py            # Vectors, Words by layer, Attention
 │   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py  # the tabs with their own data
+│   ├── surgeon_search.py   # the Surgeon's search dialog and job
 │   ├── word_light.py       # lighting up a word in the scene
 │   ├── inspector.py        # the Inspector and edit bar
 │   └── token_strip.py, scope_selector.py, ledger_view.py (empty)
@@ -187,7 +190,8 @@ stepper.read(tensor, index)              # weights, with edits applied
 - After an event, expired edits are removed and rules may add new ones, so a rule affects the
   *next* operation.
 - A checkpoint holds finished tokens only.
-- Generation is greedy, so a run with the same edits always gives the same result.
+- Generation takes the likeliest token unless `stepper.sampler` is set, so a run with the same edits
+  gives the same result. A `Sampler` with the same seed gives the same draws.
 
 `BatchRunner` computes the same results without events. It honors surgeries and weight edits but
 not edits to activations.

@@ -156,7 +156,7 @@ contributed most.
 
 Any neuron, channel, head or weight can be set, scaled, zeroed or clamped, and a head can be
 kept from reading a token. Edits live in memory and can be undone. The **Tensor Surgeon** finds
-what separates two sets of prompts, removes it from the weights, and can save the result as a
+what separates two sets of prompts, searches for the best way to remove it from the weights, and can save the result as a
 *new* GGUF file. The original file is never changed.
 
 ---

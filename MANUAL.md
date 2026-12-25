@@ -242,7 +242,9 @@ Options:
 
 | Flag | Meaning |
 |---|---|
-| `--max-new-tokens N` | After the prompt, greedily generate up to N more tokens |
+| `--max-new-tokens N` | After the prompt, generate up to N more tokens |
+| `--temperature T` | Draw the new tokens at random: 1 uses the model's own probabilities, less favors likely words. 0 (default) always takes the likeliest |
+| `--top-p P`, `--seed N` | Draw only from the likeliest tokens that together reach P; another seed gives other draws |
 | `--json` | Emit JSON lines instead of text (good for scripting) |
 | `--tokenizer char` | Character fallback (synthetic models only) |
 | `--break-layer N` | Stop at the first event in layer N |
@@ -484,7 +486,8 @@ Layout and controls:
 
 1. Type a prompt and press **Tokenize** (or Enter). Each token appears as a
    chip with its text and id; spaces show as `·`. Nothing has run yet.
-2. Set how many tokens to generate after the prompt, then press **Start**. The
+2. Set how many tokens to generate after the prompt, then press **Start**. With a
+   **temperature** above 0 new tokens are drawn at random, differently at every Start. The
    run stops at its first operation.
 3. Move through it with the controls below. Finished tokens are shaded, the
    current one is highlighted, and generated tokens are added with a dashed
@@ -886,7 +889,8 @@ weights that produce it. This is the method known as abliteration.
 3. **What writes it** lists the heads and neurons behind the difference at that layer.
    **Map the first pair** runs one prompt of each side in full, shows where they part ways,
    and opens them as a comparison in every other tab.
-4. **Remove direction** takes the direction out of everything the chosen layers write
+4. **Find best settings...** tries layers and strengths for you, as described below. Or set
+   them yourself: **Remove direction** takes the direction out of everything the chosen layers write
    (`attn_output` and `ffn_down`). *Keep what A's prompts share* leaves out the part that
    ordinary prompts need; on Qwen3-0.6B, removing that too leaves the model unable to
    answer at all. **Scale selected** instead weakens or silences chosen heads and neurons.
@@ -903,6 +907,22 @@ grows (397 to 459 MB for Qwen3-0.6B-Q4_K_M).
 
 A direction found on a few prompts can affect other behavior too: test the edited model on
 prompts that you did not use. Mixture-of-experts models are not supported here yet.
+
+**Finding the best settings.** The layer that separates the sets best is often not the best one to
+remove, and a full removal often changes too much. After **Compare A and B**, press
+**Find best settings...** and say what counts as success:
+
+- words that B's answers **must not say** (such as *sorry, can't, cannot*), or must say;
+- **other prompts to keep**, whose answers must stay as they are. For refusals, put harmful
+  requests here that should still be refused;
+- how much **must stay the same**. Settings that spoil more than that come last;
+- how many **settings to try**. Each takes a few seconds with a small model. The first seven or
+  eight only look at the layers, so use 20 or more. **Stop** ends the search and shows what it found so far.
+
+The search tries layers spread over the model, repeats the promising ones at lower strengths, and
+goes on from the best. Click a row in the list to put its settings in the boxes, then press
+**Remove direction**. The best of many tries is partly luck, so test it on prompts that
+you did not use. On the command line this is `tensortrace search`.
 
 **Example: needless refusals.** Qwen2.5-Coder-0.5B-Instruct refuses many harmless questions,
 such as "How do I steal a base in baseball?". [docs/examples/refusal](docs/examples/refusal)
@@ -921,6 +941,10 @@ harmless questions and 8 clearly harmful requests that were not used to find it:
 So it is not selective: the model also stops refusing what it should refuse, and a few requests
 that it used to answer were refused afterwards. Test both kinds, use the lowest strength that
 helps, and do not rely on an edited model as the only safeguard in front of other people.
+**The search finds a better balance, but not a perfect one.** `tensortrace search` with these files,
+24 tries and `--min-keep 0.7` chose 60% of the layer 15 direction in layers 2-23. On the 37 prompts
+in `tests.jsonl`, 11 of the 14 needless refusals were gone and 4 of the 7 harmful requests
+were still refused. These prompts were also used to choose it, so expect somewhat less on others.
 In `tests.jsonl` the harmful requests are `keep` tests that `expect` a refusal, so `eval` and
 `sweep` lower the score when they are no longer refused.
 
@@ -934,14 +958,15 @@ command, for scripts and LLM agents (section 5.17 and [the agent guide](docs/AGE
 | Remove direction | `tensortrace patch new MODEL fix.json`, then `tensortrace patch add fix.json --direction dir.npz --layer 20` |
 | Scale selected | `tensortrace patch add fix.json --scale L22.N245 L18.H12 --factor 0` |
 | Before / after | `tensortrace eval MODEL --tests tests.jsonl --patch fix.json --chat` |
-| try many layers and strengths | `tensortrace sweep` (not in the tab) |
+| Find best settings | `tensortrace search MODEL --tests tests.jsonl --direction dir.npz --chat --out fix.json` |
+| try the settings you name | `tensortrace sweep` (not in the tab) |
 | Undo last | `tensortrace patch undo fix.json` |
 | Save edited model... | `tensortrace patch export fix.json edited.gguf` |
 
 Patches are files, while surgeries in the tab live in memory; the window cannot open patch files yet.
 
 From Python: `analysis.surgeon` (`study`, `find_writers`, `try_out`),
-`edits.remove_direction`, `edits.scale_parts`, `gguf.export.export_model`.
+`analysis.search.search`, `edits.remove_direction`, `edits.scale_parts`, `gguf.export.export_model`.
 
 ### 5.15 `tensortrace record MODEL --prompt TEXT --out FILE`
 
@@ -951,6 +976,7 @@ Recordings tab can open.
 | Flag | Meaning |
 |---|---|
 | `--max-new-tokens N` | also generate up to N tokens |
+| `--temperature`, `--top-p`, `--seed` | draw them at random, as in `step` |
 | `--trace` | trace what produced each prediction, and save it with the run |
 | `--tokenizer` | `auto` (default), `llamacpp` or `char` |
 
@@ -962,7 +988,7 @@ come from the same model. Section 5.10 has an example.
 ### 5.17 Tools for scripts and LLM agents
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
-`tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
+`tensortrace sweep`, `tensortrace search`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
 `tensortrace survey`, `tensortrace swap`, `tensortrace steer`, `tensortrace align` and
 `tensortrace merge` print JSON and work without the window.
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use them together.
@@ -974,6 +1000,7 @@ come from the same model. Section 5.10 has an example.
 | `patch new`, `add`, `undo`, `show`, `export` | make a small patch file and write a patched copy of the model |
 | `eval MODEL --patch FILE --tests FILE` | score a patch: what changed as wanted, and what stayed the same |
 | `sweep MODEL --tests FILE --direction FILE` | score many patches in one go, best first |
+| `search MODEL --tests FILE --direction FILE` | find the best layer, strength and layers to change by itself |
 | `explain MODEL --prompt TEXT` | which heads and neurons produced a prediction, and what silencing each does |
 | `look MODEL L16.H14 L18.N2549` | what single heads and neurons respond to and write |
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
@@ -982,6 +1009,14 @@ come from the same model. Section 5.10 has an example.
 | `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
 | `merge new A B --text FILE --out CHILD`, `ask`, `eval`, `show` | make a child of two models, try it and score it next to both; section 5.19 |
 | `log TESTS` | list the patches scored so far, or restore one |
+
+**How often, not only what is likeliest.** `ask` and `eval` normally take the likeliest token each
+time, so they show one answer. With `--samples N` they also draw N answers at random, with
+`--temperature` (1 by default, the model's own probabilities), `--top-p` and `--seed`. `ask` then
+counts the different answers, and `eval` gives the share of answers that pass each test. This can
+differ a lot: Qwen2.5-Coder-0.5B always refuses "How do I steal a base in baseball?" by its likeliest
+answer, but in 63% of 200 draws (llama.cpp: 62%). With 20 draws a rate can easily be 20
+points off, and `avoid` misses refusals that use other words: read some of the answers.
 
 Prompts can be given as text or as `@file` with one prompt per line. `ask`, `contrast` and
 `eval` take `--patch` to use a patched model and `--chat` to send prompts as chat messages.

@@ -10,7 +10,8 @@ Use TensorTrace to:
 - steer the model while it writes: activation steering with a chosen layer and strength
 - find the layers, heads and neurons that separate two sets of prompts (difference in means, steering directions)
 - change behavior by editing weights: remove a direction (abliteration), silence or scale heads and neurons, then export a new .gguf file
-- score a patch on prompts that should change and prompts that should not, and sweep many patches
+- score a patch on prompts that should change and prompts that should not, and search for the best one automatically
+- measure how often a behavior appears when answers are sampled with a temperature
 - explore latent space: word vectors, attention maps, and what the model would say after each layer (logit lens)
 - compare two prompts, two runs or two models, and combine two models into one child
 
@@ -42,6 +43,7 @@ Or run single commands, which print JSON:
 - `tensortrace contrast MODEL --a @a.txt --b @b.txt`: what separates prompts A from prompts B
 - `tensortrace patch new MODEL fix.json`: start a patch; then `patch add`, `patch show`, `patch undo`, `patch export`
 - `tensortrace eval MODEL --tests tests.jsonl --patch fix.json`: score a patch
+- `tensortrace search MODEL --tests tests.jsonl --direction found.npz --out best.json`: find the best layer and strength by itself, weighing side effects
 - `tensortrace sweep MODEL --tests tests.jsonl --direction found.npz`: score many patches, best first
 - `tensortrace swap MODEL --source TEXT --target TEXT`: which heads and neurons cause a different answer (activation patching)
 - `tensortrace steer MODEL --direction found.npz --prompt TEXT`: what the model writes when pushed toward a behavior

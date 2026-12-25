@@ -27,6 +27,7 @@ from tensortrace.exec import ChatTokenizer, ExecutionStepper, KeepingStepper, Re
 from tensortrace.gguf.export import export_model
 
 from .recordings import _button
+from .surgeon_search import SearchDialog, look
 from .token_strip import chip_text
 from .views import GRID, INK, MUTED, OTHER, SHOWN, Canvas, heat_image
 
@@ -251,7 +252,11 @@ class SurgeonPanel:
         self.trials = _table(["", "prompt", "original weights", "edited weights", "shift"])
         self.trials.setWordWrap(True)
         self.pages.addTab(self.trials, "Before / after")
-        for table in (self.writers, self.trials):
+        self.tries = _table(["B changed", "kept", "layer", "strength", "from layers"])
+        self.tries.setToolTip("the settings that were tried, best first; click one to put it "
+                              "in the boxes on the right")
+        self.pages.addTab(self.tries, "Search")
+        for table in (self.writers, self.trials, self.tries):
             table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         for column in (0, 4):
             self.trials.horizontalHeader().setSectionResizeMode(
@@ -297,6 +302,9 @@ class SurgeonPanel:
         tools.addWidget(self.embeddings)
         row = QHBoxLayout()
         self.remove_button = _button("Remove direction", "change the weights in memory", row)
+        self.search_button = _button(
+            "Find best settings...", "try layers and strengths, and rank them by what they "
+            "change and what they leave alone", row)
         tools.addLayout(row)
 
         tools.addWidget(QLabel("<b>or: turn down selected parts</b>"))
@@ -364,6 +372,10 @@ class SurgeonDesk:
         p.map.on_cell = self._open_cell
         p.writers.cellDoubleClicked.connect(lambda row, _column: self._open_part(row))
         p.remove_button.clicked.connect(self.remove)
+        p.search_button.clicked.connect(self.ask_search)
+        p.tries.cellClicked.connect(lambda row, _column: self._choose(row))
+        self.dialog = SearchDialog(p.widget, self.search)
+        self._tries: list = []
         p.scale_button.clicked.connect(self.scale)
         p.test_button.clicked.connect(self.test)
         p.undo_button.clicked.connect(self.undo)
@@ -420,6 +432,7 @@ class SurgeonDesk:
         surgeries = self.table.surgeries
         for button, usable in (
                 (p.study_button, True), (p.map_button, True), (p.remove_button, ready),
+                (p.search_button, ready),
                 (p.scale_button, bool(self._writers)), (p.test_button, bool(surgeries)),
                 (p.undo_button, bool(surgeries)), (p.clear_button, bool(surgeries)),
                 (p.export_button, bool(surgeries))):
@@ -545,6 +558,64 @@ class SurgeonDesk:
                  f"{first}-{last}" + (" and the word vectors" if words else ""))
         self._operate("changing the weights", lambda: remove_direction(
             read, model, direction, range(first, last + 1), strength, words, label))
+
+    def ask_search(self) -> None:
+        self.dialog.message.setText("")
+        self.dialog.dialog.show()
+        self.dialog.dialog.raise_()
+
+    def search(self) -> None:
+        """Look for the best settings, then put them in the boxes."""
+        p, found, asked = self.panel, self.found, self.dialog
+        a, b = self._prompts()
+        try:
+            if found is None or not b:
+                raise ValueError("press Compare A and B first")
+            tests = asked.tests(a, b)
+        except ValueError as exc:
+            asked.message.setText(str(exc))
+            return
+        gguf, tokenizer, table = self.shell.gguf, self._tokenizer, self.table.surgeries_only()
+        model, count, trials = self.shell.desc, p.count.value(), asked.trials.value()
+        min_keep = asked.keep.value() / 100
+        shared, words = p.keep_shared.isChecked(), p.embeddings.isChecked()
+
+        def done(tried) -> None:
+            self._tries = tried
+            p.tries.setRowCount(len(tried))
+            for row, t in enumerate(tried):
+                s = t.setting
+                for column, text in enumerate((
+                        f"{t.change:.0%}", f"{t.keep:.0%}", str(s.layer), f"{s.strength:.0%}",
+                        f"{s.first}-{s.last}")):
+                    p.tries.setItem(row, column, QTableWidgetItem(text))
+            p.pages.setCurrentWidget(p.tries)
+            p.tries.selectRow(0)
+            best = tried[0]
+            self._choose(0)
+            text = f"best of {len(tried)}: {best.setting}. "
+            text += (f"{best.change:.0%} of B's answers are as you asked, and {best.keep:.0%} "
+                     "of the others stay the same. " if best.keep >= min_keep else
+                     f"None kept {min_keep:.0%} of the other answers; this one kept "
+                     f"{best.keep:.0%}. ")
+            self.say(text + "Press Remove direction to use it, then test it on new prompts.")
+        self._job("searching", lambda progress, stop: look(
+            gguf, tokenizer, found, tests, table, model, count, trials, min_keep, shared, words,
+            progress, stop), done)
+        if self.shell.job_running:
+            asked.dialog.close()
+        else:
+            asked.message.setText(p.message.text())
+
+    def _choose(self, row: int) -> None:
+        """Put a tried setting in the boxes."""
+        if self.shell.job_running or row >= len(self._tries):
+            return
+        p, s = self.panel, self._tries[row].setting
+        p.first.setValue(s.first)
+        p.last.setValue(s.last)
+        p.strength.setValue(round(s.strength * 100))
+        p.layer.setValue(s.layer)
 
     def scale(self) -> None:
         rows = {i.row() for i in self.panel.writers.selectedIndexes()}

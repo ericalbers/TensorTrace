@@ -34,6 +34,7 @@ from .tokenizer import Tokenizer
 
 if TYPE_CHECKING:
     from .breakpoints import Breakpoint, BreakpointManager
+    from .sampling import Sampler
     from .weights import WeightCache
 
 Float32Array = NDArray[np.float32]
@@ -77,6 +78,7 @@ class ExecutionStepper:
         self.patch_table = patch_table
         self.weights = weights      # keeps decoded weights; None decodes every time
         self.rule_engine = rule_engine
+        self.sampler: "Sampler | None" = None     # draws new tokens; None takes the likeliest
         self.finite_check = finite_check
         self.divergence_threshold = divergence_threshold
         self.divergence_events: list = []
@@ -332,8 +334,8 @@ class ExecutionStepper:
     def run(self, prompt: str, max_new_tokens: int = 0) -> Iterator[StepEvent]:
         """Full forward pass(es) as a stream of StepEvents.
 
-        Yields every primitive operation for every prompt token, then greedily
-        generates up to ``max_new_tokens`` more (0 = prompt only), stopping at
+        Yields every primitive operation for every prompt token, then generates
+        (by the likeliest token, or as ``sampler`` draws) up to ``max_new_tokens`` more (0 = prompt only), stopping at
         EOS when generation is enabled.
         """
         ids = self.tokenizer.encode(prompt)
@@ -360,11 +362,17 @@ class ExecutionStepper:
 
         for _ in range(max_new_tokens):
             assert self._logits is not None
-            next_id = int(np.argmax(self._logits))
+            next_id = self.next_token()
             if next_id == self.tokenizer.eos_token_id:
                 break
             position = self._kv_len
             yield from self._forward_token(next_id, position=position, token_idx=position)
+
+    def next_token(self) -> int:
+        """The token that follows, from the scores of the last one."""
+        if self.sampler is None:
+            return int(np.argmax(self._logits))
+        return int(self.sampler.pick(self._logits[None])[0])
 
     def start(self, prompt: str, max_new_tokens: int = 0) -> None:
         """Begin an interactive session; advance with step_over/into/out."""

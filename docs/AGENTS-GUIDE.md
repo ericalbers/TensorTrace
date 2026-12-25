@@ -36,7 +36,14 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
    tensortrace eval MODEL --patch try1.json --tests tests.jsonl --chat
    ```
 
-5. **Try many variants at once**, best first, and keep the best:
+5. **Let it search** for the layer and strength, and score the winner on tests it was not
+   chosen with:
+
+   ```bash
+   tensortrace search MODEL --tests tests.jsonl --chat --direction found.npz --check fresh.jsonl --out best.json
+   ```
+
+   Or name the variants to try yourself:
 
    ```bash
    tensortrace sweep MODEL --tests tests.jsonl --chat --direction found.npz --layer 18-24 --strength 0.8,1,1.2
@@ -125,7 +132,7 @@ between calls. To add it to Claude Code:
 claude mcp add tensortrace -- /path/to/.venv/bin/tensortrace serve /path/to/model.gguf --folder /path/to/work
 ```
 
-The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `explain`, `look`, `survey`, `swap`, `steer`, `align`, `patch_new`,
+The tools are `ask`, `contrast`, `eval`, `sweep`, `search`, `log`, `explain`, `look`, `survey`, `swap`, `steer`, `align`, `patch_new`,
 `patch_add`, `patch_undo`, `patch_show` and `patch_export`. They take the options of the commands without the dashes, and
 no model. They can only read and write files inside `--folder` (by default the folder it was
 started in). One request is carried out at a time.
@@ -145,7 +152,20 @@ A `keep` test must also keep its likeliest next token, and its prediction may mo
 `--max-shift` bits (0.5). `next_p` and `shift_bits` move before a test flips, so use them to
 tell whether a failing patch is getting closer. Only failed tests are listed; `--all` lists all.
 
+`eval --samples 20` adds `sampled`: how often the answers pass when tokens are drawn at random
+(`--temperature`, 1 by default) and not always the likeliest. `rate_before` is the same for the original
+weights. A behavior that greedy answers hide or exaggerate shows here. With 20 samples a single
+rate can be 20 points off. `ask --samples 20` lists the different answers and how often each came.
+
+`search` returns `best`, `runners_up` and `trade_offs` (settings that no other beats at both changing
+and keeping). Settings that keep less than `--min-keep` (0.8) of the `keep` tests come last;
+`enough_kept` is false if none kept enough. Every try is in the log, so a repeated or longer search
+continues from there. Raise `--trials` above 20: the first seven or eight only compare layers.
+
 ## What works
+
+- **Guard what must not change.** Removing refusals also removes proper ones. Put harmful requests in
+  the tests as `keep` with `expect` set to a refusal, so that `search` sees the cost.
 
 - **Try the layers around the suggested one**, with `sweep --layer A-B`. On Qwen3-0.6B, a
   patch to answer French questions in English scored 0.2 at the suggested layer 22 and 0.64 at 21.

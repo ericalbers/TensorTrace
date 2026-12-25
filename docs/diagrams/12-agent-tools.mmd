@@ -13,7 +13,7 @@ flowchart TD
     tests[("tests.jsonl<br/>what should change,<br/>what should stay")] --> eval
     file --> eval["eval<br/>one patch"]
     direction --> steer["steer<br/>push without changing weights"]
-    direction --> sweep["sweep<br/>many patches"]
+    direction --> sweep["search, sweep<br/>many patches"]
     tests --> sweep
     eval --> log[("tests.log.jsonl<br/>every patch scored")]
     sweep --> log

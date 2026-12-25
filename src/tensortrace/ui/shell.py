@@ -54,7 +54,7 @@ from tensortrace.edits import (
 )
 from tensortrace.edits.surgery import PREFIX
 from tensortrace.analysis import InterventionLog, RecordingDiff, layer_diff, path
-from tensortrace.exec import Stopped, read_as_words
+from tensortrace.exec import Sampler, Stopped, read_as_words
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import (
     VIEWS, Arc, RowKind, SceneGraph, SceneRenderer, SpherePicker, head_color,
@@ -66,7 +66,7 @@ try:
     from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-        QListWidget, QMainWindow, QPushButton, QSlider, QSpinBox, QTabWidget, QToolBar,
+        QListWidget, QMainWindow, QPushButton, QSlider, QDoubleSpinBox, QSpinBox, QTabWidget, QToolBar,
         QToolButton, QVBoxLayout, QWidget,
     )
 
@@ -180,11 +180,15 @@ class ExecutionController(QObject):
     def _advance(self, name: str, payload) -> str:
         """Run one advancing command; returns the breakpoint hit, or ""."""
         if name == "start":
-            prompt, max_new_tokens, *run_id = payload
+            prompt, max_new_tokens, *more = payload
+            run_id = more[0] if more else 0
+            temperature = more[1] if len(more) > 1 else 0.0
             self.interrupt.clear()
             self._matched = None
+            self.stepper.sampler = (Sampler(temperature, seed=int(run_id)) if temperature
+                                    else None)
             self.stepper.start(str(prompt), max_new_tokens=int(max_new_tokens))
-            self.run_started.emit(run_id[0] if run_id else 0)
+            self.run_started.emit(run_id)
             self._emit_next()
         elif name == "step_over":
             self._emit_next()
@@ -341,6 +345,15 @@ class TensorTraceShell(QObject):
         self.generate_spin.setValue(5)
         self.generate_spin.setToolTip("tokens to generate after the prompt")
         prompt_row.addWidget(self.generate_spin)
+        prompt_row.addWidget(QLabel("temperature:"))
+        self.temperature_spin = QDoubleSpinBox()
+        self.temperature_spin.setRange(0, 2)
+        self.temperature_spin.setSingleStep(0.1)
+        self.temperature_spin.setDecimals(1)
+        self.temperature_spin.setToolTip(
+            "0 always takes the likeliest next token; above 0 tokens are drawn at random, 1 with "
+            "the model's own probabilities. Every Start draws anew")
+        prompt_row.addWidget(self.temperature_spin)
         self.start_button = QPushButton("Start")
         self.start_button.clicked.connect(self._start)
         prompt_row.addWidget(self.start_button)
@@ -1076,7 +1089,7 @@ class TensorTraceShell(QObject):
             return False
         self._run_id += 1
         self._advance("start", (self.prompt_edit.text(), self.generate_spin.value(),
-                                self._run_id))
+                                self._run_id, self.temperature_spin.value()))
         self._focus_viewport()
         return True
 

@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from tensortrace.exec.batch import BatchRunner, generate
+from tensortrace.exec.batch import BatchRunner, generate, sample
 
 from .surgeon import _shift
 
 if TYPE_CHECKING:
     from tensortrace.edits import PatchTable
+    from tensortrace.exec import Sampler
     from tensortrace.gguf import GGUFFile
 
 _FIELDS = {"prompt", "kind", "expect", "avoid", "next"}
@@ -150,6 +151,15 @@ def run_tests(gguf: "GGUFFile", tokenizer, tests: list[Test], table, count: int,
                                     for i in wanted])):
             chances[i] = chance
     return texts, scores, chances
+
+
+def sampled_rates(gguf: "GGUFFile", tokenizer, tests: list[Test], table, count: int,
+                  sampler: "Sampler", samples: int, base=None) -> list[float]:
+    """How often each test's text is as wanted when the tokens are drawn at random."""
+    runner = BatchRunner(gguf, tokenizer, patch_table=table, keep_weights=True, base=base)
+    written = sample(runner, [tokenizer.encode(t.prompt) for t in tests], count, sampler, samples)
+    return [sum(not meets_text(test, tokenizer.decode(ids)) for ids in mine) / samples
+            for test, mine in zip(tests, written)]
 
 
 def _chances(runner: BatchRunner, tokenizer, asked: list[tuple[str, list[int], str]]

@@ -21,14 +21,14 @@ from tensortrace import __version__, tools
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _NOT_OFFERED = {"help", "model", "tokenizer"}       # the server has its model
-_FILES = {"patch", "out", "tests", "direction", "words", "text", "other"}     # options that name one file
+_FILES = {"patch", "out", "tests", "check", "direction", "words", "text", "other"}     # options that name one file
 _PROMPTS = {"prompt", "a", "b"}                     # these may be "@file"
 
 _INTRO = """\
 Study and patch the language model {name}. Heads and neurons are named L16.H14 and L18.N2549.
 The loop: write tests (JSON lines: {{"prompt": .., "kind": "change" or "keep", "expect": ..,
-"avoid": ..}}) to a file; contrast two sets of prompts and save the direction with "out"; sweep
-over layers and strengths; restore the best with log; patch_export writes the model.
+"avoid": ..}}) to a file; contrast two sets of prompts and save the direction with "out"; search
+finds the best layer and strength by itself (sweep tries the ones you name); restore any with log; patch_export writes the model.
 To understand it: explain a prediction, look at the parts it names, survey the layers.
 swap tests which parts cause an answer, by copying activity between two prompts' runs; steer
 pushes the model along a saved direction without changing it.

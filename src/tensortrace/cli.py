@@ -65,9 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_step.add_argument("model", help="path to a .gguf file")
     p_step.add_argument("--prompt", required=True, help="input text")
     p_step.add_argument("--max-new-tokens", type=int, default=0, metavar="N",
-                        help="greedily generate up to N more tokens (0 = prompt only)")
+                        help="generate up to N more tokens (0 = prompt only)")
     p_step.add_argument("--tokenizer", choices=("char", "llamacpp"), default="char",
                         help="tokenizer: 'char' fallback (synthetic models) or 'llamacpp'")
+    _add_drawing(p_step)
     p_step.add_argument("--json", action="store_true", help="emit JSON lines instead of text")
     p_step.add_argument("--break-layer", type=int, default=None, metavar="N",
                         help="stop at the first event in layer N")
@@ -122,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--prompt", required=True, help="input text")
     p_record.add_argument("--max-new-tokens", type=int, default=0, metavar="N",
                           help="tokens to generate after the prompt")
+    _add_drawing(p_record)
     p_record.add_argument("--out", required=True, metavar="FILE", help="e.g. run.ttrec")
     p_record.add_argument("--trace", action="store_true",
                           help="also log what produced every prediction (seconds per token)")
@@ -377,6 +379,7 @@ def cmd_step(args: argparse.Namespace) -> int:
                                     condition=args.break_condition)
 
         stepper = ExecutionStepper(gguf, tokenizer, weights=WeightCache(gguf))
+        stepper.sampler = _sampler(args)
         try:
             for ev in stepper.run(args.prompt, max_new_tokens=args.max_new_tokens):
                 if args.json:
@@ -542,12 +545,29 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return run_shell(args.model, prompt=args.prompt, tokenizer=args.tokenizer)
 
 
+def _add_drawing(parser) -> None:
+    parser.add_argument("--temperature", type=float, default=0.0, metavar="T",
+                        help="draw new tokens at random: 1 uses the model's own probabilities, "
+                             "less favors likely words (default: 0, always the likeliest)")
+    parser.add_argument("--top-p", type=float, default=1.0, metavar="P",
+                        help="draw only from the likeliest tokens that together reach this")
+    parser.add_argument("--seed", type=int, default=0, help="another number, other draws")
+
+
+def _sampler(args: argparse.Namespace):
+    from tensortrace.exec import Sampler
+
+    found = Sampler(args.temperature, args.top_p, args.seed)
+    return found if found.temperature else None
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     from tensortrace.exec import ExecutionStepper, Explainer, Recording, WeightCache, chain_text
 
     with GGUFFile(args.model) as gguf:
         stepper = ExecutionStepper(gguf, _make_tokenizer(gguf, args.model, args.tokenizer),
                                    weights=WeightCache(gguf))
+        stepper.sampler = _sampler(args)
         recording = Recording.of_run(stepper, args.prompt, args.max_new_tokens)
         if args.trace:
             explainer = Explainer(stepper)

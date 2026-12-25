@@ -27,7 +27,7 @@ flowchart TD
 
     add2 --> norm3["LAYERNORM<br/>layer n_layers"]
     norm3 --> logits["LOGITS<br/>a score for every word"]
-    logits --> next(["likeliest token, when generating"])
+    logits --> next(["likeliest token, or drawn by a Sampler,<br/>when generating"])
 
     mask["act.blk.N.attention<br/>MASK"] -.-> soft
     head["act.blk.N.head"] -.-> agg
