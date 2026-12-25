@@ -162,6 +162,23 @@ Otherwise there is nothing to gain; choose another student or teacher.
 **Step 3: a small run.** Train on a tenth, a third and all of the data.
 *Go on if* the validation score still rises with more data, and languages hold.
 
+> **Result: not yet.** Judged on 600 coding tasks that no model was trained on and 1,000 translations:
+>
+> | | Start (Qwen3-1.7B) | A tenth | A third | All (10,270) | 7B teacher |
+> |---|---|---|---|---|---|
+> | Code tasks solved | 57.3% | 56.3% | 54.2% | 58.0% | 70.3% |
+> | Translation (chrF++) | 52.5 | 50.8 | 51.5 | 52.2 | not measured |
+>
+> More data helps: from a third to all, code rose by 3.8 points (95%: +0.7 to +7.0) and translation by
+> 0.6 (+0.1 to +1.1). But that only made up for what the small runs lost. Against the start model
+> neither change is clear of chance: code +0.7 (-2.8 to +4.3), translation -0.4 (-1.1 to +0.2).
+> Translation into Polish is still 2.4 lower.
+>
+> The teacher solves 115 tasks that the start model does not. The trained model solves 40 of those,
+> but lost others. Its answers became a third shorter, and most failures still run and give a wrong
+> result, so it seems to have learned the teacher's style more than its skill. The loss hardly fell after the first
+> quarter of the run.
+
 **Step 4: the full run.** Try a few settings, judged on validation only: LoRA rank 16 or 64,
 two learning rates, and 30, 50 or 70% code. Too much forgetting calls for more language examples.
 
