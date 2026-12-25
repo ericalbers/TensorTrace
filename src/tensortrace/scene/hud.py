@@ -281,7 +281,7 @@ class Hud:
             self._set("state_tensor", "tensor   -", KEY_FG)
             return
 
-        tok = f"token    {ev.point.token_pos}/{self.token_count - 1}"
+        tok = f"token    {ev.point.token_pos + 1}/{self.token_count}"
         self._set("state_token", tok)
         n_layers = model.n_layers if model is not None else 0
         layer = ev.point.layer
@@ -330,7 +330,7 @@ class Hud:
         arcs = len(self.graph.arcs)
         spheres = sum(len(r.centers) for r in self.graph.rows.values())
         self._set("stats_scene", f" spheres  {spheres:>7d} · arcs {arcs}")
-        self._set("stats_kv", f" active   tok {self.graph.active_token}")
+        self._set("stats_kv", f" active   tok {self.graph.active_token + 1 or '-'}")
         edits = getattr(self.graph, "edit_count", 0)
         edits_color = POS_FG if edits else KEY_FG
         self._set("stats_edits", f" edits    {edits:>7d}", edits_color)

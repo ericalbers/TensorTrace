@@ -95,7 +95,7 @@ def test_hud_state_updates_with_events(hud) -> None:
     hud_obj.on_event(_event(op=OpType.FFN_GATE, layer=7, token=2,
                             tensor="blk.7.ffn_gate.weight"))
     hud_obj.refresh()
-    assert "2/2" in hud_obj._rows["state_token"].text
+    assert "3/3" in hud_obj._rows["state_token"].text
     assert "7/2" in hud_obj._rows["state_layer"].text
     assert "FFN_GATE" in hud_obj._rows["state_op"].text
     assert "blk.7.ffn_gate.weight" in hud_obj._rows["state_tensor"].text

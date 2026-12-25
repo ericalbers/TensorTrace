@@ -44,6 +44,7 @@ class TokenStrip:
     def set_tokens(self, tokens: list[tuple[int, str]]) -> None:
         for chip in self._chips:
             self._layout.removeWidget(chip)
+            chip.hide()          # until Qt gets round to deleting it
             chip.deleteLater()
         self._chips.clear()
         self._generated.clear()

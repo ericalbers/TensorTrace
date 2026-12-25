@@ -1446,10 +1446,19 @@ class TensorTraceShell(QObject):
         if self.shown is None or not self.shown.top:
             self._status("run at least one token to its prediction first")
             return
-        position = self.last_point.token_pos
-        if not self.shown.complete(position):
-            position -= 1
+        position = self._predicted_from()
+        if position < 0:
+            self._status("go to the end of a token first: nothing is predicted yet")
+            return
         self._request_traces([position])
+
+    def _predicted_from(self) -> int:
+        """The token whose prediction is on screen: the shown one once it is finished,
+        and until then the one before it."""
+        position = self.last_point.token_pos
+        if not self.shown.complete(position) or self._cursor < self.shown.end_of(position):
+            position -= 1
+        return position
 
     def _trace_all(self) -> None:
         if self.shown is None or not self.shown.top:
@@ -1488,11 +1497,7 @@ class TensorTraceShell(QObject):
         """Show the shown token's chain in the panel and in the scene."""
         found = None
         if self.shown is not None and self._last_event is not None:
-            position = self.last_point.token_pos
-            if not self.shown.complete(position) or (
-                    self._cursor < self.shown.end_of(position)):
-                position -= 1   # still computing: what led to this token
-            found = self.shown.explanations.get(position)
+            found = self.shown.explanations.get(self._predicted_from())
         self.chains.show_explanation(found, self.shown)
         self.graph.set_chain([] if found is None else [
             (_ROWS[part.kind], part.layer, part.index) if part.kind in _ROWS
@@ -1786,6 +1791,8 @@ class TensorTraceShell(QObject):
         kept = self.live.n_bytes < RUN_LIMIT and self.live.append(ev)
         if len(self.live.tokens) > generated and self.shown is self.live:
             self.tokens.append(*self.live.tokens[-1], generated=True)
+        if kept and ev.point.op in (OpType.EMBED_LOOKUP, OpType.LOGITS):
+            self.recordings.refresh(self.shown)   # its length and title grow
         if at_end:   # otherwise an earlier moment is on screen
             if kept:
                 self._cursor = len(self.live) - 1

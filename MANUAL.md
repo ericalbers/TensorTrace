@@ -898,6 +898,22 @@ grows (397 to 459 MB for Qwen3-0.6B-Q4_K_M).
 A direction found on a few prompts can affect other behavior too: test the edited model on
 prompts that you did not use. Mixture-of-experts models are not supported here yet.
 
+**The same from the command line.** Every step except the token map's picture is also a JSON
+command, for scripts and LLM agents (section 5.17 and [the agent guide](docs/AGENTS-GUIDE.md)):
+
+| In the tab | Command |
+|---|---|
+| Compare A and B, What writes it | `tensortrace contrast MODEL --a @keep.txt --b @remove.txt --chat --out dir.npz` |
+| Map the first pair | `tensortrace record` for each prompt, then `tensortrace compare A.ttrec B.ttrec` |
+| Remove direction | `tensortrace patch new MODEL fix.json`, then `tensortrace patch add fix.json --direction dir.npz --layer 20` |
+| Scale selected | `tensortrace patch add fix.json --scale L22.N245 L18.H12 --factor 0` |
+| Before / after | `tensortrace eval MODEL --tests tests.jsonl --patch fix.json --chat` |
+| try many layers and strengths | `tensortrace sweep` (not in the tab) |
+| Undo last | `tensortrace patch undo fix.json` |
+| Save edited model... | `tensortrace patch export fix.json edited.gguf` |
+
+Patches are files, while surgeries in the tab live in memory; the window cannot open patch files yet.
+
 From Python: `analysis.surgeon` (`study`, `find_writers`, `try_out`),
 `edits.remove_direction`, `edits.scale_parts`, `gguf.export.export_model`.
 

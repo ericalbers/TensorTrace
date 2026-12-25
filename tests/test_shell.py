@@ -433,6 +433,17 @@ assert not shell.graph.diff_mode and shell.renderer._flow_actor is not None
 # trace the prediction, visit an object of the chain
 shell._trace_prediction()
 wait(lambda: 2 in first.explanations, "no explanation")
+# Partway through a token, F4 traces the prediction that is on screen, and shows it.
+here = shell._cursor
+shell._seek_to(1, 0)
+assert shell._cursor < first.end_of(1) and 0 not in first.explanations
+shell._trace_prediction()
+wait(lambda: 0 in first.explanations, "no explanation midway")
+assert shell.chains.shown is first.explanations[0], shell.chains.title.text()
+shell._seek(here)
+# The recordings list follows a run's length, not only its start.
+assert f"{len(first.starts)} tokens" in shell.recordings.list.item(
+    shell.recordings.recordings.index(first)).text()
 assert shell.graph.chain and shell.renderer._chain_actors
 part = next(p for p in first.explanations[2].parts if p.kind == "ffn")
 shell._visit(2, "ffn", part.layer, part.index)
