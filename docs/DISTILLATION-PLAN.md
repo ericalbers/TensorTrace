@@ -1,6 +1,6 @@
 # Distillation plan: one model with the skills of two
 
-**Status:** proposal, nothing built yet. **Written:** 2026-12-24.
+**Status:** step 0 is done (2026-12-25) and passed; steps 1 to 6 are not started. **Written:** 2026-12-24.
 
 ## 1. Goal
 
@@ -45,9 +45,9 @@ It should: an RTX 5060 Laptop with 8 GB, 30 GB of memory and 366 GB of free disk
 - **Training** is the tight part. [One paper][consumer] measured 6.2 GB for LoRA on a 1.5B model on
   an 8 GB card. The student is slightly larger (1.66B), so step 0 measures it before
   anything else is built. If it does not fit: shorter texts, then 4-bit weights (QLoRA).
-- **Time** is unknown until step 0 measures tokens per second. Step 0 therefore ends with an
-  estimate for the full run. If that is more than a few nights, rent a 24 GB GPU for the training
-  step only; nothing else changes.
+- **Time:** step 0 measured under 90 minutes for one pass over 10,000 examples (details in
+  section 6). If the full run still needs more than a few nights, rent a 24 GB GPU for the
+  training step only; nothing else changes.
 
 ## 4. Project layout
 
@@ -105,6 +105,14 @@ Each step ends with a decision, so a dead end is found cheaply.
 convert and load the result in TensorTrace. Measure memory and speed.
 *Go on if* it stays under 7.5 GB and the time estimate is acceptable.
 
+> **Result: go on.** The heaviest setting (1,024 tokens, 4 examples at a time, LoRA rank 64) used
+> 6.2 GB at about 2,000 tokens per second. One pass over 10,000 examples would take about
+> 35 minutes at 400 tokens each, and under 90 minutes if every one were 1,024 tokens long. Writing
+> the teachers' answers comes on top and is not measured yet. The exported Q4_K_M file knew the
+> made-up facts it was trained on and passed `tensortrace parity`. The first export was broken
+> without any error message, because the tokenizer's file was missing; the project now checks
+> every export for that.
+
 **Step 1: where do we start?** Run the public tests on the student and the teacher.
 *Go on if* the teacher solves at least 15 points more HumanEval and MBPP tasks than the student.
 Otherwise there is nothing to gain; choose another student or teacher.
@@ -123,8 +131,9 @@ Q4_K_M file, which is the one people will use. Compare with the start model ques
 and report the uncertainty of every gain.
 
 **Step 6: publish**, if section 1 is met. That needs your decision and your Hugging Face account.
-Include a model card with the parents, data, licences, scores and known weaknesses. Fix the chat
-template on the way: EuroLLM's file leaves out the header of the answer, which other programs
+Include a model card with the parents, data, licences, scores and known weaknesses. Check the
+chat template: the GGUF copy of EuroLLM we used for the blend leaves out the header of the answer
+(the original model has it), which other programs
 may trip over.
 
 ## 7. What TensorTrace adds
