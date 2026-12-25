@@ -63,8 +63,12 @@ def _apply_op(values: np.ndarray, pos: int, record: EditRecord) -> np.ndarray:
     return values
 
 
-def bake_record(gguf: "GGUFFile", record: EditRecord) -> BakeResult:
-    """Re-quantize the block containing a single-element edit, in memory."""
+def bake_record(gguf: "GGUFFile", record: EditRecord,
+                current: bytes | None = None) -> BakeResult:
+    """Re-quantize the block containing a single-element edit, in memory.
+
+    ``current`` is the block with earlier edits baked in, if there are any.
+    """
     from gguf.quants import quantize
 
     from tensortrace.gguf import dequant
@@ -90,8 +94,9 @@ def bake_record(gguf: "GGUFFile", record: EditRecord) -> BakeResult:
     original_bytes = bytes(raw[block * ts:(block + 1) * ts])
 
     # decode the whole block, apply the edit, re-quantize
-    values = dequant.dequantize(np.ascontiguousarray(
-        raw[block * ts:(block + 1) * ts]), info.qtype).reshape(-1).astype(np.float32)
+    values = dequant.dequantize(
+        np.frombuffer(current or original_bytes, dtype=np.uint8),
+        info.qtype).reshape(-1).astype(np.float32)
     values = _apply_op(values, pos, record)
     try:
         baked = quantize(values.reshape(1, -1), info.qtype).astype(np.uint8).reshape(-1)

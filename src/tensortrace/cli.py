@@ -351,7 +351,7 @@ def _event_summary(ev) -> str:
 
 
 def cmd_step(args: argparse.Namespace) -> int:
-    from tensortrace.exec import CharTokenizer, ExecutionStepper, LlamaCppTokenizer
+    from tensortrace.exec import CharTokenizer, ExecutionStepper, LlamaCppTokenizer, WeightCache
     from tensortrace.exec.breakpoints import Breakpoint
     from tensortrace.util.finite import NonFiniteValuesError
 
@@ -376,7 +376,7 @@ def cmd_step(args: argparse.Namespace) -> int:
                                     token_pos=args.break_token,
                                     condition=args.break_condition)
 
-        stepper = ExecutionStepper(gguf, tokenizer)
+        stepper = ExecutionStepper(gguf, tokenizer, weights=WeightCache(gguf))
         try:
             for ev in stepper.run(args.prompt, max_new_tokens=args.max_new_tokens):
                 if args.json:
@@ -410,7 +410,7 @@ def cmd_parity(args: argparse.Namespace) -> int:
 
     from llama_cpp import Llama
 
-    from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer, OpType
+    from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer, OpType, WeightCache
 
     prompts = args.prompt or [
         "The meaning of life is",
@@ -447,7 +447,7 @@ def cmd_parity(args: argparse.Namespace) -> int:
             continue
 
         with GGUFFile(args.model) as gguf:
-            stepper = ExecutionStepper(gguf, tokenizer)
+            stepper = ExecutionStepper(gguf, tokenizer, weights=WeightCache(gguf))
             ours = [ev.values for ev in stepper.run(prompt)
                     if ev.point.op == OpType.LOGITS]
         ours = ours[: len(ids)]
@@ -488,6 +488,7 @@ def cmd_render(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     from tensortrace.exec import (
+        WeightCache,
         CharTokenizer, ExecutionStepper, FlowTracer, LlamaCppTokenizer, ModelDesc,
     )
     from tensortrace.scene import SceneGraph, SceneRenderer
@@ -513,7 +514,7 @@ def cmd_render(args: argparse.Namespace) -> int:
             window_size=(int(width), int(height)))
         if not args.no_hud:
             renderer.enable_hud(gguf)
-        stepper = ExecutionStepper(gguf, tokenizer)
+        stepper = ExecutionStepper(gguf, tokenizer, weights=WeightCache(gguf))
         tracer = FlowTracer(stepper)
 
         frame = 0
@@ -542,10 +543,11 @@ def cmd_ui(args: argparse.Namespace) -> int:
 
 
 def cmd_record(args: argparse.Namespace) -> int:
-    from tensortrace.exec import ExecutionStepper, Explainer, Recording, chain_text
+    from tensortrace.exec import ExecutionStepper, Explainer, Recording, WeightCache, chain_text
 
     with GGUFFile(args.model) as gguf:
-        stepper = ExecutionStepper(gguf, _make_tokenizer(gguf, args.model, args.tokenizer))
+        stepper = ExecutionStepper(gguf, _make_tokenizer(gguf, args.model, args.tokenizer),
+                                   weights=WeightCache(gguf))
         recording = Recording.of_run(stepper, args.prompt, args.max_new_tokens)
         if args.trace:
             explainer = Explainer(stepper)
@@ -606,7 +608,7 @@ def cmd_ablate(args: argparse.Namespace) -> int:
     from tensortrace.analysis import ablation_rule, probe
     from tensortrace.edits import PatchTable
     from tensortrace.edits.rules import RuleEngine
-    from tensortrace.exec import Branch, ExecutionStepper, run_branch
+    from tensortrace.exec import Branch, ExecutionStepper, WeightCache, run_branch
     from tensortrace.gguf import GGUFFile
     from tensortrace.scene import compute_diff
 
@@ -618,19 +620,20 @@ def cmd_ablate(args: argparse.Namespace) -> int:
         print(report.summarize(top=args.top))
 
         # run the prompt once to the checkpoint, then fork clean/ablated
-        stepper = ExecutionStepper(gguf, tokenizer)
+        stepper = ExecutionStepper(gguf, tokenizer, weights=WeightCache(gguf))
         events = list(stepper.run(args.prompt))
         checkpoint = stepper.snapshot(created_at=events[-1].point,
                                       note="pre-ablation")
 
         clean_events = run_branch(gguf, tokenizer, Branch("clean", checkpoint),
-                                  max_new_tokens=args.max_new_tokens)
+                                  max_new_tokens=args.max_new_tokens,
+                                  weights=stepper.weights)
         engine = RuleEngine([ablation_rule(report.directions,
                                            strength=args.strength)])
         ablated_events = run_branch(
             gguf, tokenizer,
             Branch("ablated", checkpoint, patch_table=PatchTable(), rules=engine),
-            max_new_tokens=args.max_new_tokens)
+            max_new_tokens=args.max_new_tokens, weights=stepper.weights)
 
         diff = compute_diff(clean_events, ablated_events, stepper.model,
                             decode=tokenizer.decode)
@@ -654,7 +657,7 @@ def cmd_fly(args: argparse.Namespace) -> int:
 def cmd_script(args: argparse.Namespace) -> int:
     """Apply an edit script (replay + diff) or export a sidecar patch."""
     from tensortrace.edits import PatchTable, export_patch, load_script
-    from tensortrace.exec import Branch, ExecutionStepper, run_branch
+    from tensortrace.exec import Branch, ExecutionStepper, WeightCache, run_branch
     from tensortrace.gguf import GGUFFile
     from tensortrace.scene import compute_diff
 
@@ -674,15 +677,16 @@ def cmd_script(args: argparse.Namespace) -> int:
         table = PatchTable()
         for record in records:
             table.put(record)
-        stepper = ExecutionStepper(gguf, tokenizer)
+        stepper = ExecutionStepper(gguf, tokenizer, weights=WeightCache(gguf))
+        table.bind(stepper.edit_targets)    # refuse a bad edit before running anything
         events = list(stepper.run(args.prompt))
         checkpoint = stepper.snapshot(created_at=events[-1].point,
                                       note="script apply")
         clean = run_branch(gguf, tokenizer, Branch("clean", checkpoint),
-                           max_new_tokens=args.max_new_tokens)
+                           max_new_tokens=args.max_new_tokens, weights=stepper.weights)
         edited = run_branch(gguf, tokenizer,
                             Branch("scripted", checkpoint, patch_table=table),
-                            max_new_tokens=args.max_new_tokens)
+                            max_new_tokens=args.max_new_tokens, weights=stepper.weights)
         diff = compute_diff(clean, edited, stepper.model,
                             decode=tokenizer.decode)
         print(diff.summarize())

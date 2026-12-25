@@ -46,7 +46,9 @@ not for generation throughput.
 
 - Linux (developed on Ubuntu; macOS should work, Windows untested)
 - Python **3.12+**
-- ~2 GB RAM for a 0.6B model (quantized weights are decoded on demand)
+- ~4 GB of free RAM for a 0.6B model at full speed. Decoded weights are kept between tokens, up
+  to 4 GB or a quarter of the free memory; with less, it works but each token takes longer.
+  The tabs that measure the model, and the agent tools, need 4 to 6 GB
 - Disk: the model file (~400 MB for Qwen3-0.6B Q4_K_M) plus dependencies
 - Internet access once, to download the model
 
@@ -773,11 +775,17 @@ selection** to build a chain tray; **Apply chain** dispatches it uniformly
 (weights → SESSION, activations → TOKEN; clicked objects are activations, so
 they last for the current token, or the first replayed one); **Replay & diff** snapshots the
 worker stepper, forks clean and edited branches, and shows the diff summary
-in the status bar plus the residual Δ heat in the viewport. The rule row
+in the status bar plus the residual Δ heat in the viewport. The window stays usable meanwhile,
+and the same button stops it. The rule row
 adds conditional tamp rules ("whenever `condition`, apply op/value") that
 the executor inserts into the patch table as events fire.
 
 ### 5.13 Export, safety, and bake-into-block (Part II §15-16)
+
+**Edits that could not work are refused** with a message that says why: a tensor or stream the
+model does not have, an index out of range or with the wrong number of dimensions, a slice with
+a step, a list of values that does not fit. This also applies to edit scripts; before, such an
+edit was accepted and did nothing.
 
 **Edit scripts** (`edits/script.py`, JSON or YAML) are declarative records
 of every edit — tensor, index, operation, value, scope, lifetime, label,

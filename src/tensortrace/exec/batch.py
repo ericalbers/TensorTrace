@@ -15,22 +15,11 @@ import numpy as np
 
 from . import ops
 from .stepper import ExecutionStepper
+from .weights import free_memory
 
 if TYPE_CHECKING:
     from tensortrace.edits import PatchTable
     from tensortrace.gguf import GGUFFile
-
-
-def _free_memory() -> int:
-    """Bytes that can be used without swapping; 0 where that is unknown."""
-    try:
-        with open("/proc/meminfo") as lines:
-            for line in lines:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    return 0
 
 
 class KeepingStepper(ExecutionStepper):
@@ -47,7 +36,7 @@ class KeepingStepper(ExecutionStepper):
         super().__init__(*args, **kwargs)
         self._base = base
         self._kept: dict[tuple[str, str], np.ndarray] = {}
-        self._room = _free_memory() // 3
+        self._room = free_memory() // 3
 
     def read(self, tensor: str, index=None) -> np.ndarray:
         key = (tensor, repr(index))

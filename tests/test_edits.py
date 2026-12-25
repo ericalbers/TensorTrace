@@ -65,14 +65,14 @@ def test_step_edit_covers_exactly_one_operation(model, request) -> None:
         points = [ev.point for ev in ExecutionStepper(gguf, CharTokenizer(VOCAB)).run("ab")]
         table = PatchTable()
         run = ExecutionStepper(gguf, CharTokenizer(VOCAB), patch_table=table).run("ab")
-        record = None
+        record, name = None, "token_embd.weight"
         for i, ev in enumerate(run):
             if record is not None:                 # the operation just run could see it
-                assert record in table.overlaps("t.weight", (i - 1,)), points[i - 1]
+                assert record in table.overlaps(name, divmod(i - 1, 32)), points[i - 1]
             if i >= 2:                             # and the one before that is gone
-                assert not table.covers("t.weight", (i - 2,)), points[i - 2]
+                assert not table.covers(name, divmod(i - 2, 32)), points[i - 2]
             assert list(table.active(ev.point)) == []
-            record = _rec(index=(i,), lifetime=Lifetime.STEP, point=ev.point)
+            record = _rec(name, divmod(i, 32), lifetime=Lifetime.STEP, point=ev.point)
             table.put(record)
 
 
@@ -156,12 +156,9 @@ def test_apply_read_slice_mapping_and_exactness() -> None:
     assert chunk[0, 0] == 4.0
 
 
-def test_apply_ignores_freeze() -> None:
-    values = np.ones((2, 2), dtype=np.float32)
-    table = PatchTable()
-    table.put(_rec(index=(1, 1), op=EditOp.FREEZE, value=9.0))
-    out = table.apply("t.weight", values, (slice(None), slice(None)))
-    assert np.all(out == 1.0)
+def test_freezing_a_weight_is_refused() -> None:
+    with pytest.raises(ValueError, match="use SET for a weight"):
+        PatchTable().put(_rec(index=(1, 1), op=EditOp.FREEZE, value=9.0))
 
 
 def test_apply_works_on_readonly_f32_view() -> None:

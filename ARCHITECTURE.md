@@ -83,6 +83,7 @@ tensortrace/
 │   ├── recipe.py           # patch files: a list of surgeries for one model
 │   ├── chain.py, rules.py  # uniform edits to a selection; conditional edits
 │   ├── bake.py             # re-quantize a block in memory
+│   ├── check.py            # refuse edits that could not take effect
 │   └── script.py, patch_export.py   # saving edits
 ├── scene/
 │   ├── scene_graph.py      # positions, colors, arcs; no graphics
@@ -135,6 +136,9 @@ breaks saved files.
 
 - `apply(tensor, values, index)` is called for weights that were just decoded. It returns the
   values to use.
+- `put(record)` raises `ValueError` for an edit that could not take effect: an unknown tensor or
+  stream, an index outside it, a value of the wrong shape. The stepper tells the table what the
+  model has (`bind`), so names and sizes are checked from then on, and once for earlier edits.
 - `apply_write(tensor, values, layer)` is called for activations.
 - `mask_attention(layer, scores)` hides tokens from heads, before the softmax.
 - A record replaces an earlier one with the same tensor and index. Records that merely overlap
@@ -146,12 +150,14 @@ breaks saved files.
   worker reads it.
 
 **Contract.** An edit is exact: setting a Q4_K weight to 0.0 gives 0.0, not the nearest value
-the format can store. The exception is a *baked* edit, which re-quantizes the block on purpose.
+the format can store. The exception is a *baked* edit, which re-quantizes the block on purpose; the block then
+replaces the edit. Edits baked into the same block are baked together.
 
 ### A.4 Execution Stepper
 
 ```python
-stepper = ExecutionStepper(gguf, tokenizer, patch_table=None, rule_engine=None, ...)
+stepper = ExecutionStepper(gguf, tokenizer, patch_table=None, rule_engine=None,
+                           weights=None, ...)
 
 stepper.run(prompt, max_new_tokens=0)    # iterate over all events, or:
 stepper.start(prompt, max_new_tokens=0)
@@ -167,6 +173,8 @@ stepper.read(tensor, index)              # weights, with edits applied
 **Contract.**
 
 - Every weight an operation uses comes from `read()`: decode first, then edits.
+- With `weights=WeightCache(gguf)`, decoded weights are kept for the next token, before edits and
+  read-only. The window and the stepping commands do this. Steppers can share one cache.
 - Every activation that can be edited goes through `write()`, or `_attend()` for attention.
 - Before an event is handed out, its values are checked. NaN or infinity raises
   `NonFiniteValuesError`.
@@ -185,4 +193,5 @@ advances the stepper. The window sends it commands and receives results through 
 every advancing command ends with one `idle` signal. Stop and pause requests are
 `threading.Event`s, because the worker reads no signals while it computes.
 
-One exception: *Replay & diff* runs its two branches on the window's thread and blocks it.
+Long work, such as *Replay & diff* or the measurements of a tab, runs on the worker as a job
+(`run_job`), one at a time.

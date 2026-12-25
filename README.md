@@ -68,8 +68,8 @@ It is **intentionally slow**. It is built for *seeing*, not for generating text 
 meant for researchers, teachers and engineers who want to understand what a model does with a
 token.
 
-It reads GGUF files directly and decodes only the weights each step needs, so memory use stays
-low.
+It reads GGUF files directly and decodes only the weights each step needs. It keeps what it
+decoded for the next token if there is memory to spare.
 
 ---
 
@@ -200,10 +200,12 @@ are not supported.
 
 ## 6. Performance Characteristics
 
-On Qwen3-0.6B a token is 367 operations and takes one to a few seconds without the window.
+On Qwen3-0.6B a token is 367 operations and takes about a second at first, and
+a fraction of that once the weights are decoded.
 Larger models take proportionally longer.
 
-- **Weights are decoded for every use**, which keeps memory low and costs time.
+- **Decoded weights are kept** between tokens, up to 4 GB or a quarter of the free memory. What
+  does not fit is decoded for every use, which is much slower.
 - **The model runs on its own thread**, so the window stays responsive. Long runs redraw in
   batches; when playing, each step waits until the previous one is drawn.
 - Setting `OPENBLAS_NUM_THREADS=4` can help on machines with many cores.

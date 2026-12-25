@@ -21,6 +21,7 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import NDArray
 
+from .check import region_shape
 from .records import EditOp, EditRecord
 
 IndexEntry = int | slice
@@ -71,6 +72,21 @@ def overlap_region(
     return tuple(write)
 
 
+def _operand(record: EditRecord, view: np.ndarray, write: tuple[slice, ...],
+             read: tuple[slice, ...]) -> np.ndarray:
+    """The record's value for ``view``: a number, or the part of its list of
+    values that this read reaches (weights are read a block of rows at a time)."""
+    values = np.asarray(record.value, dtype=np.float32)
+    if values.ndim == 0 or values.shape == view.shape:
+        return values
+    part = []
+    for entry, w, r, size in zip(record.index, write, read, view.shape):
+        first = entry if isinstance(entry, int) else entry.start or 0
+        start = (r.start or 0) + (w.start or 0) - first
+        part.append(slice(start, start + size))
+    return values.reshape(region_shape(record))[tuple(part)]
+
+
 def apply_record(
     record: EditRecord,
     values: NDArray[np.float32],
@@ -90,19 +106,14 @@ def apply_record(
 
     view = values[write_region]
     if record.op == EditOp.SET:
-        operand = np.asarray(record.value, dtype=np.float32)
-        if operand.ndim == 0:
-            view[...] = operand
-        else:
-            view[...] = operand.reshape(view.shape)
+        view[...] = _operand(record, view, write_region, read_slices)
     elif record.op == EditOp.ZERO:
         view[...] = np.float32(0.0)
     elif record.op == EditOp.SCALE:
         view *= np.float32(record.value[0] if isinstance(record.value, tuple)
                            else record.value)
     elif record.op == EditOp.ADD:
-        delta = np.asarray(record.value, dtype=np.float32)
-        view += delta.reshape(view.shape) if delta.ndim else delta
+        view += _operand(record, view, write_region, read_slices)
     elif record.op == EditOp.CLAMP:
         lo, hi = record.value
         np.clip(view, lo, hi, out=view)

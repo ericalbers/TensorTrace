@@ -19,6 +19,7 @@ Execution model (Llama/Qwen2-family, dense or MoE-aggregate):
 
 from __future__ import annotations
 
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Iterator
 
 import numpy as np
@@ -33,6 +34,7 @@ from .tokenizer import Tokenizer
 
 if TYPE_CHECKING:
     from .breakpoints import Breakpoint, BreakpointManager
+    from .weights import WeightCache
 
 Float32Array = NDArray[np.float32]
 
@@ -68,10 +70,12 @@ class ExecutionStepper:
         rule_engine: Any | None = None,
         finite_check: bool = True,
         divergence_threshold: float | None = None,
+        weights: "WeightCache | None" = None,
     ) -> None:
         self.gguf = gguf
         self.tokenizer = tokenizer
         self.patch_table = patch_table
+        self.weights = weights      # keeps decoded weights; None decodes every time
         self.rule_engine = rule_engine
         self.finite_check = finite_check
         self.divergence_threshold = divergence_threshold
@@ -82,6 +86,8 @@ class ExecutionStepper:
             raise ValueError(
                 f"cannot execute {self.model.architecture}: its shared expert is not "
                 "implemented, and the results would be wrong without it")
+        if patch_table is not None:
+            patch_table.bind(self.edit_targets)
         self.chunk_size = chunk_size
         self.logits_chunk = logits_chunk
         # Preallocating the full context length can be gigabytes (e.g. Qwen3's
@@ -110,6 +116,22 @@ class ExecutionStepper:
         self.token_ids: list[int] = []
         # Per-op context for step_into: tensor name + input vector + output rows.
         self._proj_ctx: dict[OpType, tuple[str, Float32Array, int]] = {}
+
+    @cached_property
+    def edit_targets(self) -> dict[str, tuple[int, ...]]:
+        """Everything an edit can name, with its shape: the weights, and the
+        streams that :meth:`write` and :meth:`_attend` handle."""
+        model, infos = self.model, self.gguf.tensor_infos
+        found = {name: tuple(info.shape) for name, info in infos.items()}
+        found["residual"] = (model.hidden_dim,)
+        for lr in model.layers:
+            act = f"act.blk.{lr.index}"
+            found[f"{act}.residual"] = (model.hidden_dim,)
+            found[f"{act}.head"] = (model.n_heads, model.head_dim)
+            found[f"{act}.attention"] = (model.n_heads, model.context_length)
+            if not lr.is_moe:
+                found[f"{act}.ffn"] = (infos[lr.ffn_down].shape[1],)
+        return found
 
     # ------------------------------------------------------------------ state
 
@@ -215,7 +237,10 @@ class ExecutionStepper:
         Baked blocks (Part II §10.1) substitute their re-quantized bytes
         before dequantization — the file itself is never modified.
         """
-        values = self.gguf.tensor(tensor).dequantize(index)
+        if self.weights is not None:
+            values = self.weights.read(tensor, index)
+        else:
+            values = self.gguf.tensor(tensor).dequantize(index)
         if self.patch_table is not None:
             baked = self.patch_table.baked_bytes(tensor)
             if baked:
@@ -572,12 +597,14 @@ class ExecutionStepper:
         out = np.zeros(self.model.hidden_dim, dtype=np.float32)
         gates: list[Float32Array] = []
         ups: list[Float32Array] = []
+        neurons: list[Float32Array] = []
         for e, w in zip(top_k, weights):
             g = self._expert_matvec(lr, "gate", int(e), h)
             gates.append(g)
             u = self._expert_matvec(lr, "up", int(e), h)
             ups.append(u)
             a = (ops.silu(g) * u).astype(np.float32)
+            neurons.append(a)
             d = self._expert_matvec(lr, "down", int(e), a)
             out = (out + float(w) * d).astype(np.float32)
 
@@ -586,8 +613,7 @@ class ExecutionStepper:
         yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                         self._expert_name(lr, "up", 0), values=np.concatenate(ups))
         yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
-                        self._expert_name(lr, "gate", 0), values=np.concatenate(
-                            [(ops.silu(g) * u).astype(np.float32) for g, u in zip(gates, ups)]))
+                        self._expert_name(lr, "gate", 0), values=np.concatenate(neurons))
         yield StepEvent(ExecPoint(lr.index, OpType.FFN_DOWN, token_idx),
                         self._expert_name(lr, "down", 0), values=out.copy())
         return out

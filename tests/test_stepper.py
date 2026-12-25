@@ -156,6 +156,8 @@ def test_step_over_into_out(llama_model_path: Path) -> None:
 
 def test_patch_table_hook_overrides_embedding(llama_model_path: Path) -> None:
     class FakePatch:
+        def bind(self, shapes): pass
+
         def __init__(self) -> None:
             self.calls = 0
 

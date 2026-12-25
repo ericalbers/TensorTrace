@@ -94,10 +94,12 @@ inside the function, to avoid a circular import.
 | the model's math | `exec/stepper.py` (order of operations), `exec/ops.py` (the formulas) |
 | how tensor names become roles | `exec/model.py` |
 | how quantized blocks are decoded | `gguf/dequant.py`, `gguf/tensors.py` |
+| keeping decoded weights between tokens | `exec/weights.py` |
 | recordings and the `.ttrec` format | `exec/recording.py` |
 | why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
 | fast runs of many prompts | `exec/batch.py` |
 | what an edit does | `edits/patch_table.py`, `edits/surgery.py` |
+| which edits are refused, and why | `edits/check.py`; the names and sizes are `ExecutionStepper.edit_targets` |
 | where spheres and arcs go | `scene/scene_graph.py`; drawing them is `scene/render.py` |
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
 | the window, buttons and threads | `ui/shell.py` |
@@ -174,7 +176,7 @@ Things that surprise people:
 flowchart TB
     subgraph read["Weights: ExecutionStepper.read(tensor, index)"]
         direction TB
-        file[("GGUF file<br/>read-only")] --> deq["Tensor.dequantize(index)<br/>only the blocks needed"]
+        file[("GGUF file<br/>read-only")] --> deq["Tensor.dequantize(index), or<br/>kept by a WeightCache"]
         baked["baked blocks<br/>replace their bytes"] -.-> deq
         deq --> surgery["surgeries, in order<br/>LowRank, ScaleColumns"]
         surgery --> records["EditRecords on this tensor<br/>SET ZERO SCALE ADD CLAMP"]
@@ -819,8 +821,6 @@ ruff check .
 
 ## 11. Known gaps
 
-- **Replay & diff blocks the window.** It runs two branches on the main thread
-  (`_on_checkpoint` in `ui/shell.py`).
 - **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the
   Layers & heads tab too, the Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
 - **Parts of the original design were never built.** The table at the top of

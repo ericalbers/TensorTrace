@@ -14,23 +14,22 @@ table is shared between the UI thread (ledger) and the executor thread.
 
 from __future__ import annotations
 
-import re
 import threading
-from typing import TYPE_CHECKING, Iterator
+from dataclasses import replace
+from typing import TYPE_CHECKING, Iterator, Mapping
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .apply import apply_many, apply_record
+from .bake import bake_record
+from .check import check_record
 from .lifetime import should_expire
 from .records import EditOp, EditRecord, Lifetime
 from .surgery import Surgery
 
 if TYPE_CHECKING:
     from tensortrace.exec.events import ExecPoint
-
-#: The stream MASK edits act on: (head, position) of one layer.
-_ATTENTION = re.compile(r"act\.blk\.(\d+)\.attention$")
 
 IndexEntry = int | slice
 Index = tuple[IndexEntry, ...]
@@ -60,9 +59,25 @@ class PatchTable:
         self._slices: dict[str, list[EditRecord]] = {}
         self._order: list[EditRecord] = []  # insertion order for apply_many
         self._baked: dict[tuple[str, int], bytes] = {}  # bake-into-block bytes
+        self._bake_source = None    # the model file that they were made from
+        self._shapes: Mapping[str, tuple[int, ...]] | None = None
         self._surgeries: tuple[Surgery, ...] = ()   # in the order they were made
         self._passed: set["ExecPoint"] = set()      # events of the current token so far
         self._lock = threading.RLock()
+
+    # ---------------------------------------------------------- checking
+
+    def bind(self, shapes: Mapping[str, tuple[int, ...]]) -> None:
+        """Learn what the model has, and refuse edits of anything else from now
+        on. Raises ``ValueError`` if an edit already here does not fit it."""
+        with self._lock:
+            for record in self._order:
+                check_record(record, shapes)
+            self._shapes = shapes
+
+    def check(self, record: EditRecord) -> None:
+        """Raise ``ValueError`` if :meth:`put` would refuse this edit."""
+        check_record(record, self._shapes)
 
     # ----------------------------------------------------------- surgery
 
@@ -92,6 +107,7 @@ class PatchTable:
         """A table with the same surgeries and no other edits."""
         clone = PatchTable()
         clone._surgeries = self._surgeries
+        clone._shapes = self._shapes
         return clone
 
     # ------------------------------------------------------------ baking
@@ -101,20 +117,17 @@ class PatchTable:
 
         Returns the :class:`~tensortrace.edits.bake.BakeResult`; on success
         the table's record is replaced with one carrying ``baked_block`` and
-        the baked bytes substitute the block at read time.
+        the baked bytes substitute the block at read time, instead of the edit.
         """
-        from dataclasses import replace
-
-        from .bake import bake_record
-
         result = bake_record(gguf, record)
         if not result.supported:
             return result
         with self._lock:
+            self._bake_source = gguf
             self.put(replace(record, baked_block=result.block,
                              original_block=result.original_bytes))
-            self._baked[(record.tensor, result.block)] = result.baked_bytes
-        return result
+            baked = self._baked[(record.tensor, result.block)]
+        return replace(result, baked_bytes=baked)   # with earlier bakes of the block
 
     def baked_bytes(self, tensor: str) -> dict[int, bytes]:
         with self._lock:
@@ -125,9 +138,20 @@ class PatchTable:
         with self._lock:
             return any(name == tensor for name, _ in self._baked)
 
-    def _drop_baked(self, record: EditRecord) -> None:
-        if record.baked_block is not None:
-            self._baked.pop((record.tensor, record.baked_block), None)
+    def _rebake(self, record: EditRecord) -> None:
+        """Work out the block of an edit that came or went, from all edits baked
+        into it. Several can share one."""
+        if record.baked_block is None or self._bake_source is None:
+            return
+        key = (record.tensor, record.baked_block)
+        self._baked.pop(key, None)
+        for other in self._order:
+            if (other.tensor, other.baked_block) == key:
+                self._baked[key] = bake_record(
+                    self._bake_source, other, self._baked.get(key)).baked_bytes
+
+    def _is_baked(self, record: EditRecord) -> bool:
+        return (record.tensor, record.baked_block) in self._baked
 
     # ------------------------------------------------------------ mutation
 
@@ -136,18 +160,16 @@ class PatchTable:
 
         Replacing an edit with the same footprint drops the OLD record from
         the apply order too — otherwise both would apply (a SCALE 2 followed
-        by a SCALE 3 on the same slice would compound into 6x). A MASK
-        anywhere but on attention would do nothing, so it is refused.
+        by a SCALE 3 on the same slice would compound into 6x). An edit that
+        could not take effect raises ``ValueError`` (:mod:`.check`).
         """
-        masks = record.op == EditOp.MASK
-        if masks != bool(_ATTENTION.match(record.tensor)):
-            raise ValueError(
-                f"cannot {record.op.name} {record.tensor}: MASK works on "
-                "act.blk.N.attention[head, position], and nothing else does")
+        self.check(record)
         with self._lock:
+            replaced = []
             if _is_exact(record.index):
                 key = (record.tensor, record.index)
                 if key in self._exact:
+                    replaced = [self._exact[key]]
                     self._order.remove(self._exact[key])
                 self._exact[key] = record
             else:
@@ -158,6 +180,8 @@ class PatchTable:
                     bucket.remove(old)
                 bucket.append(record)
             self._order.append(record)
+            for changed in (*replaced, record):
+                self._rebake(changed)
 
     def remove(self, tensor: str, index: Index) -> EditRecord | None:
         """Remove the most specific record at the address; return it for undo."""
@@ -170,7 +194,7 @@ class PatchTable:
             else:
                 self._slices.get(record.tensor, []).remove(record)
             self._order.remove(record)
-            self._drop_baked(record)
+            self._rebake(record)
             return record
 
     def revert_all(self) -> None:
@@ -189,10 +213,9 @@ class PatchTable:
         with ``replay_from`` they count as made there, rather than expiring
         because the replay starts after the token they were made on.
         """
-        from dataclasses import replace
-
         clone = self.surgeries_only()
         with self._lock:
+            clone._bake_source = self._bake_source
             for record in self._order:
                 if replay_from is not None and record.lifetime == Lifetime.TOKEN:
                     record = replace(record, created_at=replay_from)
@@ -216,7 +239,7 @@ class PatchTable:
                     if record in bucket:
                         bucket.remove(record)
                 self._order.remove(record)
-                self._drop_baked(record)
+                self._rebake(record)
 
     # ------------------------------------------------------------ queries
 
@@ -275,7 +298,7 @@ class PatchTable:
                     or self.has_baked(tensor))
 
     def is_clean(self) -> bool:
-        return len(self._order) == 0 and not self._surgeries
+        return not (self._order or self._surgeries or self._baked)
 
     def __len__(self) -> int:
         return len(self._order)
@@ -309,7 +332,7 @@ class PatchTable:
                 if isinstance(s, slice) else s
                 for i, s in enumerate(index)
             )
-            records = self.overlaps(tensor, index)
+            records = [r for r in self.overlaps(tensor, index) if not self._is_baked(r)]
             surgeries = self._surgeries
         ranges = None
         for surgery in surgeries:
@@ -337,32 +360,6 @@ class PatchTable:
                          for e in record.index)] = -np.inf
         return scores
 
-    def apply_freeze(self, tensor: str, values: NDArray[np.float32]) -> NDArray[np.float32]:
-        """Write-path application for FREEZE records on 1-D activation streams.
-
-        A frozen channel keeps its pinned value instead of the newly computed
-        one. Used by the executor's write choke point.
-        """
-        with self._lock:
-            records = [r for r in self._order
-                       if r.tensor == tensor and r.op.name == "FREEZE"]
-        if not records:
-            return values
-        result = values
-        if not result.flags.writeable:
-            result = result.copy()
-        for record in records:
-            self._freeze_one(record, result)
-        return result
-
-    @staticmethod
-    def _freeze_one(record: EditRecord, values: NDArray[np.float32]) -> None:
-        for entry in record.index:
-            if isinstance(entry, int) and 0 <= entry < values.shape[0]:
-                values[entry] = np.float32(record.value[0]
-                                           if isinstance(record.value, tuple)
-                                           else record.value)
-
     def apply_write(self, tensor: str, values: NDArray[np.float32],
                     layer: int | None = None) -> NDArray[np.float32]:
         """Full write-path application (phase 9).
@@ -375,8 +372,6 @@ class PatchTable:
         from the stream being written (and the writing layer). MASK records
         never name such a stream; see :meth:`mask_attention`.
         """
-        from dataclasses import replace
-
         with self._lock:
             records = [r for r in self._order if r.tensor == tensor]
         if not records:
@@ -384,16 +379,14 @@ class PatchTable:
         out = values
         for record in records:
             if record.op == EditOp.FREEZE:
-                if not out.flags.writeable:
-                    out = out.copy()
-                self._freeze_one(record, out)
-            else:
-                if record.dynamic is not None:
-                    computed = record.dynamic(out, layer)
-                    if computed is None:
-                        continue
-                    record = replace(record, value=computed, dynamic=None)
-                out = apply_record(record, out, tuple(slice(0, n) for n in out.shape))
+                pinned = record.value[0] if isinstance(record.value, tuple) else record.value
+                record = replace(record, op=EditOp.SET, value=pinned)
+            elif record.dynamic is not None:
+                computed = record.dynamic(out, layer)
+                if computed is None:
+                    continue
+                record = replace(record, value=computed, dynamic=None)
+            out = apply_record(record, out, tuple(slice(0, n) for n in out.shape))
         return out
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 
 import numpy as np
 
@@ -33,6 +34,7 @@ from tensortrace.exec import (
     LlamaCppTokenizer,
     PassRecorder,
     Recording,
+    WeightCache,
     chain_text,
     explanation_log,
     model_info,
@@ -43,6 +45,7 @@ from tensortrace.edits import (
     ChainLink,
     EditLedger,
     EditOp,
+    EditRecord,
     Lifetime,
     PatchTable,
     RuleEngine,
@@ -108,7 +111,8 @@ class ExecutionController(QObject):
                  rule_engine=None) -> None:
         super().__init__()
         self.stepper = ExecutionStepper(gguf, tokenizer, patch_table=patch_table,
-                                        rule_engine=rule_engine)
+                                        rule_engine=rule_engine,
+                                        weights=WeightCache(gguf))
         self.tracer = FlowTracer(self.stepper)
         self.trace_flow = True      # attach flow edges to events
         self.breakpoints = BreakpointManager()
@@ -246,6 +250,7 @@ _ROWS = {"residual": RowKind.RESIDUAL, "ffn": RowKind.FFN, "head": RowKind.HEAD}
 
 _PLAY_TEXT = "▶ Play (F6)"
 _PAUSE_TEXT = "❚❚ Pause (F6)"
+_BRANCH_TEXT = "Replay && diff"
 
 
 class TensorTraceShell(QObject):
@@ -427,9 +432,10 @@ class TensorTraceShell(QObject):
         clear_chain_button = QPushButton("Clear")
         clear_chain_button.clicked.connect(self._clear_chain)
         chain_row.addWidget(clear_chain_button)
-        replay_button = QPushButton("Replay && diff")
-        replay_button.clicked.connect(self._replay_diff)
-        chain_row.addWidget(replay_button)
+        self.replay_diff_button = QPushButton(_BRANCH_TEXT)
+        self.replay_diff_button.clicked.connect(self._replay_diff)
+        self._comparing_branches = False
+        chain_row.addWidget(self.replay_diff_button)
         layout.addLayout(chain_row)
         self.chain_list = QListWidget()
         layout.addWidget(self.chain_list)
@@ -1529,7 +1535,11 @@ class TensorTraceShell(QObject):
     def _apply_edit(self, hit, op, value, lifetime) -> None:
         self._go_live()   # edits act on the run, not on its recording
         record = build_edit(hit, op, value, lifetime, self.last_point)
-        self.ledger.commit(record)
+        try:
+            self.ledger.commit(record)
+        except ValueError as exc:
+            self._status(str(exc))
+            return
         self._note_edit(record.label)
         self.intervention_log.record_edit(record)
         self._refresh_edits()
@@ -1605,6 +1615,12 @@ class TensorTraceShell(QObject):
     def _apply_chain(self) -> None:
         self._go_live()
         records = apply_chain(self.chain, self.last_point)
+        try:
+            for record in records:
+                self.patch_table.check(record)
+        except ValueError as exc:
+            self._status(f"chain not applied: {exc}")
+            return
         for record in records:
             self.ledger.commit(record)
             self._note_edit(record.label)
@@ -1627,16 +1643,28 @@ class TensorTraceShell(QObject):
         try:
             value = parse_edit_value(self.rule_value.text(), op)
         except ValueError:
-            value = 0.0
+            self._status("enter a value for the rule" + (
+                ": low,high" if op == EditOp.CLAMP else ""))
+            return
         rule = TampRule(
             condition=condition, tensor="residual", index=(slice(None),),
             op=op, value=value, lifetime=self.rule_lifetime.lifetime,
             label=f"rule: {condition}", max_fires=1 << 30)
+        try:
+            self.patch_table.check(EditRecord(
+                rule.tensor, rule.index, op, value, rule.scope, rule.lifetime, rule.label,
+                self.last_point))
+        except ValueError as exc:
+            self._status(str(exc))
+            return
         self.rule_engine.add(rule)
         self._note_edit(rule.label)
         self._status(f"rule added: {condition}")
 
     def _replay_diff(self) -> None:
+        if self._comparing_branches:
+            self.stop_job()
+            return
         if self._busy_with_job():
             return
         self._stop_play()
@@ -1644,22 +1672,32 @@ class TensorTraceShell(QObject):
         self._send("snapshot")
 
     def _on_checkpoint(self, checkpoint) -> None:
+        """Replay it with and without the edits, on the worker."""
         from tensortrace.exec import Branch, run_branch
         from tensortrace.scene import compute_diff
 
-        try:
-            self.rule_engine.reset()
-            clean = run_branch(self.gguf, self.tokenizer,
-                               Branch("clean", checkpoint), max_new_tokens=3)
-            edited = run_branch(
-                self.gguf, self.tokenizer,
-                Branch("edited", checkpoint,
-                       patch_table=self.patch_table.copy(replay_from=ExecPoint(
-                           -1, OpType.EMBED_LOOKUP, checkpoint.kv_len)),
-                       rules=self.rule_engine),
-                max_new_tokens=3)
-            diff = compute_diff(clean, edited, self.desc,
-                                decode=self.tokenizer.decode)
+        # as they are now: both may change while the job runs
+        table = self.patch_table.copy(replay_from=ExecPoint(
+            -1, OpType.EMBED_LOOKUP, checkpoint.kv_len))
+        rules = RuleEngine([replace(rule, _fires=0) for rule in self.rule_engine.rules])
+        weights = self.controller.stepper.weights
+
+        def work(progress, stop):
+            progress("without the edits")
+            clean = run_branch(self.gguf, self.tokenizer, Branch("clean", checkpoint),
+                               max_new_tokens=3, weights=weights, stop=stop)
+            progress("with the edits")
+            edited = run_branch(self.gguf, self.tokenizer,
+                                Branch("edited", checkpoint, patch_table=table, rules=rules),
+                                max_new_tokens=3, weights=weights, stop=stop)
+            return compute_diff(clean, edited, self.desc, decode=self.tokenizer.decode)
+
+        def done(diff, error: str) -> None:
+            self._comparing_branches = False
+            self.replay_diff_button.setText(_BRANCH_TEXT)
+            if diff is None:
+                self._status(f"Replay & diff: {error}")
+                return
             self.intervention_log.record_replay("edited", checkpoint.kv_len, 3)
             self.intervention_log.record_diff(
                 diff.summarize(),
@@ -1672,8 +1710,12 @@ class TensorTraceShell(QObject):
             if diff.clean_text or diff.edited_text:
                 self.position_label.setText(
                     f"clean {diff.clean_text!r}  ->  edited {diff.edited_text!r}")
-        except Exception as exc:
-            self._on_error(str(exc))
+
+        if self.run_job("replaying both branches", work, done):
+            self._comparing_branches = True
+            self.replay_diff_button.setText("Stop comparing")
+        else:
+            self._status("wait until the run pauses, then press Replay & diff")
 
     # ------------------------------------------------------------ events
 

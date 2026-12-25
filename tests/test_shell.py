@@ -684,6 +684,25 @@ click(panel.undo_button); assert len(shell.patch_table.surgeries) == 1
 click(panel.clear_button); assert shell.patch_table.is_clean()
 assert np.array_equal(run("abc").logits(2), first.logits(2))
 
+# replay & diff works on the worker; its button stops it meanwhile
+from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime
+shell._show_recording(first)
+def zero(stream): return EditRecord(stream, (0,), EditOp.SET, 50.0, EditScope.ACTIVATION,
+                                    Lifetime.SESSION, "x", shell.last_point)
+shell.ledger.commit(zero("residual"))
+click(shell.replay_diff_button)
+wait(lambda: shell.job_running, "the comparison to start")
+assert "Stop" in shell.replay_diff_button.text()
+job()
+assert "Replay" in shell.replay_diff_button.text() and shell.graph.diff_mode, shell._status_text()
+click(shell.replay_diff_button); wait(lambda: shell.job_running, "a second comparison")
+shell.controller.stop_job.set(); job()
+assert "Replay" in shell.replay_diff_button.text()
+shell._undo_edit()
+shell.rule_condition.setText("True"); shell.rule_op.setCurrentText("Scale")
+shell.rule_value.setText("abc"); shell._add_rule()      # was taken as 0
+assert not shell.rule_engine.rules and "enter a value" in shell._status_text()
+
 # a job can be stopped, and closing during one is safe
 panel.count.setValue(40)
 desk._job("sleeping", lambda progress, stop: [time.sleep(.01) for _ in iter(stop, True)],

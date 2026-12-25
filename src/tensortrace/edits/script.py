@@ -11,11 +11,11 @@ Format (a JSON object with one key, ``edits``)::
       "tensortrace": "0.2",
       "edits": [
         {
-          "tensor": "blk.7.ffn_gate.weight",
+          "tensor": "act.blk.7.ffn",
           "index": [1342],
           "op": "ZERO",
           "value": 0.0,
-          "scope": "WEIGHT",
+          "scope": "ACTIVATION",
           "lifetime": "SESSION",
           "label": "disable neuron 1342",
           "created_at": [3, "FFN_GATE", 7],

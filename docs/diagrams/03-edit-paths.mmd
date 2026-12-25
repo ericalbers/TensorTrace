@@ -2,7 +2,7 @@
 flowchart TB
     subgraph read["Weights: ExecutionStepper.read(tensor, index)"]
         direction TB
-        file[("GGUF file<br/>read-only")] --> deq["Tensor.dequantize(index)<br/>only the blocks needed"]
+        file[("GGUF file<br/>read-only")] --> deq["Tensor.dequantize(index), or<br/>kept by a WeightCache"]
         baked["baked blocks<br/>replace their bytes"] -.-> deq
         deq --> surgery["surgeries, in order<br/>LowRank, ScaleColumns"]
         surgery --> records["EditRecords on this tensor<br/>SET ZERO SCALE ADD CLAMP"]
