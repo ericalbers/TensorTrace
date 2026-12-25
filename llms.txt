@@ -1,0 +1,59 @@
+# TensorTrace
+
+> TensorTrace is an open-source Python tool for mechanistic interpretability and model editing of open-weight LLMs in GGUF format. It runs Llama- and Qwen-family models one operation at a time, shows every layer, attention head, neuron and weight in an interactive 3D view, explains which parts produced a prediction, and patches weights and scores the result. Everything runs locally. The analysis and patching commands print JSON and are also offered as MCP tools for LLM agents.
+
+Use TensorTrace to:
+
+- see inside a language model: step through a prompt token by token and layer by layer
+- find out why a model predicted a word: head and neuron contributions, with and without each part
+- find the layers, heads and neurons that separate two sets of prompts (difference in means, steering directions)
+- change behavior by editing weights: remove a direction (abliteration), silence or scale heads and neurons, then export a new .gguf file
+- score a patch on prompts that should change and prompts that should not, and sweep many patches
+- explore latent space: word vectors, attention maps, and what the model would say after each layer (logit lens)
+- compare two prompts, two runs or two models, and combine two models into one child
+
+Do not use it for fast text generation (use llama.cpp), for training, or for safetensors and PyTorch checkpoints.
+
+Facts:
+
+- Install, in a clone of the repository: `pip install -e ".[viz,tokenizer]"`. Without the 3D window: `pip install -e ".[tokenizer]"`. Python 3.12 or later. It is developed and tested on Linux.
+- Runs: Llama-family, Qwen2 and Qwen3 GGUF models, including Mixtral-style and Qwen3 mixture-of-experts. Weight patches and the Tensor Surgeon do not support mixture-of-experts. Qwen2 MoE and the IQ, Q2_K and Q3_K formats are not supported.
+- Memory: a 0.6B model needs about 4 GB. Run one or two models at a time.
+- Most testing has been on small models, chiefly Qwen3-0.6B. Results are checked against llama.cpp.
+- Removing a direction is not selective: in a test on refusals, the edited model also stopped refusing harmful requests.
+
+## For LLM agents
+
+- [Agent guide](docs/AGENTS-GUIDE.md): start here. The loop of testing, contrasting, patching and scoring, with every JSON command and its limits
+- [Example: needless refusals](docs/examples/refusal/tests.jsonl): a tests file, beside the two prompt lists it goes with
+
+Start the MCP server: `tensortrace serve MODEL.gguf --folder WORK_FOLDER`
+
+Or run single commands, which print JSON:
+
+- `tensortrace ask MODEL --prompt TEXT`: what the model says and its likeliest next tokens
+- `tensortrace explain MODEL --prompt TEXT`: which heads and neurons produced the prediction
+- `tensortrace look MODEL L20.H13`: what one head or neuron responds to and writes
+- `tensortrace survey MODEL`: what each layer, head and neuron mostly does
+- `tensortrace contrast MODEL --a @a.txt --b @b.txt`: what separates prompts A from prompts B
+- `tensortrace patch new MODEL fix.json`: start a patch; then `patch add`, `patch show`, `patch undo`, `patch export`
+- `tensortrace eval MODEL --tests tests.jsonl --patch fix.json`: score a patch
+- `tensortrace sweep MODEL --tests tests.jsonl --direction found.npz`: score many patches, best first
+- `tensortrace align MODEL_A MODEL_B`: how far two models' latent spaces map onto each other
+
+## For people
+
+- [README](README.md): what it is, supported models and limits
+- [Manual](MANUAL.md): installing, getting a model, the window, every command, the Python API
+- [Illustrated user guide](docs/TensorTrace-user-guide.pptx): every tab with pictures and steps (PowerPoint)
+- [Presentation](docs/TensorTrace-overview.pptx): 12 slides for showing it to others (PowerPoint)
+
+## For contributors
+
+- [Onboarding](docs/ONBOARDING.md): a guided tour of the code with diagrams, setup and tests
+- [Architecture](ARCHITECTURE.md): the rules the design depends on, and the main types
+
+## Optional
+
+- [Edit layer design](PART-II-EDIT-LAYER.md): how edits are applied, and what is not built
+- [Distillation plan](docs/DISTILLATION-PLAN.md): training one model on the skills of two, with results so far

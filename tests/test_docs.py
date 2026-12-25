@@ -12,7 +12,8 @@ from tensortrace.cli import build_parser
 ROOT = Path(__file__).parent.parent
 GUIDE = ROOT / "docs" / "ONBOARDING.md"
 DIAGRAMS = sorted((ROOT / "docs" / "diagrams").glob("*.mmd"))
-PAGES = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md"))]
+PAGES = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md")),
+         ROOT / "llms.txt"]
 COMMANDS = next(a for a in build_parser()._actions
                 if isinstance(a, argparse._SubParsersAction)).choices
 
@@ -75,6 +76,11 @@ def test_links_lead_somewhere(page):
         assert file.exists(), target
         if anchor:
             assert anchor in _anchors(file), target
+
+
+def test_llms_txt_names_real_commands():
+    named = set(re.findall(r"`tensortrace (\w+)", (ROOT / "llms.txt").read_text()))
+    assert len(named) > 8 and named <= set(COMMANDS)
 
 
 @pytest.mark.parametrize("command", COMMANDS)

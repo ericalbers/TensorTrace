@@ -5,7 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tensortrace"
 version = "0.2.0"
-description = "A deliberately slow, single-step neural activity visualizer for open-weight LLMs (GGUF)"
+description = "See inside, explain and edit open-weight LLMs (GGUF): 3D step-by-step visualizer, interpretability and weight patching, with JSON and MCP tools for agents"
+keywords = [
+    "llm", "interpretability", "mechanistic-interpretability", "gguf", "transformer",
+    "visualization", "attention", "activation-steering", "abliteration", "model-editing",
+    "logit-lens", "qwen", "llama", "mcp", "ai-agents",
+]
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

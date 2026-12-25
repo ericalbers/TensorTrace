@@ -5,9 +5,18 @@
 
 ![The 3-D view of Qwen3-0.6B](docs/screenshot.png)
 
-TensorTrace runs a language model one operation at a time and draws what happens as a 3-D
-scene you can fly through, click on and change. The picture above is a real forward pass of
+TensorTrace is an open-source tool for **LLM interpretability and model editing**. It runs a
+GGUF language model (Llama or Qwen family) one operation at a time and draws what happens as a
+3-D scene you can fly through, click on and change. The picture above is a real forward pass of
 Qwen3-0.6B.
+
+- **See inside a transformer:** attention heads, neurons, weights, latent space, logit lens.
+- **Find out why** it predicted a word, and which parts did it.
+- **Change its behavior:** remove a direction (abliteration), scale heads and neurons, score the
+  result, and export a new `.gguf` file.
+- **Compare** prompts, runs and models, and combine two models.
+- **Let an LLM agent do it:** JSON commands and an MCP server. Agents: start with
+  [llms.txt](llms.txt) and [the agent guide](docs/AGENTS-GUIDE.md).
 
 ```bash
 pip install -e ".[viz,tokenizer]"
