@@ -1,7 +1,7 @@
 # Distillation plan: one model with the skills of two
 
-**Status:** steps 0 and 1 are done (2026-12-25). Step 1 suggests a different student, see its
-result in section 6; that choice is open. Steps 2 to 6 are not started. **Written:** 2026-12-24.
+**Status:** steps 0 and 1 are done (2026-12-25). After step 1 the student
+was changed from EuroLLM-1.7B to Qwen3-1.7B. Step 2 is prepared and tried on a sample. **Written:** 2026-12-24.
 
 ## 1. Goal
 
@@ -15,8 +15,10 @@ copying either. This plan trains one model on the best answers of strong teacher
 
 **The project succeeds if** the new model, compared with the model it started from:
 
-- solves clearly more programming tasks (the 95% interval of the gain is above zero), and
-- loses no more than 1 point of translation quality (chrF++), in any tested direction.
+- solves clearly more programming tasks, and
+- translates clearly better (mean chrF++ of the tested directions).
+
+"Clearly" means that the 95% interval of the gain is above zero.
 
 Both are decided on public tests that are not used for training or for choosing between versions.
 
@@ -24,15 +26,13 @@ Both are decided on public tests that are not used for training or for choosing 
 
 | Question | Choice | Why |
 |---|---|---|
-| Which model learns (the *student*)? | EuroLLM-1.7B-Instruct | It already has the languages, the harder skill to add. Only code must be learned. |
-| Who teaches code? | Qwen2.5-Coder-7B-Instruct | The 0.5B coder from our trial passed 17 of 20 code questions and the student 18, so it has little to teach. |
-| Who protects the languages? | The student's own answers, from before training | Repeating them alongside the new material counters forgetting. |
+| Which model learns (the *student*)? | Qwen3-1.7B | It solves 64% of the public code tasks, EuroLLM 15%, and is only 5 points behind EuroLLM in translation (step 1). |
+| Who teaches code? | Qwen2.5-Coder-7B-Instruct | It solves 84% of the same tasks. |
+| Who teaches translation? | EuroLLM-1.7B-Instruct | The better translator of the two parents. |
+| Who protects everything else? | The student's own answers, from before training | Repeating them alongside the new material counters forgetting. |
 | How is it taught? | On the teachers' written answers | This works across different tokenizers and lets us throw out wrong answers first. |
 | What is trained? | A LoRA adapter, merged into the model at the end | Training all weights would not fit in 8 GB. |
 | All at once or in turn? | One mixed training set | In [one study][modular], learning languages and Python in turn caused much forgetting; balanced mixing reduced it. |
-
-The runner-up for the student is Qwen3-1.7B. Switch to it if step 1 shows that EuroLLM is too
-weak at code to be taught within reason.
 
 All three models named above are under the Apache 2.0 licence. Avoid Qwen2.5-Coder-**3B**,
 which has a different licence.
@@ -82,18 +82,23 @@ seeds and settings are saved with each result.
 | Purpose | Source | Licence |
 |---|---|---|
 | code prompts | [self-oss-instruct-sc2-exec-filter-50k](https://huggingface.co/datasets/bigcode/self-oss-instruct-sc2-exec-filter-50k) | ODC-By |
-| language prompts | [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset), European languages | Apache 2.0 |
+| sentences to translate | [Wikipedia](https://huggingface.co/datasets/wikimedia/wikipedia) in English, French, German, Spanish, Italian and Polish | CC-BY-SA 3.0 |
+| everyday questions | [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset), the same languages | Apache 2.0 |
 | **test:** code | [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval) and [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) | MIT, CC-BY 4.0 |
 | **test:** translation | [FLORES+](https://huggingface.co/datasets/openlanguagedata/flores_plus) | CC-BY-SA 4.0 |
 
-Only the *prompts* are used for training; our teachers write the answers. Popular sets such as
+Our teachers write the code answers. For translation, EuroLLM translates real sentences. Two thirds
+of the examples then teach the *human-written* side, with EuroLLM's version as the question, so the
+student can become better than its teacher. Popular sets such as
 Magicoder and Evol-Instruct are left out: answers from OpenAI models and a non-commercial licence
 would complicate publishing.
 
-- **Size:** start with 5,000 code and 5,000 language examples. Grow only if step 3 shows that
-  more data helps.
-- **Filter:** code answers must run and pass the tests that come with the prompt, or tests that
-  the teacher wrote. Drop answers that are cut off, in the wrong language, or repeated.
+- **Size:** start with 5,000 code examples, 5,000 translations (most of them out of English, the
+  student's weak side) and 1,000 of the student's own answers. Grow only if step 3 shows that more
+  data helps.
+- **Filter:** only coding prompts that come with their own test are used, and the answer must pass
+  it. A translation is translated back and dropped if too little of the original survives. Answers
+  that are cut off, in the wrong language, or repeated are dropped too.
 - **No leaks:** remove every training prompt that shares a run of 10 words with a test prompt.
 - **Validation:** 5% is held back from training, and used to choose between versions. The public
   tests are run only on the start model, the teachers and the final candidate.
@@ -118,7 +123,7 @@ convert and load the result in TensorTrace. Measure memory and speed.
 *Go on if* the teacher solves at least 15 points more HumanEval and MBPP tasks than the student.
 Otherwise there is nothing to gain; choose another student or teacher.
 
-> **Result: go on, but with Qwen3-1.7B as the student** (proposed, not decided).
+> **Result: go on, but with Qwen3-1.7B as the student** (accepted).
 >
 > | Model | Code tasks solved (of 421) | Translation (chrF++, mean of 10 directions) |
 > |---|---|---|
@@ -133,11 +138,16 @@ Otherwise there is nothing to gain; choose another student or teacher.
 > better code *and* clearly better translation than Qwen3-1.7B.
 >
 > The 20 code questions of our blend trial were too easy: EuroLLM passed 18 of them. They misled
-> section 2, where the 0.5B coder is said to have little to teach. It solves 210 of these 421 tasks.
+> the first version of this plan, which said the 0.5B coder had little to teach EuroLLM. It solves
+> 210 of these 421 tasks.
 > EuroLLM and the 7B coder ran as Q4_K_M files, Qwen3 as Q8_0, which favors Qwen3 slightly.
 
 **Step 2: data.** Write, filter and mix the examples. Read 50 of them by hand.
 *Go on if* at least half of the code answers pass and the samples read well.
+
+> **So far, on a sample:** 63 of 68 code answers passed their test, and 235 of 240 translations
+> (all French to English) survived the filter. The full run takes an estimated hour and a half with
+> the laptop plugged in; on battery the teacher wrote at half speed.
 
 **Step 3: a small run.** Train on a tenth, a third and all of the data.
 *Go on if* the validation score still rises with more data, and languages hold.
@@ -150,10 +160,7 @@ Q4_K_M file, which is the one people will use. Compare with the start model ques
 and report the uncertainty of every gain.
 
 **Step 6: publish**, if section 1 is met. That needs your decision and your Hugging Face account.
-Include a model card with the parents, data, licences, scores and known weaknesses. Check the
-chat template: the GGUF copy of EuroLLM we used for the blend leaves out the header of the answer
-(the original model has it), which other programs
-may trip over.
+Include a model card with the parents, data, licences, scores and known weaknesses.
 
 ## 7. What TensorTrace adds
 
