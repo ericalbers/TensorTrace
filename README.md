@@ -25,6 +25,7 @@ tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is"
 | [MANUAL.md](MANUAL.md) | installing and using TensorTrace: the window, every command, the Python API |
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | working on the code: a guided tour with diagrams. **New engineers start here** |
 | [docs/diagrams/](docs/diagrams/) | the same diagrams as Mermaid files |
+| [docs/DISTILLATION-PLAN.md](docs/DISTILLATION-PLAN.md) | a proposal: training one model on the skills of two (not built) |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | the rules the design depends on, and the main types |
 | [PART-II-EDIT-LAYER.md](PART-II-EDIT-LAYER.md) | the design of the edit layer, and which parts of it are built |
 | [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) | the original build plan, kept for history |

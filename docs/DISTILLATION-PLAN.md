@@ -1,0 +1,169 @@
+# Distillation plan: one model with the skills of two
+
+**Status:** proposal, nothing built yet. **Written:** 2026-12-24.
+
+## 1. Goal
+
+Make one ordinary `.gguf` model that is good at code *and* at European languages, that anyone
+can run in llama.cpp, Ollama or TensorTrace, and that may be published.
+
+A child made by `tensortrace merge` ([manual, section 5.19](../MANUAL.md#519-merging-two-models))
+cannot be that model. It needs both parents, about 12 GB of memory, and TensorTrace. In our trial
+it answered 38 of 40 questions, against 37 for its better parent, so its answers are not worth
+copying either. This plan trains one model on the best answers of strong teachers instead.
+
+**The project succeeds if** the new model, compared with the model it started from:
+
+- solves clearly more programming tasks (the 95% interval of the gain is above zero), and
+- loses no more than 1 point of translation quality (chrF++), in any tested direction.
+
+Both are decided on public tests that are not used for training or for choosing between versions.
+
+## 2. Decisions
+
+| Question | Choice | Why |
+|---|---|---|
+| Which model learns (the *student*)? | EuroLLM-1.7B-Instruct | It already has the languages, the harder skill to add. Only code must be learned. |
+| Who teaches code? | Qwen2.5-Coder-7B-Instruct | The 0.5B coder from our trial passed 17 of 20 code questions and the student 18, so it has little to teach. |
+| Who protects the languages? | The student's own answers, from before training | Repeating them alongside the new material counters forgetting. |
+| How is it taught? | On the teachers' written answers | This works across different tokenizers and lets us throw out wrong answers first. |
+| What is trained? | A LoRA adapter, merged into the model at the end | Training all weights would not fit in 8 GB. |
+| All at once or in turn? | One mixed training set | In [one study][modular], learning languages and Python in turn caused much forgetting; balanced mixing reduced it. |
+
+The runner-up for the student is Qwen3-1.7B. Switch to it if step 1 shows that EuroLLM is too
+weak at code to be taught within reason.
+
+All three models named above are under the Apache 2.0 licence. Avoid Qwen2.5-Coder-**3B**,
+which has a different licence.
+
+## 3. Will it run on this computer?
+
+It should: an RTX 5060 Laptop with 8 GB, 30 GB of memory and 366 GB of free disk.
+
+- **Teachers** run one at a time as Q4_K_M files: 4.7 GB for the 7B coder. They write their
+  answers to disk and are not loaded during training, so their size does not add to the student's.
+- **Training** is the tight part. [One paper][consumer] measured 6.2 GB for LoRA on a 1.5B model on
+  an 8 GB card. The student is slightly larger (1.66B), so step 0 measures it before
+  anything else is built. If it does not fit: shorter texts, then 4-bit weights (QLoRA).
+- **Time** is unknown until step 0 measures tokens per second. Step 0 therefore ends with an
+  estimate for the full run. If that is more than a few nights, rent a 24 GB GPU for the training
+  step only; nothing else changes.
+
+## 4. Project layout
+
+A separate repository, `tensortrace-distill`. TensorTrace itself stays free of PyTorch.
+
+```mermaid
+flowchart LR
+    P[prompts] --> T[teacher writes answers]
+    P --> O[student's own answers<br/>before training]
+    T --> F[run tests, drop failures]
+    F --> M[mixed training set]
+    O --> M
+    M --> L[LoRA training]
+    L --> G[merge, convert to GGUF]
+    G --> E[tests against the start model]
+    G --> D[TensorTrace: what changed inside?]
+```
+
+| Part | Tool |
+|---|---|
+| teachers' answers | llama.cpp built for CUDA (the installed `llama-cpp-python` uses the CPU only) |
+| training | PyTorch for CUDA, `transformers`, `peft`, and `SFTTrainer` from TRL 1.20 |
+| running generated code | `bubblewrap`, already installed: no network, no access to your files, limits on time and memory |
+| export | llama.cpp's `convert_hf_to_gguf.py`, then its quantizer |
+
+Every step reads files and writes files, so it can be repeated or resumed by itself. Versions,
+seeds and settings are saved with each result.
+
+## 5. Data
+
+| Purpose | Source | Licence |
+|---|---|---|
+| code prompts | [self-oss-instruct-sc2-exec-filter-50k](https://huggingface.co/datasets/bigcode/self-oss-instruct-sc2-exec-filter-50k) | ODC-By |
+| language prompts | [aya_dataset](https://huggingface.co/datasets/CohereLabs/aya_dataset), European languages | Apache 2.0 |
+| **test:** code | [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval) and [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) | MIT, CC-BY 4.0 |
+| **test:** translation | [FLORES+](https://huggingface.co/datasets/openlanguagedata/flores_plus) | CC-BY-SA 4.0 |
+
+Only the *prompts* are used for training; our teachers write the answers. Popular sets such as
+Magicoder and Evol-Instruct are left out: answers from OpenAI models and a non-commercial licence
+would complicate publishing.
+
+- **Size:** start with 5,000 code and 5,000 language examples. Grow only if step 3 shows that
+  more data helps.
+- **Filter:** code answers must run and pass the tests that come with the prompt, or tests that
+  the teacher wrote. Drop answers that are cut off, in the wrong language, or repeated.
+- **No leaks:** remove every training prompt that shares a run of 10 words with a test prompt.
+- **Validation:** 5% is held back from training, and used to choose between versions. The public
+  tests are run only on the start model, the teachers and the final candidate.
+
+## 6. Steps
+
+Each step ends with a decision, so a dead end is found cheaply.
+
+**Step 0: does it fit?** Set up the tools. Train on 100 made-up examples for 50 steps, then merge,
+convert and load the result in TensorTrace. Measure memory and speed.
+*Go on if* it stays under 7.5 GB and the time estimate is acceptable.
+
+**Step 1: where do we start?** Run the public tests on the student and the teacher.
+*Go on if* the teacher solves at least 15 points more HumanEval and MBPP tasks than the student.
+Otherwise there is nothing to gain; choose another student or teacher.
+
+**Step 2: data.** Write, filter and mix the examples. Read 50 of them by hand.
+*Go on if* at least half of the code answers pass and the samples read well.
+
+**Step 3: a small run.** Train on a tenth, a third and all of the data.
+*Go on if* the validation score still rises with more data, and languages hold.
+
+**Step 4: the full run.** Try a few settings, judged on validation only: LoRA rank 16 or 64,
+two learning rates, and 30, 50 or 70% code. Too much forgetting calls for more language examples.
+
+**Step 5: the verdict.** Run the public tests once on the chosen version, and again on its
+Q4_K_M file, which is the one people will use. Compare with the start model question by question,
+and report the uncertainty of every gain.
+
+**Step 6: publish**, if section 1 is met. That needs your decision and your Hugging Face account.
+Include a model card with the parents, data, licences, scores and known weaknesses. Fix the chat
+template on the way: EuroLLM's file leaves out the header of the answer, which other programs
+may trip over.
+
+## 7. What TensorTrace adds
+
+- `tensortrace parity` checks that the new file is computed correctly.
+- `tensortrace align` compares the student before and after, layer by layer.
+- `tensortrace survey` shows which heads and neurons took on the new skill.
+- `tensortrace eval` runs our 40 questions as a quick check between steps. They are too few, and
+  too well known to us, to count as a result.
+- `tensortrace patch` can correct single behaviors afterwards without new training.
+
+## 8. Risks
+
+| Risk | Sign | Answer |
+|---|---|---|
+| It forgets languages | translation drops in validation | more of its own answers in the mix, lower learning rate |
+| 1.7B is too small for both skills | code stops improving while languages drop | accept a smaller gain, or a larger student with 4-bit weights (the paper in section 3 just fitted 7B in 8 GB) |
+| It copies the teacher's mistakes | passes the easy filter, fails validation | stricter tests, several answers per prompt |
+| Scores look good because tests leaked | far better on public tests than in validation | the overlap check in section 5; report both |
+| Generated code does harm | | it only ever runs in the sandbox |
+
+## 9. Later, if the simple way works
+
+- **Learn from probabilities, not only from text.** The teacher's chances for every token carry more
+  than its final answer. TRL's [GOLD trainer][gold] does this across different tokenizers, but it
+  is marked experimental and needs teacher and student in memory together. That means a
+  small teacher or a rented GPU.
+- **More skills**, such as mathematics, with one more teacher and the same steps.
+- **Any two parents:** turn the project into one command that takes a student, teachers and
+  prompt files.
+
+## 10. Needed from you
+
+1. **The choice of skills.** This plan assumes code and European languages.
+2. **Access to EuroLLM.** Its original weights are only given out after you log in to Hugging Face
+   and agree to share your contact details on the [model page](https://huggingface.co/utter-project/EuroLLM-1.7B-Instruct).
+   FLORES+ asks for the same. Qwen3-1.7B needs no such step.
+3. **About 40 GB of disk** for models, tools and data (an estimate).
+
+[modular]: https://arxiv.org/abs/2407.19610
+[consumer]: https://arxiv.org/abs/2612.11733
+[gold]: https://huggingface.co/docs/trl/gold_trainer
