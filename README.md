@@ -175,6 +175,9 @@ what separates two sets of prompts, removes it from the weights, and can save th
 Scripts and LLM agents can study, patch and score a model with JSON commands or over MCP: see
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md).
 
+`tensortrace merge` makes a child of two models of any size and family, in which both predict
+together, and scores it next to both: see [section 5.19 of the manual](MANUAL.md#519-merging-two-models).
+
 Most of this also works without a window, through the [command line](MANUAL.md#5-command-reference)
 and the [Python API](MANUAL.md#8-python-api).
 

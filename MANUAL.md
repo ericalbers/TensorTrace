@@ -915,7 +915,7 @@ come from the same model. Section 5.10 has an example.
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
 `tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
-`tensortrace survey` and `tensortrace align` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
+`tensortrace survey`, `tensortrace align` and `tensortrace merge` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
 them together.
 
 | Command | Does |
@@ -929,6 +929,7 @@ them together.
 | `look MODEL L16.H14 L18.N2549` | what single heads and neurons respond to and write |
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
 | `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
+| `merge new A B --text FILE --out CHILD`, `ask`, `eval`, `show` | make a child of two models, try it and score it next to both; section 5.19 |
 | `log TESTS` | list the patches scored so far, or restore one |
 
 Prompts can be given as text or as `@file` with one prompt per line. `ask`, `contrast` and
@@ -942,6 +943,51 @@ These patches are not the sidecar files of section 5.13, and the window cannot o
 
 `ui` 5.10, `fly` 5.8, `probe` and `ablate` 5.12, `script` 5.13. Every command prints its
 options with `--help`, for example `tensortrace probe --help`.
+
+### 5.19 Merging two models
+
+`tensortrace merge` makes a child of two models that may differ in size, layers and tokens:
+
+```bash
+tensortrace merge new A.gguf B.gguf --text french.txt --text code.txt --out child.npz
+tensortrace merge ask child.npz --prompt "The capital of France is" --parents
+tensortrace merge eval child.npz --tests skills.jsonl --chat
+```
+
+Give one `--text` file for each skill that the child should have, 450 words or more. Two thirds
+of its passages set up the child, the rest compare it with both parents. The result is in *bits
+per word*, how surprised a model is by the text, so lower is better. `better_than_best_parent`
+is the child's lead over whichever parent is better on that text; negative means the child is
+worse.
+
+There are two methods:
+
+- **Blend** (the default): both parents read the text, each in its own tokens, and predict what
+  comes next. A small gate decides at every token how much each counts, from how well each has
+  predicted so far and how sure it is. One parent, the *writer*, supplies the tokens; without
+  `--writer` both ways round are tried.
+- **Stitch** (`--method stitch`): A's early layers read the text, a linear map translates their
+  result, and B's late layers finish. This is an experiment to find out how much meaning the map
+  carries. Compare `child` with `b_without_a`, the same stitch without A. Expect it to be worse
+  than both parents. `--join 20,17` sets the layers.
+
+With Qwen3-0.6B, SmolLM2-360M-Instruct and 30 passages for each text, the blend led the better
+parent by 0.6% on English, 0.5% on French and 3.3% on code. The best stitch tried was about 26% worse
+than the better parent.
+
+`merge eval` counts the tests that the child and both parents pass. `passed_by_a_or_b` is the
+most that picking the right parent every time could reach. A test needs `expect`, `avoid` or
+`next`; here `next` is what the answer must begin with.
+
+What to know before you use a child:
+
+- It is not a new set of weights. The child file is small and holds the gate or the map and
+  where its parents are. Both must stay where they are, or move together with it.
+- It runs only in TensorTrace and cannot be exported as a `.gguf` file. A blend needs the
+  memory and time of both parents.
+- To change a parent first, export a patched copy (`patch export`) and merge that.
+- Mixture-of-experts models cannot be merged yet.
+- The licences of both parents apply to what you do with the child.
 
 ---
 

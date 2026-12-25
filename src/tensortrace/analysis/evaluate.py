@@ -129,6 +129,13 @@ def _meets(test: Test, text: str, chance: float | None) -> str:
     return ""
 
 
+def meets_text(test: Test, text: str) -> str:
+    """The same from the text alone: ``next`` must be what it begins with."""
+    if test.next and not text.lstrip().startswith(test.next.strip()):
+        return f"does not begin with {test.next!r}"
+    return _meets(test, text, None)
+
+
 def run_tests(gguf: "GGUFFile", tokenizer, tests: list[Test], table, count: int, base=None):
     """Every test's continuation, next-token scores and chance of its ``next``."""
     runner = BatchRunner(gguf, tokenizer, patch_table=table, keep_weights=True, base=base)

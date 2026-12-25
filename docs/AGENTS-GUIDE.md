@@ -78,6 +78,17 @@ negative: L23.N2252 of Qwen3-0.6B is at -43 for *France* and near 0 for most wor
 mostly work through later ones, so there they often look like noise. Only sample words are tested: a
 neuron that prefers animals may respond to other things too.
 
+## Combining two models
+
+`tensortrace merge new A B --text skill1.txt --text skill2.txt --out child.npz` makes a child in
+which both models predict and a gate mixes them. Read `better_than_best_parent` for every text:
+below 0 the child is worse than simply using one parent. Then check answers with
+`merge eval child.npz --tests FILE`, which scores the child next to both parents, and
+`merge ask child.npz --prompt TEXT --parents`. `keep` tests need `expect`, `avoid` or `next` here.
+`--method stitch` joins A's early layers to B's late ones; it is an experiment and usually worse
+than both parents. A child runs only in TensorTrace. `merge` keeps two models in memory and is
+not offered over MCP. Section 5.19 of the manual has the details.
+
 ## Sweeps and the log
 
 `sweep` tries every combination of `--layer`, `--strength` and `--layers` (repeat `--layers` to

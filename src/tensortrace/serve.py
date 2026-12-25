@@ -51,6 +51,8 @@ class Server:
         parser = argparse.ArgumentParser()
         tools.add_parsers(parser.add_subparsers(dest="command"))
         for command, sub in _choices(parser).items():
+            if command == "merge":          # needs two models of its own
+                continue
             nested = _choices(sub)
             for action, inner in (nested or {"": sub}).items():
                 name = f"{command}_{action}" if action else command

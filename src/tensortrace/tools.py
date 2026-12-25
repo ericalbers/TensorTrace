@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,7 +19,7 @@ import numpy as np
 from tensortrace.gguf import GGUFFile
 
 COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "log", "explain", "survey",
-            "look", "align")
+            "look", "align", "merge")
 _LONG = 300                 # characters of a continuation that are shown
 
 
@@ -542,6 +543,172 @@ def align(session: Session, other: str, own: str = "", text: str = "", count: in
     return out
 
 
+@contextmanager
+def _parents(first, second, tokenizer: str, chat: bool = False):
+    """Two models as the parents of a child."""
+    from tensortrace.exec import ModelDesc
+    from tensortrace.exec.child import Parent
+
+    with Session(first, tokenizer) as a, Session(second, tokenizer) as b:
+        for session in (a, b):
+            if ModelDesc.from_gguf(session.gguf).is_moe:
+                raise ValueError(f"{session.gguf.name} is a mixture-of-experts model; "
+                                 "those cannot be merged yet")
+        yield [Parent(s.gguf, s.tokenizer(), s.tokenizer(True) if chat else None)
+               for s in (a, b)]
+
+
+def merge(first: str, second: str, texts: list[str], out: str, method: str = "blend",
+          writer: str = "auto", join: str = "", count: int = 45, force: bool = False,
+          tokenizer: str = "auto", say=lambda text: None) -> dict:
+    """Make a child of two models and compare it with both."""
+    from tensortrace.analysis.merge import make_blend, make_stitch
+    from tensortrace.exec.child import ChildFile
+
+    _refuse_existing(out, force)
+    if any(Path(out).exists() and Path(out).samefile(p) for p in (first, second, *texts)):
+        raise ValueError("choose another name: that is one of the files it is made from")
+    if not Path(out).resolve().parent.is_dir():
+        raise ValueError(f"there is no folder {Path(out).resolve().parent}")
+    if count < 6:
+        raise ValueError("--count must be at least 6")
+    at = _join(join)
+    if method == "stitch" and writer == "a":
+        raise ValueError("a stitch always writes in B's tokens; swap the two models instead")
+    if method == "blend" and at:
+        raise ValueError("--join is for --method stitch")
+    read = {name: Path(name).read_text(encoding="utf-8") for name in texts}
+    with _parents(first, second, tokenizer) as parents:
+        about = [ChildFile.describe(p.gguf, out) for p in parents]
+        # the file the child is written next to decides how its parents are found
+        for mine, path in zip(about, (first, second)):
+            mine["file"] = os.path.relpath(Path(path).resolve(), Path(out).resolve().parent)
+        if method == "blend":
+            child, wrote, rows, more = make_blend(
+                *parents, read, count, None if writer == "auto" else "ab".index(writer),
+                progress=say)
+            saved = ChildFile("blend", about, wrote, {"gate": child.gate.weights})
+        else:
+            child, rows, more = make_stitch(*parents, read, count, at, progress=say)
+            plan = child.translation
+            saved = ChildFile("stitch", about, 1, {
+                k: getattr(plan, k) for k in ("middle", "scale", "weights", "goal", "first")},
+                plan.sources, plan.depth)
+    listed = []
+    for row in rows:
+        item = {"text": row.name, "words_tested": row.words, "a": round(row.first, 3),
+                "b": round(row.second, 3), "child": round(row.child, 3),
+                "better_than_best_parent": round(row.gain, 4)}
+        if method == "blend":
+            item["listener_share"] = round(more["listener_share"][row.name], 3)
+        else:
+            item["b_without_a"] = round(more["without_first"][row.name], 3)
+        listed.append(item)
+    saved.report = {"bits_per_word": listed}
+    saved.save(out)
+    return show_child(saved, out)
+
+
+def _join(text: str) -> tuple[int, int] | None:
+    if not text:
+        return None
+    try:
+        a, b = (int(part) for part in text.split(","))
+    except ValueError:
+        raise ValueError("--join takes two layers, such as 20,17") from None
+    return a + 1, b + 1             # layers count from 0, depths are layers passed
+
+
+def show_child(child, path: str) -> dict:
+    out: dict = {"child": path, "method": child.method, "a": child.parents[0]["name"],
+                 "b": child.parents[1]["name"], "writes_in_tokens_of": "ab"[child.writer]}
+    if child.method == "stitch":
+        out["joined"] = {"a_layers_read": [d - 1 for p, d in child.sources if p == 0],
+                         "b_goes_on_after_layer": child.depth - 1}
+    return out | child.report
+
+
+def ask_child(child, parents, prompts: list[str], chat: bool, tokens: int, top: int) -> dict:
+    results = []
+    for prompt in prompts:
+        said = child.write(prompt, max(tokens, 1), chat)
+        words = child.writer if hasattr(child, "writer") else child.second
+        item = {"prompt": prompt, "text": said["text"] if tokens else "",
+                "next": [{"token": (words.vocabulary.texts[i] or b"<end>" if
+                                    i != words.vocabulary.eos else b"<end>")
+                          .decode("utf-8", errors="replace"), "p": round(float(said["first"][i]), 4)}
+                         for i in np.argsort(-said["first"])[:top]]}
+        if "listener_share" in said:
+            item["listener_share"] = round(said["listener_share"], 3)
+        if parents is not None:
+            item |= {name: _alone(p, [prompt], chat, max(tokens, 1))[0]
+                     for name, p in zip("ab", parents)}
+        results.append(item)
+    return {"results": results}
+
+
+def _alone(parent, prompts: list[str], chat: bool, count: int) -> list[str]:
+    from tensortrace.exec.batch import generate
+
+    tokenizer = parent.chat if chat else parent.tokenizer
+    written, _ = generate(parent.runner, [tokenizer.encode(p) for p in prompts], count)
+    return [tokenizer.decode(ids) for ids in written]
+
+
+def score_child(child, parents, tests: list, chat: bool, tokens: int,
+                say=lambda text: None) -> dict:
+    """How many tests the child passes, next to both parents."""
+    from tensortrace.analysis.evaluate import meets_text
+
+    unclear = [t.prompt for t in tests if not (t.expect or t.avoid or t.next)]
+    if unclear:
+        raise ValueError(f"the test {unclear[0]!r} needs expect, avoid or next: "
+                         "a child has no original to be compared with")
+    answers = {name: _alone(p, [t.prompt for t in tests], chat, tokens)
+               for name, p in zip("ab", parents)}
+    answers["child"] = []
+    for n, test in enumerate(tests):
+        if n % 5 == 0:
+            say(f"test {n + 1} of {len(tests)}")
+        answers["child"].append(child.write(test.prompt, tokens, chat)["text"])
+    why = {who: [meets_text(t, text) for t, text in zip(tests, said)]
+           for who, said in answers.items()}
+    passed = {who: sum(not w for w in found) for who, found in why.items()}
+    either = sum(not (a and b) for a, b in zip(why["a"], why["b"]))
+    return {"tests": len(tests), "passed": passed, "passed_by_a_or_b": either,
+            "results": [{"prompt": t.prompt, **{who: {
+                "passed": not why[who][i], "text": answers[who][i][:_LONG]}
+                for who in ("a", "b", "child")}} for i, t in enumerate(tests)]}
+
+
+def _merge(args: argparse.Namespace) -> dict:
+    from tensortrace.exec.child import ChildFile
+
+    def say(what: str) -> None:
+        print(what, file=sys.stderr)
+    if args.action == "new":
+        return merge(args.a, args.b, args.text, args.out, args.method, args.writer, args.join,
+                     args.count, args.force, args.tokenizer, say)
+    saved = ChildFile.load(args.child)
+    if args.action == "show":
+        return show_child(saved, args.child)
+    if args.action == "ask":
+        prompts = read_prompts(args.prompt)
+    else:
+        from tensortrace.analysis.evaluate import load_tests
+        tests = load_tests(args.tests)
+        if args.tokens < 1:
+            raise ValueError("--tokens must be at least 1")
+    if args.chat and saved.method == "stitch":
+        raise ValueError("a stitched child reads plain text only; leave out --chat")
+    with _parents(*saved.find_parents(args.child), args.tokenizer, args.chat) as parents:
+        child = saved.build(parents)
+        if args.action == "ask":
+            return ask_child(child, parents if args.parents else None, prompts, args.chat,
+                             args.tokens, args.top)
+        return score_child(child, parents, tests, args.chat, args.tokens, say)
+
+
 def _pushes(session: Session, stepper, vector: np.ndarray, top: int) -> dict:
     """The next words that adding a vector to the last stream favors directly."""
     model = stepper.model
@@ -772,6 +939,46 @@ def add_parsers(sub) -> None:
     p.add_argument("--top", type=int, default=10, help="badly matched words to list")
     p.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
 
+    p = sub.add_parser("merge", help="JSON: make a child of two models, try it and score it")
+    todo = p.add_subparsers(dest="action", required=True)
+    q = todo.add_parser("new", help="make a child of two models and compare it with both")
+    q.add_argument("a", help="path to the first .gguf file")
+    q.add_argument("b", help="the second model, of any size and family")
+    q.add_argument("--text", action="append", required=True, metavar="FILE",
+                   help="sample text of what the child should be good at (450 words or more); "
+                        "repeat it for every skill")
+    q.add_argument("--out", required=True, help="file for the child, such as child.npz")
+    q.add_argument("--method", choices=("blend", "stitch"), default="blend",
+                   help="blend: both models predict and a small gate mixes them; stitch: A's "
+                        "early layers feed B's late layers (an experiment)")
+    q.add_argument("--writer", choices=("auto", "a", "b"), default="auto",
+                   help="blend: whose tokens the child writes; auto tries both")
+    q.add_argument("--join", default="", metavar="A,B",
+                   help="stitch: read A after this layer and go on in B after that one")
+    q.add_argument("--count", type=int, default=45,
+                   help="passages of 75 words to use of each text; a third are held back "
+                        "for the comparison")
+    q.add_argument("--force", action="store_true", help="replace an existing file")
+    r = todo.add_parser("ask", help="what the child says")
+    r.add_argument("child", help="file made by merge new")
+    r.add_argument("--prompt", action="append", required=True, metavar="TEXT|@FILE",
+                   help="repeatable; @FILE reads one prompt per line")
+    r.add_argument("--tokens", type=int, default=16, help="tokens to write (0 = none)")
+    r.add_argument("--top", type=int, default=5, help="next tokens to list")
+    r.add_argument("--parents", action="store_true", help="also show what each parent says")
+    s = todo.add_parser("eval", help="how many tests the child passes, next to both parents")
+    s.add_argument("child", help="file made by merge new")
+    s.add_argument("--tests", required=True, metavar="FILE",
+                   help='JSON lines: {"prompt": .., "expect": .., "avoid": ..}')
+    s.add_argument("--tokens", type=int, default=16, help="tokens to write per test")
+    for each in (r, s):
+        each.add_argument("--chat", action="store_true", help="send prompts as chat messages "
+                          "(if both parents are instruction-tuned)")
+    t = todo.add_parser("show", help="how a child was made and how it compared")
+    t.add_argument("child", help="file made by merge new")
+    for each in (q, r, s):
+        each.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
+
 
 def read_prompts(given: list[str]) -> list[str]:
     """Texts as they are; ``@file`` stands for the lines of a file."""
@@ -832,6 +1039,8 @@ def perform(args: argparse.Namespace, session: Session | None = None) -> dict:
         raise ValueError("--tokens cannot be negative and --top must be at least 1")
     if args.command == "patch":
         return _patch(args, session)
+    if args.command == "merge":
+        return _merge(args)
     if args.command == "align":
         if args.text and args.words:
             raise ValueError("give either --text or --words")

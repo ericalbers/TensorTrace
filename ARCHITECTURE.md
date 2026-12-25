@@ -66,6 +66,8 @@ tensortrace/
 │   ├── checkpoint.py       # state after a finished token
 │   ├── branch.py           # checkpoint + edits + rules, replayable
 │   ├── batch.py            # BatchRunner: many prompts at once
+│   ├── vocabulary.py       # one model's predictions in another's tokens
+│   ├── child.py            # Blend and Stitch: two models that write together
 │   ├── recording.py        # Recording, .ttrec files
 │   ├── flow.py             # the largest contributions, for flow lines
 │   ├── trace.py            # what feeds one object and what it feeds
@@ -99,6 +101,7 @@ tensortrace/
 │   ├── words.py, latent.py # word vectors and projections
 │   ├── activity.py         # which neurons and heads write a word's vector
 │   ├── common_ground.py    # two models: which layers correspond, and a map between them
+│   ├── merge.py            # fits a child of two models and compares it with both
 │   ├── roles.py            # what every layer, head and neuron mostly does
 │   ├── probe.py, ablation.py        # the probe and ablate commands
 │   └── intervention_log.py

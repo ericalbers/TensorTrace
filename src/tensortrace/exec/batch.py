@@ -102,29 +102,57 @@ class BatchRunner:
         """
         if not prompts or not all(prompts):
             raise ValueError("every prompt needs at least one token")
-        self.lengths = [0] * len(prompts)
-        self._cache = [{} for _ in prompts]
+        self.reset(len(prompts))
         return self.extend(list(range(len(prompts))), prompts, on_layer, scores, on_pass)
+
+    def reset(self, count: int) -> None:
+        """Make room for ``count`` new prompts, with nothing read yet."""
+        self.lengths = [0] * count
+        self._cache = [{} for _ in range(count)]
+
+    def trim(self, which: int, length: int) -> None:
+        """Forget what a prompt holds after its first ``length`` tokens."""
+        self.lengths[which] = length
+        self._cache[which] = {layer: (k[:, :length], v[:, :length])
+                              for layer, (k, v) in self._cache[which].items()}
+
+    def embed(self, ids) -> np.ndarray:
+        """The embedding of every token, one per row."""
+        return np.stack([self.stepper.read(self.model.token_embd, (int(i),)).reshape(-1)
+                         for i in ids])
 
     def extend(self, which: list[int], new: list[list[int]], on_layer=None,
                scores: bool = True, on_pass=None) -> np.ndarray | None:
         """Append ``new[i]`` to prompt ``which[i]``; returns their next-token scores."""
-        read, model, project = self.stepper.read, self.model, self._project
+        model = self.model
         for p, ids in zip(which, new):
             if self.lengths[p] + len(ids) > model.context_length:
                 raise ValueError("a prompt is longer than the model's context")
-        ends = np.cumsum([len(ids) for ids in new])
-        spans = [slice(end - len(ids), end) for ids, end in zip(new, ends)]
+        x = self.embed([i for ids in new for i in ids])
+        counts = [len(ids) for ids in new]
+        x = self.through(x, which, counts, on_layer, on_pass)
+        for p, count in zip(which, counts):
+            self.lengths[p] += count
+        return self.next_scores(x[np.cumsum(counts) - 1]) if scores else None
+
+    def through(self, x: np.ndarray, which: list[int], counts: list[int], on_layer=None,
+                on_pass=None, first: int = 0, end: int | None = None) -> np.ndarray:
+        """Send streams through layers ``first`` to ``end`` (not included).
+
+        ``x`` holds ``counts[i]`` new tokens of prompt ``which[i]``, one prompt
+        after another. The caller updates ``lengths``.
+        """
+        read, model, project = self.stepper.read, self.model, self._project
+        ends = np.cumsum(counts)
+        spans = [slice(stop - count, stop) for count, stop in zip(counts, ends)]
         last = ends - 1
-        positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + len(ids))
-                                    for p, ids in zip(which, new)])
-        x = np.stack([read(model.token_embd, (int(i),)).reshape(-1)
-                      for ids in new for i in ids])
+        positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + count)
+                                    for p, count in zip(which, counts)])
         style = "neox" if model.architecture.startswith("qwen") else "interleaved"
         cos, sin = self.stepper._cos, self.stepper._sin
         head_dim = model.head_dim
 
-        for roles in model.layers:
+        for roles in model.layers[first:end]:
             if self.stop():
                 raise Stopped
             h = ops.rms_norm(x, read(roles.attn_norm), model.norm_eps, axis=-1)
@@ -168,12 +196,7 @@ class BatchRunner:
                 on_layer(roles.index, neurons[last], mixed[last], x[last])
             if on_pass is not None:
                 on_pass(roles.index, attention, x)
-
-        for p, ids in zip(which, new):
-            self.lengths[p] += len(ids)
-        if not scores:
-            return None
-        return self.next_scores(x[last])
+        return x
 
     def next_scores(self, streams: np.ndarray) -> np.ndarray:
         """Next-token scores if the model ended with these streams, one per row."""
