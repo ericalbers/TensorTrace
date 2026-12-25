@@ -207,10 +207,18 @@ continues from there. Raise `--trials` above 20: the first seven or eight only c
 |---|---|
 | `--scale L16.H14 L18.N2549 --factor 0` | multiplies what they write; 0 silences them |
 | `--direction found.npz --layer 21 --layers 10-27 --strength 1` | takes the direction found at layer 21 out of what layers 10-27 write; a negative strength boosts it |
+| `--concepts L22.C76962 L19.C77691 --factor 0 --prompt @with.txt --prompt @without.txt` | multiplies concepts, through the neurons that drive them; 0 switches them off |
 | `--weights TENSOR --index 5 0:10 --how set --value 0` | sets, adds to or scales single weights |
 
 With `--direction`, `--whole` also removes what the A prompts share, which often breaks the model,
 and `--embeddings` changes the word vectors too.
+
+With `--concepts`, `--prompt` is required: about 10 prompts in which the concepts are active and some that must
+stay the same. The answer's `fit` says how well the edit `follows` each concept in prompts left out; below 0.5, give
+more examples. Find the concepts with `circuit` (which ones matter) or with
+`concepts MODEL --a @keep.txt --b @change.txt --out names.txt` (which ones differ) and pass `@names.txt`. This
+suits narrow behavior; for a broad one, such as a language, `--direction` works better
+([manual](../MANUAL.md#524-editing-by-concept), section 5.24). `--chat` and `--set` work as for `concepts`.
 
 Operations apply in order. `patch show` lists them and `patch undo` removes the last. A patch
 is a small JSON file that belongs to one exact model file; other models are refused.

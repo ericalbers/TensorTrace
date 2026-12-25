@@ -747,15 +747,21 @@ def steer(session: Session, direction: str, prompts: list[str], layer: int | Non
 def concepts(session: Session, names: list[str], prompt: str = "", folder: str = "",
              factors: list[float] | None = None, at: int | None = None, layers=None,
              table=None, chat: bool = False, tokens: int = 12, top: int = 15,
-             common: bool = False, say=lambda text: None) -> dict:
-    """Which concepts are active in a prompt, what they stand for, and what
-    changing them does."""
+             common: bool = False, a=(), b=(), out: str = "", say=lambda text: None) -> dict:
+    """Which concepts are active in a prompt or separate prompts A from B, what
+    they stand for, and what changing them does."""
     from tensortrace.analysis.concepts import (
         Turn, concept_name, favored, read_concepts, try_turns,
     )
 
+    if a or b:
+        if names or prompt or factors:
+            raise ValueError("--a and --b compare prompts; leave out --prompt, --factor and names")
+        return _separating(session, a, b, folder, table, chat, layers, top, out, say)
+    if out:
+        raise ValueError("--out needs --a and --b")
     if not names and not prompt:
-        raise ValueError("give a --prompt, or name concepts such as L20.C1234")
+        raise ValueError("give a --prompt, or --a and --b, or name concepts such as L20.C1234")
     if factors and not (names and prompt):
         raise ValueError("--factor needs concepts to change and a --prompt to test them on")
     found, triggers = session.concepts(folder, say)
@@ -822,6 +828,58 @@ def concepts(session: Session, names: list[str], prompt: str = "", folder: str =
                                  "p_answer": round(result.chances[1], 4),
                                  "top": _odds(result.likely[1])})
     return out
+
+
+def _separating(session: Session, a, b, folder: str, table, chat: bool, layers, top: int,
+                out: str, say) -> dict:
+    """Concepts that prompts B activate and prompts A do not, or the reverse."""
+    from tensortrace.analysis.concept_edits import separating
+    from tensortrace.analysis.concepts import favored
+
+    if not a or not b:
+        raise ValueError("give both --a and --b")
+    found, triggers = session.concepts(folder, say)
+    rows = separating(session.gguf, session.tokenizer(chat), found, a, b, 10 ** 6, 0.5, table,
+                      progress=say, base=session.base)
+    rows = [s for s in rows if layers is None or s.layer in layers]
+    best = rows[:max(top, 1)]
+    raises = favored(session.stepper(table), np.concatenate(
+        [found.writes(s.layer, [s.index]) for s in best])) if best else []
+    result: dict = {"set": found.folder.name, "separate": len(rows), "concepts": [
+        {"concept": s.name, "words": [w for w, _ in triggers.of(s.layer, s.index)],
+         "raises": words, "active_in_a": round(s.a, 2), "active_in_b": round(s.b, 2),
+         "writes_more_in_b": round(s.size, 2)} for s, words in zip(best, raises)]}
+    if len(a) < 10 or len(b) < 10:
+        result["warning"] = "10 or more similar prompts per side work better"
+    if out:
+        Path(out).write_text("".join(f"{s.name}\n" for s in best if s.size > 0),
+                             encoding="utf-8")
+        result["saved"] = out
+        result["next"] = (f"tensortrace patch add PATCH --concepts @{out} --prompt @A.txt "
+                          "--prompt @B.txt")
+    return result
+
+
+def _add_concepts(session: Session, patch, names: list[str], factor: float, prompts: list[str],
+                  folder: str, chat: bool, say) -> dict:
+    """Fit a change of concepts to the weights and add it to the patch."""
+    from tensortrace.analysis.concept_edits import fit_change
+    from tensortrace.analysis.concepts import Turn
+
+    found, triggers = session.concepts(folder, say)
+    turns = [Turn(*found.parse(name), factor) for name in read_prompts(names)]
+    surgery, fits = fit_change(session.gguf, session.tokenizer(chat), session.tokenizer(), found,
+                               triggers, turns, prompts, patch.table(session.gguf, session.base),
+                               progress=say, base=session.base)
+    patch.add_concepts(surgery, fits, found.folder.name)
+    weak = [f.name for f in fits if f.weak]
+    result: dict = {"fit": [{"concept": f.name, "examples": f.examples,
+                             "follows": round(f.follows, 3) if np.isfinite(f.follows) else None}
+                            for f in fits]}
+    if weak:
+        result["warning"] = (f"{len(weak)} of {len(fits)} are followed poorly, e.g. {weak[0]}: "
+                             "the edit may do less there. Give more prompts in which they are active")
+    return result
 
 
 def circuit(session: Session, prompt: str, token: str = "", against: str = "", folder: str = "",
@@ -1454,6 +1512,15 @@ def add_parsers(sub) -> None:
     p.add_argument("--at", type=int, default=None, metavar="N",
                    help="token to list concepts for, counted from 0 (default: the last)")
     p.add_argument("--layers", default="", metavar="A-B", help="only these layers")
+    p.add_argument("--a", action="append", default=[], metavar="TEXT|@FILE",
+                   help="instead of --prompt: list the concepts that separate these prompts, "
+                        "the behavior to keep, from those of --b; repeatable")
+    p.add_argument("--b", action="append", default=[], metavar="TEXT|@FILE",
+                   help="the behavior to change")
+    p.add_argument("--out", default="", metavar="FILE",
+                   help="for --a and --b: write the names of the listed concepts that are more "
+                        "active in B, for patch add --concepts @FILE")
+    p.add_argument("--force", action="store_true", help="replace the file if it exists")
     p.add_argument("--factor", default="", metavar="F,F",
                    help="answer the prompt with the named concepts multiplied by this; "
                         "0 switches them off")
@@ -1494,8 +1561,20 @@ def add_parsers(sub) -> None:
     what.add_argument("--direction", metavar="FILE",
                       help="take out a direction saved by contrast --out")
     what.add_argument("--weights", metavar="TENSOR", help="change values of one tensor")
+    what.add_argument("--concepts", nargs="+", metavar="CONCEPT|@FILE",
+                      help="multiply concepts by --factor, e.g. L22.C76962, through the neurons "
+                           "that drive them; needs --prompt")
     q.add_argument("--factor", type=float, default=0.0,
-                   help="for --scale: 0 silences (default), 2 doubles")
+                   help="for --scale and --concepts: 0 silences (default), 2 doubles")
+    q.add_argument("--prompt", action="append", default=[], metavar="TEXT|@FILE",
+                   help="for --concepts: prompts in which they are active, and some in which "
+                        "they are not; repeatable")
+    q.add_argument("--set", dest="set_folder", default="", metavar="FOLDER",
+                   help="for --concepts: folder of the concept set (default: one beside the "
+                        "model that fits)")
+    q.add_argument("--chat", action="store_true",
+                   help="for --concepts: read the prompts as chat messages")
+    q.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
     q.add_argument("--layer", type=int, default=None,
                    help="for --direction: use the one found at this layer")
     q.add_argument("--layers", default="", metavar="A-B",
@@ -1705,6 +1784,9 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
     elif args.command == "concepts":
         factors = _numbers(args.factor) if args.factor else []
         layers = _layers(args.layers) if args.layers else None
+        a, b = (read_prompts(side) if side else [] for side in (args.a, args.b))
+        if args.out:
+            _refuse_existing(args.out, args.force)
     elif args.command == "circuit":
         if not args.prompt:
             raise ValueError("the prompt is empty")
@@ -1766,7 +1848,8 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
                         args.against, args.top)
         if args.command == "concepts":
             return concepts(session, args.names, args.prompt, args.set_folder, factors, args.at,
-                            layers, table, args.chat, args.tokens, args.top, args.common,
+                            layers, table, args.chat, args.tokens, args.top, args.common, a, b,
+                            args.out,
                             lambda text: print(text, file=sys.stderr))
         if args.command == "circuit":
             return circuit(session, args.prompt, args.token, args.against, args.set_folder, table,
@@ -1818,14 +1901,25 @@ def _patch(args: argparse.Namespace, session: Session | None) -> dict:
         patch.ops.pop()
         patch.save(path)
         return show_patch(patch, path)
+    more: dict = {}
+    prompts = []
+    if args.action == "add" and args.concepts:
+        if not args.prompt:
+            raise ValueError("--concepts needs --prompt: texts in which these concepts are active")
+        prompts = read_prompts(args.prompt)
     moved = getattr(args, "model", "")
-    with _opened(session, moved or (session is None and patch.find_model(path))) as opened:
+    with _opened(session, moved or (session is None and patch.find_model(path)),
+                 getattr(args, "tokenizer", "auto")) as opened:
         gguf = opened.gguf
         patch.check_model(gguf)
         if args.action == "export":
             return export(gguf, patch, args.out, args.force, opened.base if session else None)
         if args.scale:
             patch.add_scale(ModelDesc.from_gguf(gguf), args.scale, args.factor)
+        elif args.concepts:
+            more = _add_concepts(opened, patch, args.concepts, args.factor, prompts,
+                                 args.set_folder, args.chat,
+                                 lambda text: print(text, file=sys.stderr))
         elif args.direction:
             patch.add_direction(ModelDesc.from_gguf(gguf), Direction.load(args.direction),
                                 args.layer, _layers(args.layers), args.strength,
@@ -1837,4 +1931,4 @@ def _patch(args: argparse.Namespace, session: Session | None) -> dict:
         if moved:
             patch.model_file = Patch.new(gguf, path).model_file
     patch.save(path)
-    return show_patch(patch, path)
+    return show_patch(patch, path) | more

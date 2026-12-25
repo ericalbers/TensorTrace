@@ -114,6 +114,9 @@ class CircuitTab:
         self.fly_button = _button("Show the layer in 3D", "fly to the layer of the selected part "
                                   "in the Model tab", row)
         self.fly_button.clicked.connect(self.fly)
+        self.edit_button = _button("Edit in Tensor Surgeon", "turn the selected concepts down in "
+                                   "the weights, which can be saved in a model file", column)
+        self.edit_button.clicked.connect(self.edit)
         split.addWidget(side)
         split.setStretchFactor(0, 1)
         split.setSizes([780, 330])
@@ -130,6 +133,7 @@ class CircuitTab:
         self.trace_button.setEnabled(ready and not busy)
         self.stop_button.setEnabled(busy)
         self.test_button.setEnabled(bool(self._turns()) and not busy)
+        self.edit_button.setEnabled(self.test_button.isEnabled())
         self.fly_button.setEnabled(bool(self.chosen) and self._layer() is not None)
         if self.found is None and not busy:
             self.say("Press Trace" if ready else "Circuits are drawn with a concept set for this "
@@ -228,6 +232,18 @@ class CircuitTab:
             self._describe()
         self._run("testing", lambda progress, stop: try_turns(
             shell.gguf, tokenizer, concepts, [prompt], turns, 12, table, stop), done)
+
+    def edit(self) -> None:
+        parts = {}
+        for i in self.chosen:
+            n = self.found.nodes[i]
+            if n.kind == "concept":
+                parts[n.layer, n.index] = (
+                    n.layer, n.index, ", ".join(w for w, _ in self._triggers.of(n.layer, n.index)),
+                    ", ".join(chip_text(w) for w in self._favors.get(i, [])))
+        if parts:
+            self.shell.surgeon.panel.factor.setValue(0)
+            self.shell.surgeon.take(list(parts.values()), *self._asked)
 
     def fly(self) -> None:
         if self.chosen and self._layer() is not None:

@@ -13,9 +13,14 @@ Format::
              {"op": "direction", "layers": [0, 1], "strength": 1.0,
               "embeddings": false, "found_at": 21, "source": "..", "vector": ".."},
              {"op": "weights", "tensor": "..", "block": [[5, 6], [0, 1024]],
-              "how": "set", "value": 0.0}]}
+              "how": "set", "value": 0.0},
+             {"op": "concepts", "concepts": ["L22.C76962"], "label": "..", "set": "..",
+              "follows": [0.9], "changes": [{"tensor": "..", "rank": 1, "left": "..",
+              "right": "..", "scales": [0.1, 0.2]}]}]}
 
-``vector`` is base64 of little-endian float32.
+``vector`` is base64 of little-endian float32. ``left`` and ``right`` are thin
+matrices whose product is added to the tensor: float16, each to be multiplied
+by its scale. They were fitted once and are not worked out again.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .patch_table import PatchTable
-from .surgery import ChangeBlock, Surgery, check_supported, remove_direction, scale_parts
+from .surgery import ChangeBlock, LowRank, Surgery, check_supported, remove_direction, scale_parts
 
 if TYPE_CHECKING:
     from tensortrace.exec.model import ModelDesc
@@ -195,6 +200,23 @@ class Patch:
             "embeddings": bool(embeddings), "found_at": layer, "source": found.source,
             "vector": base64.b64encode(vector.astype("<f4").tobytes()).decode()})
 
+    def add_concepts(self, surgery: Surgery, fits: list, source: str) -> dict:
+        """Keep a change made by :func:`tensortrace.analysis.concept_edits.fit_change`."""
+        changes = []
+        for change in surgery.changes:
+            row: dict = {"tensor": change.tensor, "rank": change.left.shape[1]}
+            scales = []
+            for side in ("left", "right"):
+                values = getattr(change, side)
+                scales.append(float(np.abs(values).max()) or 1.0)
+                row[side] = base64.b64encode(
+                    (values / scales[-1]).astype("<f2").tobytes()).decode()
+            changes.append(row | {"scales": scales})
+        return self._add({"op": "concepts", "concepts": [f.name for f in fits],
+                          "label": surgery.label, "set": source,
+                          "follows": [round(f.follows, 3) if np.isfinite(f.follows) else None
+                                      for f in fits], "changes": changes})
+
     def add_weights(self, gguf: "GGUFFile", tensor: str, index: tuple[int | slice, ...],
                     how: str, value: float) -> dict:
         if tensor not in gguf.tensor_infos:
@@ -259,6 +281,18 @@ class Patch:
                 raise ValueError("a direction in the patch does not fit this model")
             return remove_direction(read, model, vector, op["layers"], op["strength"],
                                     op["embeddings"], label)
+        if op["op"] == "concepts":
+            changes = []
+            for change in op["changes"]:
+                shape, rank = gguf.tensor_infos[change["tensor"]].shape, int(change["rank"])
+                left, right = (np.frombuffer(base64.b64decode(change[side]), dtype="<f2")
+                               .astype(np.float32) * np.float32(scale)
+                               for side, scale in zip(("left", "right"), change["scales"]))
+                if len(shape) != 2 or (left.size, right.size) != (shape[0] * rank, rank * shape[1]):
+                    raise ValueError("a concept change in the patch does not fit this model")
+                changes.append(LowRank(change["tensor"], left.reshape(shape[0], rank),
+                                       right.reshape(rank, shape[1])))
+            return Surgery(label, tuple(changes))
         if op["op"] == "weights":
             shape = gguf.tensor_infos[op["tensor"]].shape
             block = tuple(slice(lo, hi) for lo, hi in op["block"])
@@ -299,6 +333,8 @@ def describe_op(op: dict, short: bool = False) -> str:
         return (f"{what} {abs(op['strength']):.0%} of the layer {op['found_at']} direction"
                 f"{source} in layers {layer_ranges(op['layers'])}"
                 + (" and the word vectors" if op["embeddings"] else ""))
+    if op["op"] == "concepts":
+        return op["label"]
     block = ", ".join(str(a) if b == a + 1 else f"{a}:{b}" for a, b in op["block"])
     joined = {"set": "to", "add": "plus", "scale": "times"}[op["how"]]
     return f"{op['how']} {op['tensor']}[{block}] {joined} {op['value']:g}"

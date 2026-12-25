@@ -15,6 +15,7 @@ read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 | push the model toward a behavior while it writes | [5.21](#521-steering) |
 | see which concepts a prompt activates, and change them | [5.22](#522-concepts) |
 | see how those concepts lead to the answer | [5.23](#523-circuits) |
+| change a concept in the weights and save the model | [5.24](#524-editing-by-concept) |
 | look up a command | [5](#5-command-reference) |
 | use it from Python | [8](#8-python-api) |
 | let an LLM agent use it | [5.17](#517-tools-for-scripts-and-llm-agents) |
@@ -929,7 +930,8 @@ weights that produce it. This is the method known as abliteration.
    them yourself: **Remove direction** takes the direction out of everything the chosen layers write
    (`attn_output` and `ffn_down`). *Keep what A's prompts share* leaves out the part that
    ordinary prompts need; on Qwen3-0.6B, removing that too leaves the model unable to
-   answer at all. **Scale selected** instead weakens or silences chosen heads and neurons.
+   answer at all. **Scale selected** instead weakens or silences chosen heads and neurons,
+   or the concepts that **Compare concepts** lists (section 5.24).
 5. **Before / after** lets the original and the edited weights answer the same prompts
    (up to 6 per side). *Shift* is how much the first predicted token changed; for A it
    should stay near 0. Edits made by clicking spheres are not part of this test.
@@ -993,6 +995,8 @@ command, for scripts and LLM agents (section 5.17 and [the agent guide](docs/AGE
 | Map the first pair | `tensortrace record` for each prompt, then `tensortrace compare A.ttrec B.ttrec` |
 | Remove direction | `tensortrace patch new MODEL fix.json`, then `tensortrace patch add fix.json --direction dir.npz --layer 20` |
 | Scale selected | `tensortrace patch add fix.json --scale L22.N245 L18.H12 --factor 0` |
+| Compare concepts | `tensortrace concepts MODEL --a @keep.txt --b @remove.txt --chat --out names.txt` |
+| Scale selected, for concepts | `tensortrace patch add fix.json --concepts @names.txt --prompt @keep.txt --prompt @remove.txt --chat` |
 | Before / after | `tensortrace eval MODEL --tests tests.jsonl --patch fix.json --chat` |
 | Find best settings | `tensortrace search MODEL --tests tests.jsonl --direction dir.npz --chat --out fix.json` |
 | try the settings you name | `tensortrace sweep` (not in the tab) |
@@ -1334,8 +1338,8 @@ concept matters, and an unnamed one can: test it.
 - **The first token is unlike all others** and switches on thousands of concepts. It is left out of these numbers.
 - **A set belongs to one model.** A fine-tune has the same shape, so its original's set opens, but may fit
   worse: look at how much is explained. Compression costs little: Q4_K_M was at most 3 points behind Q8_0.
-- **Concepts cannot be saved into a model file.** To change weights, use the
-  [Tensor Surgeon](#514-tensor-surgeon) or `patch`.
+- **A test is not saved.** To make a change permanent, turn it into an edit of the weights
+  ([section 5.24](#524-editing-by-concept)).
 - Supported are plain per-layer sets in the format of circuit-tracer. Gemma 2 and 3, mixture-of-experts models, and
   cross-layer sets are not supported.
 
@@ -1395,6 +1399,75 @@ concepts seem to make the answer a city, and the France concepts help choose whi
 
 The method follows "Circuit Tracing" (Ameisen et al., 2025), which circuit-tracer implements; the measured colors are
 an addition. From Python: `analysis.circuit.trace_circuit`.
+
+### 5.24 Editing by concept
+
+A model file holds no concepts, only neurons that produce them together. TensorTrace can still weaken,
+switch off or strengthen a concept for good: it looks for the mix of the layer's neurons that follows the
+concept, and changes only what that mix writes. The result is an ordinary edit of the weights, which you can
+test, undo and save as a normal `.gguf` file.
+
+1. **Choose the concepts.** Either select them in the **Concepts** or **Circuit** tab and press **Edit in Tensor
+   Surgeon**, or enter prompts in the **Tensor Surgeon** and press **Compare concepts**. That lists the concepts active in
+   at least half the prompts more on one side than on the other. A big difference does not prove that a concept
+   matters: a circuit shows which ones do.
+2. **Give examples.** The mix is learned from the prompts in A and B. B needs prompts in which the
+   concepts are active, 10 or more. Put in A what must stay the same. Without good examples the edit does little.
+3. Select the concepts, set the **factor** (0 switches off, 0.5 halves, 2 doubles) and press **Scale selected**.
+   The message says how well the edit follows the concepts in prompts it did not learn from.
+4. Press **Before / after**, and try prompts that are in neither list. Then **Save edited model...**
+
+From the command line:
+
+```bash
+tensortrace concepts MODEL --a @keep.txt --b @remove.txt --out names.txt      # or name them yourself
+tensortrace patch new MODEL fix.json
+tensortrace patch add fix.json --concepts L22.C76962 L19.C77691 L22.C62435 --prompt @capitals.txt --prompt @keep.txt
+tensortrace eval MODEL --tests tests.jsonl --patch fix.json
+tensortrace patch export fix.json edited.gguf
+```
+
+`--factor` sets the strength (default 0), `--chat` reads the prompts as chat messages, and `--set` names a set that lies
+elsewhere. The patch file holds the finished change, so using it needs no concept set.
+
+**An example.** The three *city* concepts of section 5.22 were switched off in Qwen3-0.6B (Q8_0), with 12 prompts such as "The
+capital of Spain is" as examples. For prompts that were not among them:
+
+| Prompt | Likeliest word | Original | Concepts off | Edited weights |
+|---|---|---|---|---|
+| The capital of France is | Paris | 65% | 7% | 5% |
+| The capital of Poland is | Warsaw | 43% | 4% | 4% |
+| The capital of Kenya is | Nairobi | 59% | 3% | 2% |
+| Paris is the capital of | France | 67% | 66% | 66% |
+| The opposite of hot is | cold | 57% | 57% | 58% |
+
+So the edit does what switching the concepts off does. A model saved with such an edit also stopped naming Nairobi in
+llama.cpp, and still answered the last two prompts as before.
+
+**Concepts or a direction?** Both can change the same behavior, and removing the direction (section 5.14) was
+at least as strong in our tests (here with 6 unrelated prompts added to the examples):
+
+| Edit | Capitals no longer named | Unrelated prompts passed | Average shift of those |
+|---|---|---|---|
+| concepts off | 4 of 6 | 7 of 8 | 0.08 bits |
+| concepts at -1 | 6 of 6 | 7 of 8 | 0.34 bits |
+| 30% of the layer 14 direction | 5 of 6 | 7 of 8 | 0.04 bits |
+| 50% of the layer 14 direction | 6 of 6 | 7 of 8 | 0.13 bits |
+
+- **A concept edit is easier to predict.** Of the 8 unrelated prompts, 7 did not move with the concepts off (0.001 bits or less). The
+  whole shift came from "My favorite city in France is", which is about cities too. The direction moved the others a little as well.
+- **A broad behavior is not one concept.** Over 1,000 concepts tell French questions from English ones. Switching off the
+  40 largest left English answers as they were, but turned French ones partly into Italian or Spanish. For
+  something that broad, use the direction.
+
+**What to know**
+
+- It needs a concept set for the model, and the limits of section 5.22 apply. A fine-tune with its own
+  behavior may not be described well by its original's set.
+- An edit is made for the weights as they are at that moment, with earlier edits included.
+- Below 50% on left-out prompts, or with fewer than 5 examples, TensorTrace says that a concept is followed poorly.
+
+From Python: `analysis.concept_edits` (`separating`, `fit_change`) and `Patch.add_concepts`.
 
 ---
 

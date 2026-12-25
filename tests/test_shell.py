@@ -944,6 +944,29 @@ desk.add.setChecked(False)
 desk.text.linkActivated.emit(str(which[1]))
 assert desk.chosen == [which[1]]
 
+# the chosen concept goes to the Tensor Surgeon and becomes an edit of the weights
+name = found.nodes[which[1]].name
+click(desk.edit_button)
+surgeon, panel = shell.surgeon, shell.surgeon.panel
+assert shell.tabs.currentWidget() is panel.widget and panel.prompts["B"].toPlainText() == "abcd"
+assert panel.concepts.rowCount() == 1 and panel.concepts.item(0, 0).text() == name
+click(panel.scale_button); job()
+assert panel.done.count() == 1 and name in panel.done.item(0).text(), panel.message.text()
+click(panel.undo_button)
+
+# comparing two sets lists concepts, and several change together
+panel.prompts["A"].setPlainText("abab\\nabba\\nbaab")
+panel.prompts["B"].setPlainText("cdcd\\ncddc\\ndccd")
+click(panel.concepts_button); job()
+assert panel.concepts.rowCount() > 2 and "separate the sets" in panel.message.text()
+panel.concepts.selectRow(0)
+panel.factor.setValue(2)
+click(panel.scale_button); job()
+assert "by 2" in panel.done.item(0).text(), panel.message.text()
+click(panel.test_button); job()
+assert panel.trials.rowCount() == 6
+tab("Circuit")
+
 desk.against.setText("a")
 click(desk.trace_button); job()
 assert "instead of" in desk.message.text() or "same token" in desk.message.text()

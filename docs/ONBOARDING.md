@@ -122,6 +122,7 @@ inside the function, to avoid a circular import.
 | activation patching and steering | `analysis/patching.py`, `analysis/steering.py`; both use `BatchRunner.change` |
 | concepts from published sets | `analysis/concepts.py`, `ui/concepts.py`; uses `BatchRunner.mlp` |
 | circuits through concepts | `analysis/circuit.py`, `ui/circuit.py` |
+| concepts as weight edits | `analysis/concept_edits.py`; the Tensor Surgeon tab and `patch add --concepts` |
 | comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |
 | merging two models | `analysis/average.py` for fine-tunes of one model; otherwise `exec/child.py`, `exec/vocabulary.py`, `analysis/merge.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
@@ -823,6 +824,11 @@ the word vectors and collects what every concept, unexplained part and constant 
 add up to what each target received; keep that true when you change the stepper. `_measure`
 runs the prompt again without each concept, 32 copies in a batch.
 
+**Editing by concept** (`analysis/concept_edits.py`). `fit_change` finds, by ridge regression, neurons of a layer that
+follow a concept, and returns a `Surgery` with one `LowRank` change of `ffn_down`: what the concept
+writes, times that mix. It learns from the user's prompts, the texts in `analysis/roles.py` and common words. `Patch.add_concepts` stores the
+finished matrices, unlike the other operations, which are worked out again on each use.
+
 The Latent space tab uses the same `BatchRunner` to read many words at once
 (`analysis/words.py`), and so does the Layers & heads tab (`analysis/roles.py`).
 
@@ -923,6 +929,7 @@ classDiagram
         ops: list of dict
         add_scale()
         add_direction()
+        add_concepts()
         add_weights()
         table(gguf) PatchTable
     }

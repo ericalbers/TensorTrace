@@ -133,6 +133,9 @@ class ConceptsTab:
         self.fly_button = _button("Show the layer in 3D", "fly to the layer of the selected "
                                   "concept in the Model tab", row)
         self.fly_button.clicked.connect(self.fly)
+        self.edit_button = _button("Edit in Tensor Surgeon", "turn the change into an edit of "
+                                   "the weights, which can be saved in a model file", row)
+        self.edit_button.clicked.connect(self.edit)
         row.addStretch(1)
         self.answers = _table(["change", "predicted word before", "its chance", "likeliest now",
                                "answer before", "answer now"])
@@ -165,6 +168,7 @@ class ConceptsTab:
         picked = self.run is not None and bool(self.chosen())
         self.test_button.setEnabled(picked and not busy)
         self.fly_button.setEnabled(picked)
+        self.edit_button.setEnabled(picked and not busy)
 
     def _run(self, title: str, work, done) -> bool:
         def finished(result, error: str) -> None:
@@ -338,6 +342,15 @@ class ConceptsTab:
             self.answers.scrollToTop()
         self._run("testing", lambda progress, stop: try_turns(
             gguf, tokenizer, concepts, [prompt], turns, count, table, stop), done)
+
+    def edit(self) -> None:
+        picked = self.chosen()
+        if picked:
+            self.shell.surgeon.panel.factor.setValue(self.factor.value())
+            self.shell.surgeon.take(
+                [(a.layer, a.index, ", ".join(w for w, _ in self.triggers.of(a.layer, a.index)),
+                  self._favored(a)) for a in picked],
+                self.prompt.text().strip(), self.chat.isChecked())
 
     def fly(self) -> None:
         picked = self.chosen()

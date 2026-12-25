@@ -103,6 +103,7 @@ tensortrace/
 │   ├── steering.py         # push the stream along a direction
 │   ├── concepts.py         # published transcoder sets: active concepts, changing them
 │   ├── circuit.py          # how words lead to an answer through concepts
+│   ├── concept_edits.py    # concepts that separate prompts, and changing them in the weights
 │   ├── evaluate.py         # scoring a patch on test prompts
 │   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections

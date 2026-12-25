@@ -496,3 +496,38 @@ def test_circuit(tool, llama_model_path, tmp_path) -> None:
     assert versus["answer"] != versus["against"] and versus["score"] != found["score"]
     assert "same token" in tool("circuit", model, *given, "--token", "a", "--against", "a",
                                 fails=True)
+
+
+def test_concepts_become_a_patch(tool, llama_model_path, tmp_path) -> None:
+    from test_concepts import make_set
+    from tensortrace.exec import ModelDesc
+
+    model = llama_model_path
+    with GGUFFile(model) as gguf:
+        make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
+    (tmp_path / "a.txt").write_text("abab\nabba\nbaab\naabb\n")
+    (tmp_path / "b.txt").write_text("cdcd\ncddc\ndccd\nccdd\n")
+    sides = ("--a", "@a.txt", "--b", "@b.txt", "--set", "set")
+    found = tool("concepts", model, *sides, "--top", 8, "--out", "names.txt")
+    assert len(found["concepts"]) == 8 <= found["separate"] and "10 or more" in found["warning"]
+    names = (tmp_path / "names.txt").read_text().split()
+    assert names == [c["concept"] for c in found["concepts"] if c["writes_more_in_b"] > 0]
+    assert all(abs(c["active_in_b"] - c["active_in_a"]) >= 0.5 for c in found["concepts"])
+    assert "exists" in tool("concepts", model, *sides, "--out", "names.txt", fails=True)
+    assert "both" in tool("concepts", model, "--a", "ab", "--set", "set", fails=True)
+    assert "leave out" in tool("concepts", model, *sides, "--prompt", "ab", fails=True)
+
+    tool("patch", "new", model, "p.json")
+    add = ("patch", "add", "p.json", "--concepts", "@names.txt", "--set", "set",
+           "--tokenizer", "char")
+    assert "--prompt" in tool(*add, fails=True)
+    added = tool(*add, "--prompt", "@a.txt", "--prompt", "@b.txt")
+    assert [f["concept"] for f in added["fit"]] == names
+    assert all(f["examples"] > 0 for f in added["fit"])
+    assert added["operations"][0].startswith("switch off concept")
+    before, after = (tool("ask", model, "--prompt", "cdcd", *extra)["results"][0]["next"]
+                     for extra in ((), ("--patch", "p.json")))
+    assert before != after
+    tool("patch", "export", "p.json", "edited.gguf")
+    again = tool("ask", tmp_path / "edited.gguf", "--prompt", "cdcd")["results"][0]["next"]
+    assert again[0]["p"] == pytest.approx(after[0]["p"], abs=2e-2)

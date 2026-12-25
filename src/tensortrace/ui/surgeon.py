@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from tensortrace.analysis import RecordingDiff
+from tensortrace.analysis.concept_edits import fit_change, separating
+from tensortrace.analysis.concepts import Turn, concept_name, favored, known_triggers
 from tensortrace.analysis.surgeon import (
     ENOUGH, Study, TrialReport, find_writers, split_prompts, study, try_out,
 )
@@ -36,6 +38,8 @@ if TYPE_CHECKING:
 
 #: Prompts per side used by the before/after test, to keep it short.
 TEST_LIMIT = 6
+#: Separating concepts that are listed.
+LISTED = 60
 
 
 class LayerChart:
@@ -226,6 +230,9 @@ class SurgeonPanel:
             "Map the first pair",
             "run the first prompt of each side in full, compare them token by token, "
             "and put both on the recordings list", row)
+        self.concepts_button = _button(
+            "Compare concepts", "list the concepts that one set activates and the other does "
+            "not; needs a published concept set for this model", row)
         self.chat = QCheckBox("as chat messages")
         self.chat.setToolTip("wrap prompts in the model's chat format, so that it answers "
                              "them; without it, it only continues the text")
@@ -247,6 +254,10 @@ class SurgeonPanel:
         self.writers.setToolTip("the heads and neurons that write the difference at the "
                                 "chosen layer; double-click one to see it in the Model tab")
         self.pages.addTab(self.writers, "What writes it")
+        self.concepts = _table(["concept", "words that activate it", "next words it favors",
+                                "in A", "in B", "writes more in B"])
+        self.concepts.setToolTip("in A, in B: the share of prompts in which it is active")
+        self.pages.addTab(self.concepts, "Concepts")
         self.map = DiffMap()
         self.pages.addTab(self.map.canvas, "Token map")
         self.trials = _table(["", "prompt", "original weights", "edited weights", "shift"])
@@ -256,8 +267,11 @@ class SurgeonPanel:
         self.tries.setToolTip("the settings that were tried, best first; click one to put it "
                               "in the boxes on the right")
         self.pages.addTab(self.tries, "Search")
-        for table in (self.writers, self.trials, self.tries):
+        for table in (self.writers, self.concepts, self.trials, self.tries):
             table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        for column in (0, 3, 4, 5):
+            self.concepts.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents)
         for column in (0, 4):
             self.trials.horizontalHeader().setSectionResizeMode(
                 column, QHeaderView.ResizeMode.ResizeToContents)
@@ -307,7 +321,7 @@ class SurgeonPanel:
             "change and what they leave alone", row)
         tools.addLayout(row)
 
-        tools.addWidget(QLabel("<b>or: turn down selected parts</b>"))
+        tools.addWidget(QLabel("<b>or: turn down selected parts or concepts</b>"))
         row = QHBoxLayout()
         row.addWidget(QLabel("factor"))
         self.factor = QDoubleSpinBox()
@@ -316,7 +330,8 @@ class SurgeonPanel:
         self.factor.setToolTip("0 silences them, 1 changes nothing, above 1 amplifies")
         row.addWidget(self.factor)
         self.scale_button = _button(
-            "Scale selected", "multiply what the parts selected in the list write", row)
+            "Scale selected", "multiply what the parts or concepts selected in the open list "
+            "write", row)
         tools.addLayout(row)
 
         tools.addWidget(QLabel("<b>2. Test it</b>"))
@@ -362,10 +377,15 @@ class SurgeonDesk:
         self.panel = p = SurgeonPanel(shell.desc.n_layers, self._chat is not None)
         self.found: Study | None = None
         self._writers: list = []
+        self._concepts: list[tuple[int, int]] = []     # as listed
         self._found_with = None            # the weights it was found with
         self._listed: int | None = None    # layer whose writers are listed
         p.study_button.clicked.connect(self.study)
+        p.concepts_button.clicked.connect(self.compare_concepts)
         p.map_button.clicked.connect(self.map_pair)
+        p.pages.currentChanged.connect(lambda _index: self.sync())
+        p.concepts.cellDoubleClicked.connect(
+            lambda row, _column: self.shell._show_layer(self._concepts[row][0]))
         p.stop_button.clicked.connect(shell.stop_job)
         p.chart.on_layer = p.layer.setValue
         p.layer.valueChanged.connect(self._layer_chosen)
@@ -431,9 +451,11 @@ class SurgeonDesk:
         ready = self.found is not None
         surgeries = self.table.surgeries
         for button, usable in (
-                (p.study_button, True), (p.map_button, True), (p.remove_button, ready),
+                (p.study_button, True), (p.concepts_button, True), (p.map_button, True), (p.remove_button, ready),
                 (p.search_button, ready),
-                (p.scale_button, bool(self._writers)), (p.test_button, bool(surgeries)),
+                (p.scale_button, bool(
+                    self._concepts if p.pages.currentWidget() is p.concepts else self._writers)),
+                 (p.test_button, bool(surgeries)),
                 (p.undo_button, bool(surgeries)), (p.clear_button, bool(surgeries)),
                 (p.export_button, bool(surgeries))):
             button.setEnabled(usable and not busy)
@@ -617,7 +639,110 @@ class SurgeonDesk:
         p.strength.setValue(round(s.strength * 100))
         p.layer.setValue(s.layer)
 
+    # ------------------------------------------------------------ concepts
+
+    def compare_concepts(self) -> None:
+        a, b = self._prompts()
+        if not a or not b:
+            self.say("enter at least one prompt on each side")
+            return
+        desk = self.shell.concepts
+        desk.opened()                           # looks for a set beside the model
+        concepts, names = desk.concepts, desk.triggers
+        if concepts is None:
+            self.say("this needs a concept set made for this model: open one in the Concepts tab")
+            return
+        gguf, tokenizer, plain = self.shell.gguf, self._tokenizer, self.shell.tokenizer
+        table = self.table.surgeries_only()
+
+        def work(progress, stop):
+            triggers = names or known_triggers(
+                gguf, plain, concepts, stop,
+                lambda text: progress(f"naming concepts, only this first time: {text}"))
+            rows = separating(gguf, tokenizer, concepts, a, b, 10 ** 6, 0.5, table, stop, progress)
+            some = rows[:LISTED]
+            stepper = ExecutionStepper(gguf, plain, max_kv=1, patch_table=table)
+            words = favored(stepper, np.concatenate(
+                [concepts.writes(s.layer, [s.index]) for s in some])) if some else []
+            return triggers, len(rows), some, words
+
+        def done(result) -> None:
+            triggers, total, rows, words = result
+            if desk.concepts is concepts:
+                desk.triggers = triggers
+            self._list_concepts([(s.layer, s.index) for s in rows], [
+                (", ".join(w for w, _ in triggers.of(s.layer, s.index)),
+                 ", ".join(chip_text(w) for w in favors), f"{s.a:.0%}", f"{s.b:.0%}",
+                 f"{s.size:+.1f}") for s, favors in zip(rows, words)])
+            few = min(len(a), len(b)) < 10
+            self.say(f"{total} concepts separate the sets" + (
+                f"; the {len(rows)} that write the most are listed" if total > len(rows) else "")
+                + ". Select some, set the factor and press Scale selected."
+                + (" 10 or more similar prompts per side work better." if few else ""))
+        self._job("comparing concepts", work, done)
+
+    def _list_concepts(self, listed: list[tuple[int, int]], texts: list[tuple]) -> None:
+        self._concepts = listed
+        table = self.panel.concepts
+        table.setRowCount(len(listed))
+        for row, (part, cells) in enumerate(zip(listed, texts)):
+            for column, text in enumerate((concept_name(*part), *cells)):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                table.setItem(row, column, item)
+        self.panel.pages.setCurrentWidget(table)
+        self.sync()
+
+    def take(self, parts: list[tuple[int, int, str, str]], prompt: str, chat: bool) -> None:
+        """Concepts chosen in another tab, as (layer, index, words, favored words),
+        and the prompt they were seen in."""
+        if self.shell.job_running:
+            return
+        edit = self.panel.prompts["B"]
+        if prompt not in split_prompts(edit.toPlainText()):
+            edit.appendPlainText(prompt)
+        self.panel.chat.setChecked(chat and self._chat is not None)
+        self._list_concepts([part[:2] for part in parts],
+                            [(*part[2:], "", "", "") for part in parts])
+        self.panel.concepts.selectAll()
+        self.shell.tabs.setCurrentWidget(self.panel.widget)
+        self.say("Add more prompts to B in which these concepts matter, and to A some that must "
+                 "stay as they are. Then set the factor and press Scale selected.")
+
+    def _scale_concepts(self) -> None:
+        rows = sorted({i.row() for i in self.panel.concepts.selectedIndexes()})
+        if not rows:
+            self.say("select one or more concepts in the list first")
+            return
+        a, b = self._prompts()
+        desk, factor = self.shell.concepts, self.panel.factor.value()
+        concepts, triggers = desk.concepts, desk.triggers
+        turns = [Turn(*self._concepts[row], factor) for row in rows]
+        gguf, tokenizer, plain = self.shell.gguf, self._tokenizer, self.shell.tokenizer
+        table = self.table.surgeries_only()
+
+        def done(result) -> None:
+            surgery, fits = result
+            self.table.add_surgery(surgery)
+            self.shell.surgeries_changed(surgery.label)
+            self.sync()
+            weak = sum(f.weak for f in fits)
+            known = [f.follows for f in fits if np.isfinite(f.follows)]
+            text = f"done: {surgery.label}. "
+            if known:
+                text += (f"In prompts left out, the edit follows a typical one of them "
+                         f"{max(float(np.median(known)), 0):.0%}. ")
+            if weak:
+                text += (f"{weak} of {len(fits)} are followed poorly: add prompts in which they "
+                         "are active. ")
+            self.say(text + "Press Before / after to test it")
+        self._job("fitting the weights", lambda progress, stop: fit_change(
+            gguf, tokenizer, plain, concepts, triggers, turns, a + b, table, stop, progress), done)
+
     def scale(self) -> None:
+        if self.panel.pages.currentWidget() is self.panel.concepts:
+            self._scale_concepts()
+            return
         rows = {i.row() for i in self.panel.writers.selectedIndexes()}
         parts = [(w.kind, w.layer, w.index) for row, w in enumerate(self._writers)
                  if row in rows]

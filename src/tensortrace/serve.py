@@ -23,7 +23,7 @@ PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 _NOT_OFFERED = {"help", "model", "tokenizer"}       # the server has its model
 _FILES = {"patch", "out", "tests", "check", "direction", "words", "text", "other",
           "set_folder"}         # options that name one file
-_PROMPTS = {"prompt", "a", "b"}                     # these may be "@file"
+_PROMPTS = {"prompt", "a", "b", "concepts"}                     # these may be "@file"
 
 _INTRO = """\
 Study and patch the language model {name}. Heads and neurons are named L16.H14 and L18.N2549.
@@ -34,7 +34,7 @@ To understand it: explain a prediction, look at the parts it names, survey the l
 swap tests which parts cause an answer, by copying activity between two prompts' runs; steer
 pushes the model along a saved direction without changing it.
 concepts and circuit need a published concept set: the parts a prompt activates, and how they lead
-to its answer.
+to its answer. patch_add with "concepts" and example prompts changes them in the weights.
 align compares its latent space with another model's.
 "keep" tests guard what must stay the same. File names are relative to {folder}, and only
 files inside it can be used. Prompts may be "@file" with one prompt per line."""
