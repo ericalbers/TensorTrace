@@ -989,7 +989,7 @@ Source: [14-data-patches-children.mmd](diagrams/14-data-patches-children.mmd)
 ## 10. Where to make common changes
 
 **Support another quantization format.** Add a decoder to `gguf/dequant.py` and to its tables.
-`tests/test_dequant.py` compares it with gguf-py; `tensortrace dequant MODEL` checks a real file.
+`tests/test_dequant.py` compares it with llama.cpp and gguf-py; `tensortrace dequant MODEL` checks a real file.
 
 **Support another architecture.** Teach `exec/model.py` its tensor names, then handle any
 differences in the math in both `exec/stepper.py` and `exec/batch.py`. Run `tensortrace parity`.

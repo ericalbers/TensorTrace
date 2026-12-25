@@ -103,6 +103,19 @@ def _field_value(field: ReaderField) -> Any:
     return field.parts[field.data[0]][0].item()
 
 
+def _value_shape(dims: Any) -> tuple[int, ...]:
+    """A tensor's shape in NumPy order, without padding.
+
+    llama.cpp's own tools write four dimensions for every tensor, so a vector
+    of 1024 arrives as (1, 1, 1, 1024). No tensor that we use has four.
+    """
+    shape = tuple(int(d) for d in reversed(dims))
+    if len(shape) == 4:
+        while len(shape) > 1 and shape[0] == 1:
+            shape = shape[1:]
+    return shape
+
+
 class GGUFFile:
     """Read-only, lazy view over a GGUF v3 model file.
 
@@ -120,7 +133,7 @@ class GGUFFile:
             # reverse of the numpy-order value shape; reverse them here.
             self.tensor_infos[t.name] = TensorInfo(
                 name=t.name,
-                shape=tuple(int(d) for d in reversed(t.shape)),
+                shape=_value_shape(t.shape),
                 qtype=Q(t.tensor_type),
                 n_elements=int(t.n_elements),
                 n_bytes=int(t.n_bytes),

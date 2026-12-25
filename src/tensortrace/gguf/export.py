@@ -2,7 +2,7 @@
 
 Everything is copied byte for byte except the changed tensors. Those are
 stored in their original format where this library can write it; it cannot
-write the K-quants (Q4_K, Q6_K, ...), so such tensors become Q8_0, which is
+write the others (Q4_K, Q2_K, IQ4_XS, ...), so such tensors become Q8_0, which is
 more precise and larger.
 """
 

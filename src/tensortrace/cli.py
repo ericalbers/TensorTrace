@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
                           help="max acceptable |ours - llama.cpp| per logit. With the "
                                "Qwen3 per-head Q/K norms and neox RoPE in place the "
                                "remaining error is ggml integer-dot drift, typically "
-                               "1-2 and occasionally up to ~3.5 on Q4_K")
+                               "1-2 and occasionally up to ~3.5 on Q4_K and more on Q2_K, IQ2 and IQ1")
     p_parity.add_argument("--n-ctx", type=int, default=8192, metavar="N",
                           help="llama.cpp context size for the oracle")
 

@@ -92,15 +92,23 @@ decoded for the next token if there is memory to spare.
 
 TensorTrace reads GGUF v3 files and shows every tensor's shape, quantization type and raw
 block bytes. Quantized weights are decoded on demand. The decoders are checked bit for bit
-against gguf-py.
+against llama.cpp's own.
 
 | Quantization family | Block size (values) | Bytes per block | Dequantization path |
 |---|---|---|---|
 | Q4_0 / Q8_0 | 32 | 18 / 34 | f16 scale + packed quants |
+| Q5_0 | 32 | 22 | f16 scale + 4-bit quants + high bits |
+| Q4_1 / Q5_1 | 32 | 20 / 24 | f16 scale + f16 minimum + packed quants |
+| Q2_K | 256 | 84 | d + dmin + scales + 2-bit quants |
+| Q3_K | 256 | 110 | d + scales + 2-bit quants + high bits |
 | Q4_K | 256 | 144 | d + dmin + scales + 4-bit quants |
 | Q5_K | 256 | 176 | d + dmin + scales + quants + high bits |
 | Q6_K | 256 | 210 | ql + qh + scales + d |
 | Q8_K (activations) | 256 | 292 | f32 scale + int8 quants + bsums |
+| IQ1_S / IQ1_M | 256 | 50 / 56 | scales + lookup table of 8 values at a time |
+| IQ2_XXS / IQ2_XS / IQ2_S | 256 | 66 / 74 / 82 | scales + signs + lookup table |
+| IQ3_XXS / IQ3_S | 256 | 98 / 110 | scales + signs + lookup table |
+| IQ4_NL / IQ4_XS | 32 / 256 | 18 / 136 | scales + 16 unevenly spaced levels |
 | F16 / F32 / BF16 | — | full precision | direct tensor read |
 
 Models that mix formats work: each tensor is decoded according to its own type.
@@ -212,8 +220,8 @@ Mixtral-style and Qwen3 mixture-of-experts layers. Results are checked against `
 tensors it does not recognize. Layers of other kinds, such as the linear-attention layers of
 hybrid models, are listed but cannot be run.
 
-Supported formats are those in [section 2.1](#21-gguf-first-model-loading). IQ, Q2_K and Q3_K
-are not supported.
+Supported formats are those in [section 2.1](#21-gguf-first-model-loading). The
+ternary (TQ1_0, TQ2_0) and 4-bit float (MXFP4, NVFP4) formats are not supported.
 
 ---
 

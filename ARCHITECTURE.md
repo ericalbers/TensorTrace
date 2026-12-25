@@ -24,7 +24,7 @@
 | Component | Responsibility | Built with |
 |---|---|---|
 | **GGUF reader** | header, metadata, tensor index, raw bytes; read-only | own code |
-| **Dequantizer** | decode only the blocks that are needed | NumPy; checked against gguf-py |
+| **Dequantizer** | decode only the blocks that are needed | NumPy; checked against llama.cpp and gguf-py |
 | **Execution stepper** | run the model, one operation per event | Python generator |
 | **Batch runner** | run many prompts fast, without events | NumPy |
 | **Patch table** | hold edits and apply them where values are read or written | plain data and a lock |

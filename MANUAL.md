@@ -60,8 +60,15 @@ not for generation throughput.
 - Disk: the model file (~400 MB for Qwen3-0.6B Q4_K_M) plus dependencies
 - Internet access once, to download the model
 
-Supported quantization formats: `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`,
-`Q8_K`, `F16`, `F32`, `BF16`. (IQ formats and Q2_K/Q3_K are not supported yet.)
+Supported quantization formats:
+
+- `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`
+- `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`
+- `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`
+- `F16`, `F32`, `BF16`
+
+A file's name describes a mix: a `Q3_K_M` or `IQ2_M` file holds several of these formats. The
+ternary (`TQ1_0`, `TQ2_0`) and 4-bit float (`MXFP4`, `NVFP4`) formats are not supported.
 
 ---
 
@@ -111,7 +118,7 @@ model's small text files. TensorTrace does not use it.
 ### 4.2 Any other model
 
 Any llama.cpp-converted GGUF of a Llama- or Qwen-family model works. Use
-quantizations from the supported list above (e.g. Q4_K_M, Q6_K, Q8_0).
+quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 
 ---
 
@@ -297,6 +304,20 @@ margin was below that tolerance ("close-flip") — a flip of a decisive winner
 is a real failure. Getting Qwen3 right requires the per-head Q/K RMSNorm and
 the split-half (neox) RoPE layout; without them the error is ~12, which the
 old default of 20 masked.
+
+The smaller the format, the more that rounding matters. On "The capital of France is" with
+Qwen3-0.6B, the largest differences were:
+
+| File | From llama.cpp as it normally runs | From llama.cpp with the same weights expanded to F32 |
+|---|---|---|
+| IQ3_XXS, IQ4_XS, IQ2_M | 1.1 to 2.3 | not measured |
+| Q2_K | 4.3 | 0.06 |
+| IQ2_XXS | 8.1 | 0.05 |
+| IQ1_S | 14.9 | 0.2 |
+
+So `parity` can report FAIL on Q2_K, IQ2_XXS and IQ1 files although the decoding is exact, and on
+IQ1 files llama.cpp's likeliest token can differ from TensorTrace's. To check such a file, expand it
+with llama.cpp's `llama-quantize --allow-requantize IN.gguf OUT.gguf F32` and compare with that.
 
 To see the cleanest possible agreement, run `parity` on a Q8_0 or F16 GGUF
 with a tight tolerance (e.g. `--tolerance 0.1`).
@@ -902,7 +923,7 @@ weights that produce it. This is the method known as abliteration.
 Surgeries apply to every run started afterwards, are listed on its recording, and live in
 memory only. Saving writes a *new* GGUF file and reads it back to check it; the original
 cannot be overwritten. Changed tensors keep their format if it is F32, F16, Q8_0 or Q4_0.
-K-quants (Q4_K, Q6_K, ...) cannot be written, so those tensors become Q8_0 and the file
+The other formats (Q4_K, Q2_K, IQ4_XS, ...) cannot be written, so those tensors become Q8_0 and the file
 grows (397 to 459 MB for Qwen3-0.6B-Q4_K_M).
 
 A direction found on a few prompts can affect other behavior too: test the edited model on

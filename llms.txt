@@ -20,7 +20,7 @@ Do not use it for fast text generation (use llama.cpp), for training, or for saf
 Facts:
 
 - Install, in a clone of the repository: `pip install -e ".[viz,tokenizer]"`. Without the 3D window: `pip install -e ".[tokenizer]"`. Python 3.12 or later. It is developed and tested on Linux.
-- Runs: Llama-family, Qwen2 and Qwen3 GGUF models, including Mixtral-style and Qwen3 mixture-of-experts. Weight patches, the Tensor Surgeon, activation patching and steering do not support mixture-of-experts. Qwen2 MoE and the IQ, Q2_K and Q3_K formats are not supported.
+- Runs: Llama-family, Qwen2 and Qwen3 GGUF models, including Mixtral-style and Qwen3 mixture-of-experts. Weight patches, the Tensor Surgeon, activation patching and steering do not support mixture-of-experts. Reads the usual quantizations, from IQ1 and Q2_K to Q8_0, F16 and BF16. Qwen2 MoE is not supported.
 - Author: Eric Albers ([website](https://www.ericalbers.com), [LinkedIn](https://www.linkedin.com/in/ericalbers314)).
 - License: [MIT](LICENSE). Models have their own licenses.
 - Memory: a 0.6B model needs about 4 GB. Run one or two models at a time.
