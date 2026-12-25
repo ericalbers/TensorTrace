@@ -3,7 +3,7 @@ flowchart TD
     subgraph learn["Learn"]
         direction LR
         ask["ask<br/>what does it say?"]
-        explain["explain, look, survey<br/>which parts, and what do they do?"]
+        explain["explain, look, survey, swap<br/>which parts, and what do they do?"]
         contrast["contrast<br/>what separates prompts A from B?"]
     end
     contrast -->|"--out"| direction[("found.npz<br/>Direction")]
@@ -12,6 +12,7 @@ flowchart TD
     patch --> file[("patch.json<br/>Patch: a list of operations,<br/>tied to one model file")]
     tests[("tests.jsonl<br/>what should change,<br/>what should stay")] --> eval
     file --> eval["eval<br/>one patch"]
+    direction --> steer["steer<br/>push without changing weights"]
     direction --> sweep["sweep<br/>many patches"]
     tests --> sweep
     eval --> log[("tests.log.jsonl<br/>every patch scored")]

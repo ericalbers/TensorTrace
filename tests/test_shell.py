@@ -340,6 +340,49 @@ wait(lambda: shell.step_count >= 3 and shell.tokens.current == 0, "play did not 
 shell._stop_play(); settle()
 assert len(shell.graph.token_ids) == 1
 assert threads == {threading.main_thread()}, threads
+# Activation patching: a measured part opens in the scene
+idle = lambda: not shell.job_running and not shell._pending
+patching, steering = shell.patching, shell.steering
+shell.tabs.setCurrentWidget(patching.widget)
+patching.source.setText("abc"); patching.target.setText("abc")
+click(patching.measure_button); wait(idle, "patching did not end")
+assert "different answers" in patching.message.text()
+from tensortrace.exec import BatchRunner
+import itertools
+words = ["".join(w) + "d" for w in itertools.product("abcxyz", repeat=2)]
+best = BatchRunner(shell.gguf, shell.tokenizer).begin(
+    [shell.tokenizer.encode(w) for w in words]).argmax(axis=1)
+other = next(i for i in range(len(words)) if best[i] != best[0])
+patching.source.setText(words[0]); patching.target.setText(words[other])
+click(patching.measure_button); wait(idle, "patching did not end")
+found = patching.found
+assert found is not None and patching.list.count() == len(found.parts), patching.message.text()
+patching.widget.grab()                       # paints the canvas
+at = patching._heads.center()
+assert "layer" in patching.describe(at) and patching._at(at)[0] == "head"
+assert "given the state of" in patching.describe(patching._streams.center())
+patching.list.itemClicked.emit(patching.list.item(0))
+assert shell.tabs.currentWidget() is shell.viewport
+assert shell.graph.selected[1:] == (found.parts[0].layer, found.parts[0].index)
+
+# Steering: find, write at a strength, use it in runs, take it back
+shell.tabs.setCurrentWidget(steering.widget)
+assert not steering.slider.isEnabled()
+steering.chat.setChecked(False)
+click(steering.find_button); wait(idle, "finding did not end")
+assert steering.found is not None and steering.slider.isEnabled(), steering.message.text()
+steering.slider.setValue(20)
+steering.slider.sliderReleased.emit(); wait(idle, "writing did not end")
+assert steering.answers.rowCount() == 1 and steering.answers.item(0, 0).text() == "+200%"
+count = len(shell.ledger)
+click(steering.use_button)
+assert len(shell.ledger) == count + 1 and "in use" in steering.used.text()
+steering.slider.setValue(-10); click(steering.use_button)
+assert len(shell.ledger) == count + 1 and "-100%" in steering.used.text()   # replaced
+shell._undo_edit()
+assert steering.edit is None and not steering.end_button.isEnabled()
+click(steering.use_button); click(steering.end_button)
+assert len(shell.ledger) == count and not steering.used.text()
 print("SHELL-OK", flush=True)
 os._exit(0)  # skip GL teardown, which is unreliable without a real display
 """

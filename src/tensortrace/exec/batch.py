@@ -4,7 +4,8 @@ The stepper decodes every weight again for every token, which is what makes
 each operation inspectable, and slow. Here all tokens of all prompts go
 through a layer together, so each weight is decoded once per pass. The math is
 the stepper's (the tests compare them); there are no events, and only edits to
-weights apply, not edits to activations.
+weights apply, not edits to activations. ``BatchRunner.change`` can replace
+activity instead.
 """
 
 from __future__ import annotations
@@ -74,6 +75,12 @@ class BatchRunner:
     each prompt's attention ``(heads, new tokens, tokens so far)`` and the
     stream leaving the layer, the prompts' tokens one after another.
 
+    ``change(where, layer, values)``, if set, receives what is about to be used
+    and returns what to use in its place, one row per new token, the prompts'
+    tokens one after another. ``where`` is ``"head"`` (rows x heads x head_dim,
+    before the output projection), ``"ffn"`` (rows x neurons) or ``"stream"``
+    (rows x channels, leaving the layer). It may change ``values`` in place.
+
     ``keep_weights`` makes further passes much faster (:class:`KeepingStepper`);
     ``base`` also shares the weights that the edits leave alone.
     """
@@ -91,6 +98,7 @@ class BatchRunner:
         if any(roles.is_moe for roles in self.model.layers):
             raise ValueError("mixture-of-experts models are not supported here yet")
         self.stop = stop
+        self.change: Callable[[str, int, np.ndarray], np.ndarray] | None = None
         self.lengths: list[int] = []
         self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
 
@@ -185,13 +193,19 @@ class BatchRunner:
                 mixed[span] = (weights @ values).transpose(1, 0, 2)
                 if on_pass is not None:
                     attention.append(weights)
+            if self.change is not None:
+                mixed = self.change("head", roles.index, mixed)
             x = x + project(roles.attn_o, mixed.reshape(len(x), -1))
 
             h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
             neurons = project(roles.ffn_up, h)
             neurons = (ops.silu(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
                        else ops.silu(neurons))
+            if self.change is not None:
+                neurons = self.change("ffn", roles.index, neurons)
             x = x + project(roles.ffn_down, neurons)
+            if self.change is not None:
+                x = self.change("stream", roles.index, x)
             if on_layer is not None:
                 on_layer(roles.index, neurons[last], mixed[last], x[last])
             if on_pass is not None:

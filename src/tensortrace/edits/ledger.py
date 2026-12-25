@@ -67,6 +67,12 @@ class EditLedger:
         self._redo.append(record)
         return record
 
+    def withdraw(self, record: EditRecord) -> None:
+        """Take back one edit, whatever was made after it."""
+        if any(record is mine for mine in self._undo):
+            self._undo = [mine for mine in self._undo if mine is not record]
+            self.table.remove(record.tensor, record.index)
+
     def redo(self) -> EditRecord | None:
         """Re-apply the most recently undone edit; returns it (or None)."""
         if not self._redo:

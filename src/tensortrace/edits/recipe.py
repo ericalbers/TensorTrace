@@ -89,19 +89,22 @@ class Direction:
     suggested: int
     source: str
     fingerprint: str
+    gaps: np.ndarray | None = None      # (layers, channels), from A's average to B's
 
     def save(self, path: str | Path) -> None:
+        more = {} if self.gaps is None else {"gaps": self.gaps.astype(np.float32)}
         with open(path, "wb") as file:          # np.savez would add .npz to the name
             np.savez(file, vectors=self.vectors.astype(np.float32),
                      whole=self.whole.astype(np.float32), suggested=self.suggested,
-                     source=self.source, fingerprint=self.fingerprint)
+                     source=self.source, fingerprint=self.fingerprint, **more)
 
     @classmethod
     def load(cls, path: str | Path) -> "Direction":
         try:
             with np.load(path, allow_pickle=False) as data:
                 return cls(data["vectors"], data["whole"], int(data["suggested"]),
-                           str(data["source"]), str(data["fingerprint"]))
+                           str(data["source"]), str(data["fingerprint"]),
+                           data["gaps"] if "gaps" in data else None)
         except (KeyError, ValueError, EOFError) as exc:
             raise ValueError(f"{path} was not saved by tensortrace contrast") from exc
 

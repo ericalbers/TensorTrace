@@ -59,12 +59,12 @@ most of what is described below.
 flowchart TD
     agents(["scripts and LLM agents"]) -.-> cli
     agents -.->|"MCP"| serve
-    cli["cli<br/>26 commands"]
+    cli["cli<br/>28 commands"]
     serve["serve<br/>the JSON commands as MCP tools"]
     tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, sweep, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]
     scene["scene<br/>spheres, arcs, camera, mouse"]
-    analysis["analysis<br/>surgeon, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
+    analysis["analysis<br/>surgeon, patching, steering, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
     exec["exec<br/>stepper, batch runs, events, recordings,<br/>explanations, children of two models"]
     edits["edits<br/>patch table, checks, rules,<br/>surgery, patch files"]
     gguf["gguf<br/>file reader, dequantizers, export"]
@@ -115,8 +115,9 @@ inside the function, to avoid a circular import.
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
 | the window, buttons and threads | `ui/shell.py`; the operation bar and predictions are `ui/flow_panels.py` |
 | stopping when a value becomes NaN or infinite | `util/finite.py` |
-| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py` |
+| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py`, `ui/patching.py`, `ui/steering.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
+| activation patching and steering | `analysis/patching.py`, `analysis/steering.py`; both use `BatchRunner.change` |
 | comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |
 | merging two models | `exec/child.py`, `exec/vocabulary.py`, `analysis/merge.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
@@ -792,6 +793,14 @@ flowchart TD
 
 Source: [11-tensor-surgeon.mmd](diagrams/11-tensor-surgeon.mmd)
 
+Two neighbors change activity, not weights, through the `BatchRunner.change` hook, which is called
+with every head output, neuron activation and stream:
+
+- **Activation patching** (`analysis/patching.py`) replaces one part's values in a target prompt
+  with those of a source prompt.
+- **Steering** (`analysis/steering.py`) adds a multiple of `Study.gap(layer)` to the stream. For
+  runs in the Model tab, `steering_edit` makes the same push an ordinary edit record.
+
 The Latent space tab uses the same `BatchRunner` to read many words at once
 (`analysis/words.py`), and so does the Layers & heads tab (`analysis/roles.py`).
 
@@ -806,7 +815,7 @@ flowchart TD
     subgraph learn["Learn"]
         direction LR
         ask["ask<br/>what does it say?"]
-        explain["explain, look, survey<br/>which parts, and what do they do?"]
+        explain["explain, look, survey, swap<br/>which parts, and what do they do?"]
         contrast["contrast<br/>what separates prompts A from B?"]
     end
     contrast -->|"--out"| direction[("found.npz<br/>Direction")]
@@ -815,6 +824,7 @@ flowchart TD
     patch --> file[("patch.json<br/>Patch: a list of operations,<br/>tied to one model file")]
     tests[("tests.jsonl<br/>what should change,<br/>what should stay")] --> eval
     file --> eval["eval<br/>one patch"]
+    direction --> steer["steer<br/>push without changing weights"]
     direction --> sweep["sweep<br/>many patches"]
     tests --> sweep
     eval --> log[("tests.log.jsonl<br/>every patch scored")]

@@ -3,12 +3,12 @@
 flowchart TD
     agents(["scripts and LLM agents"]) -.-> cli
     agents -.->|"MCP"| serve
-    cli["cli<br/>26 commands"]
+    cli["cli<br/>28 commands"]
     serve["serve<br/>the JSON commands as MCP tools"]
     tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, sweep, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]
     scene["scene<br/>spheres, arcs, camera, mouse"]
-    analysis["analysis<br/>surgeon, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
+    analysis["analysis<br/>surgeon, patching, steering, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
     exec["exec<br/>stepper, batch runs, events, recordings,<br/>explanations, children of two models"]
     edits["edits<br/>patch table, checks, rules,<br/>surgery, patch files"]
     gguf["gguf<br/>file reader, dequantizers, export"]

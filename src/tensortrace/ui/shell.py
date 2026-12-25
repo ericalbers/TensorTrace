@@ -75,6 +75,8 @@ try:
     from .latent_space import LatentSpace
     from .layer_roles import LayerRoles
     from .recordings import ChainPanel, RecordingsPanel, Timeline
+    from .patching import PatchingTab
+    from .steering import SteeringTab
     from .surgeon import SurgeonDesk
     from .token_strip import TokenStrip, chip_text
     from .views import AttentionView, Moment, VectorView, WordsView
@@ -499,6 +501,8 @@ class TensorTraceShell(QObject):
         self.latent = LatentSpace(self)
         self.roles = LayerRoles(self)
         self.common = CommonGroundTab(self)
+        self.patching = PatchingTab(self)
+        self.steering = SteeringTab(self)
         for title, view, tip in (
                 ("Vectors", self.vectors, "each token's hidden state as a vector"),
                 ("Words by layer", self.words, "what each layer would predict"),
@@ -517,6 +521,12 @@ class TensorTraceShell(QObject):
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.surgeon.panel.widget, "Tensor Surgeon"),
             "compare two sets of prompts and edit the weights behind the difference")
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.patching.widget, "Activation patching"),
+            "copy activity from one prompt into another to see which parts cause the answer")
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.steering.widget, "Steering"),
+            "push the model toward a behavior while it writes, without changing its weights")
 
         # -- worker thread --------------------------------------------------------
         self.worker_thread = QThread()
@@ -778,6 +788,9 @@ class TensorTraceShell(QObject):
             self.roles.opened()
         elif self.tabs.currentWidget() is self.common.widget:
             self.common.sync()
+        elif self.tabs.currentWidget() in (self.patching.widget, self.steering.widget):
+            self.patching.sync()
+            self.steering.sync()
         else:
             self._sync_views()
 
@@ -876,6 +889,9 @@ class TensorTraceShell(QObject):
             self.roles.say(f"{self._job_title}: {text}")
         elif self.tabs.currentWidget() is self.common.widget:
             self.common.say(f"{self._job_title}: {text}")
+        for tab in (self.patching, self.steering):
+            if self.tabs.currentWidget() is tab.widget:
+                tab.say(f"{self._job_title}: {text}")
 
     def _on_job_done(self, result, error: str) -> None:
         done, self._job_done = self._job_done, None
@@ -886,6 +902,8 @@ class TensorTraceShell(QObject):
         self.latent.sync()
         self.roles.sync()
         self.common.sync()
+        self.patching.sync()
+        self.steering.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:
@@ -1606,6 +1624,7 @@ class TensorTraceShell(QObject):
         self._status(f"reverted {n} edit(s) — pristine model state")
 
     def _refresh_edits(self) -> None:
+        self.steering.edits_changed()
         self.graph.set_edits(self.ledger.active())
         self.renderer.update()
 

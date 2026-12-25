@@ -31,7 +31,7 @@ def test_tools_describe_the_command_line(server) -> None:
     listed = server.answer({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     by_name = {tool["name"]: tool for tool in listed}
     assert set(by_name) == {"ask", "contrast", "eval", "sweep", "log", "explain", "survey",
-                            "look", "align", "patch_new", "patch_add",
+                            "look", "swap", "steer", "align", "patch_new", "patch_add",
                             "patch_undo", "patch_show", "patch_export"}
     ask = by_name["ask"]["inputSchema"]
     assert ask["required"] == ["prompt"] and ask["properties"]["prompt"]["type"] == "array"

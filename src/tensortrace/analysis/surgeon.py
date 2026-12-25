@@ -70,6 +70,11 @@ class Study:
     def n_layers(self) -> int:
         return len(self.gaps)
 
+    def gap(self, layer: int) -> np.ndarray:
+        """The whole step from A's average state to B's, for steering."""
+        return (self.b.streams[:, layer].mean(axis=0)
+                - self.a.streams[:, layer].mean(axis=0))
+
     def removable(self, layer: int, keep_shared: bool = True) -> np.ndarray:
         """The direction to take out of the weights.
 

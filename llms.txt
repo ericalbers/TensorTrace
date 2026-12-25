@@ -6,6 +6,8 @@ Use TensorTrace to:
 
 - see inside a language model: step through a prompt token by token and layer by layer
 - find out why a model predicted a word: head and neuron contributions, with and without each part
+- test which part causes an answer: activation patching (causal tracing) between two prompts
+- steer the model while it writes: activation steering with a chosen layer and strength
 - find the layers, heads and neurons that separate two sets of prompts (difference in means, steering directions)
 - change behavior by editing weights: remove a direction (abliteration), silence or scale heads and neurons, then export a new .gguf file
 - score a patch on prompts that should change and prompts that should not, and sweep many patches
@@ -17,7 +19,7 @@ Do not use it for fast text generation (use llama.cpp), for training, or for saf
 Facts:
 
 - Install, in a clone of the repository: `pip install -e ".[viz,tokenizer]"`. Without the 3D window: `pip install -e ".[tokenizer]"`. Python 3.12 or later. It is developed and tested on Linux.
-- Runs: Llama-family, Qwen2 and Qwen3 GGUF models, including Mixtral-style and Qwen3 mixture-of-experts. Weight patches and the Tensor Surgeon do not support mixture-of-experts. Qwen2 MoE and the IQ, Q2_K and Q3_K formats are not supported.
+- Runs: Llama-family, Qwen2 and Qwen3 GGUF models, including Mixtral-style and Qwen3 mixture-of-experts. Weight patches, the Tensor Surgeon, activation patching and steering do not support mixture-of-experts. Qwen2 MoE and the IQ, Q2_K and Q3_K formats are not supported.
 - Author: Eric Albers ([website](https://www.ericalbers.com), [LinkedIn](https://www.linkedin.com/in/ericalbers314)).
 - License: [MIT](LICENSE). Models have their own licenses.
 - Memory: a 0.6B model needs about 4 GB. Run one or two models at a time.
@@ -41,6 +43,8 @@ Or run single commands, which print JSON:
 - `tensortrace patch new MODEL fix.json`: start a patch; then `patch add`, `patch show`, `patch undo`, `patch export`
 - `tensortrace eval MODEL --tests tests.jsonl --patch fix.json`: score a patch
 - `tensortrace sweep MODEL --tests tests.jsonl --direction found.npz`: score many patches, best first
+- `tensortrace swap MODEL --source TEXT --target TEXT`: which heads and neurons cause a different answer (activation patching)
+- `tensortrace steer MODEL --direction found.npz --prompt TEXT`: what the model writes when pushed toward a behavior
 - `tensortrace align MODEL_A MODEL_B`: how far two models' latent spaces map onto each other
 
 ## For people

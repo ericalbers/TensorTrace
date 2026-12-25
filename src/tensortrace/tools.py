@@ -19,7 +19,7 @@ import numpy as np
 from tensortrace.gguf import GGUFFile
 
 COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "log", "explain", "survey",
-            "look", "align", "merge")
+            "look", "swap", "steer", "align", "merge")
 _LONG = 300                 # characters of a continuation that are shown
 
 
@@ -154,7 +154,7 @@ def contrast(gguf: GGUFFile, tokenizer, a: list[str], b: list[str], table=None,
         Direction(np.stack([found.removable(n) for n in layers]),
                   np.stack([found.removable(n, keep_shared=False) for n in layers]),
                   layer, f"{len(a)} against {len(b)} prompts, e.g. {b[0][:40]!r}",
-                  fingerprint(gguf)).save(out)
+                  fingerprint(gguf), np.stack([found.gap(n) for n in layers])).save(out)
         result["saved"] = out
         result["next"] = f"tensortrace patch add PATCH --direction {out}"
     return result
@@ -503,6 +503,66 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
                 row["in_prompt"] |= _pushes(session, stepper, columns @ here.mixed[index], top)
         out.append(row)
     return {"parts": out}
+
+
+def swap(session: Session, source: str, target: str, table=None, chat: bool = False,
+         token: str = "", against: str = "", top: int = 10) -> dict:
+    """Copy activity between two prompts' runs: which parts cause the answer?"""
+    from tensortrace.analysis.patching import patch_activity
+    from tensortrace.edits.recipe import part_name
+    from tensortrace.exec import BatchRunner
+
+    tokenizer = session.tokenizer(chat)
+    wanted = other = None
+    if token or against:
+        first = BatchRunner(session.gguf, tokenizer, table, base=session.base).begin(
+            [tokenizer.encode(source), tokenizer.encode(target)])
+        wanted, other = (_token(session, text, scores) if text else None
+                         for text, scores in zip((token, against), first))
+    found = patch_activity(session.gguf, tokenizer, source, target, wanted, other, table, top,
+                           base=session.base)
+    decode = tokenizer.decode
+    out = {
+        "answer": decode([found.wanted]), "instead_of": decode([found.other]),
+        "p_in_source": round(found.chances[0], 4), "p_in_target": round(found.chances[1], 4),
+        "parts": [{"part": part_name(e.kind, e.layer, e.index), "effect": round(e.effect, 3),
+                   "p": round(e.chance, 4)} for e in found.parts],
+        "all_neurons_of_layer": [round(float(e), 3) for e in found.mlps],
+        "streams": [{"source_token": found.source[p], "target_token": found.target[q], "at": q,
+                     "effect_after_layer": [round(float(e), 3) for e in found.stream[1:, i]]}
+                    for i, (p, q) in enumerate(found.pairs)],
+        "note": "effect: 0 changes nothing, 1 gives the source's full preference for the answer; "
+                "p: probability of the answer in the target's run after copying only that part. "
+                "Effects do not add up. Neurons were tried one by one in only a few layers.",
+    }
+    if found.unpaired:
+        out["warning"] = (f"{found.unpaired} differing target tokens have no counterpart in the "
+                          "source and were not tried; prompts of equal length work better")
+    return out
+
+
+def steer(session: Session, direction: str, prompts: list[str], layer: int | None,
+          strengths: list[float], table=None, chat: bool = False, tokens: int = 24) -> dict:
+    """What the model says while its stream is pushed toward prompts B."""
+    from tensortrace.analysis import steering
+    from tensortrace.edits import Direction
+
+    found = Direction.load(direction)
+    if found.gaps is None:
+        raise ValueError(f"{direction} was made by an older version: run contrast again")
+    if found.fingerprint != session.fingerprint:
+        raise ValueError(f"{direction} was made with another model")
+    layer = steering.usual_layer(len(found.gaps)) if layer is None else layer
+    if not 0 <= layer < len(found.gaps):
+        raise ValueError(f"layer {layer} does not exist; use 0-{len(found.gaps) - 1}")
+    runs = steering.steer(session.gguf, session.tokenizer(chat), prompts, layer,
+                          found.gaps[layer], strengths, max(tokens, 1), table, base=session.base)
+    return {"layer": layer, "direction": found.source, "results": [
+        {"strength": run.strength, "prompt": prompt, "text": text[:_LONG],
+         "shift_bits": round(float(shift), 3)}
+        for run in runs for prompt, text, shift in zip(prompts, run.texts, run.shifts)],
+        "note": "strength 1 moves the state as far as from prompts A to prompts B, -1 the other "
+                "way. The weights are unchanged, and patch export does not include steering."}
 
 
 def align(session: Session, other: str, own: str = "", text: str = "", count: int = 1500,
@@ -883,6 +943,34 @@ def add_parsers(sub) -> None:
     words(p)
     running(p)
 
+    p = sub.add_parser("swap", help="JSON: copy activity from one prompt's run into another's, "
+                                    "to see which parts cause the answer (activation patching)")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("--source", required=True, metavar="TEXT", help="prompt to copy from")
+    p.add_argument("--target", required=True, metavar="TEXT",
+                   help="prompt to copy into: the same but for a word or two")
+    p.add_argument("--token", default="", metavar="WORD",
+                   help="answer of the source (default: its likeliest next token)")
+    p.add_argument("--against", default="", metavar="WORD",
+                   help="answer of the target (default: its likeliest next token)")
+    p.add_argument("--top", type=int, default=10, help="heads and neurons to list")
+    running(p)
+
+    p = sub.add_parser("steer", help="JSON: push the model toward prompts B while it writes, "
+                                     "without changing its weights")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("--direction", required=True, metavar="FILE",
+                   help="directions saved by contrast --out")
+    p.add_argument("--prompt", action="append", required=True, metavar="TEXT|@FILE",
+                   help="repeatable; @FILE reads one prompt per line")
+    p.add_argument("--layer", type=int, default=None,
+                   help="push after this layer (default: a little before the middle)")
+    p.add_argument("--strength", default="0,0.5,1,1.5", metavar="S,S",
+                   help="strengths to try; 1 is the whole step from A to B (write "
+                        "--strength=-1,1 if the first is negative)")
+    p.add_argument("--tokens", type=int, default=24, help="tokens to write")
+    running(p)
+
     p = sub.add_parser("patch", help="JSON: make, change, show and export patch files")
     todo = p.add_subparsers(dest="action", required=True)
     q = todo.add_parser("new", help="start an empty patch for a model")
@@ -1077,8 +1165,12 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
     from tensortrace.exec import ModelDesc
 
     # anything wrong with the input should show before the model is loaded
-    if args.command == "ask":
+    if args.command in ("ask", "steer"):
         prompts = read_prompts(args.prompt)
+        strengths = _numbers(args.strength) if args.command == "steer" else []
+    elif args.command == "swap":
+        if not args.source or not args.target:
+            raise ValueError("a prompt is empty")
     elif args.command == "contrast":
         a, b = read_prompts(args.a), read_prompts(args.b)
     elif args.command in ("explain", "survey", "look"):
@@ -1119,6 +1211,12 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
                                args.top)
         if args.command == "look":
             return look(session, args.parts, table, patch, args.chat, args.prompt, own, args.top)
+        if args.command == "swap":
+            return swap(session, args.source, args.target, table, args.chat, args.token,
+                        args.against, args.top)
+        if args.command == "steer":
+            return steer(session, args.direction, prompts, args.layer, strengths, table,
+                         args.chat, args.tokens)
         tokenizer = session.tokenizer(args.chat)
         if args.command == "ask":
             return ask(gguf, tokenizer, prompts, table, args.tokens, args.top, session.base)

@@ -184,6 +184,8 @@ what separates two sets of prompts, removes it from the weights, and can save th
 | Layers & heads | what every layer, head and neuron mostly does |
 | Common ground | how far another model's latent space maps onto this one's |
 | Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
+| Activation patching | which part causes one answer instead of another, tested by copying activity between two prompts |
+| Steering | what the model writes when pushed toward a behavior, with a slider |
 
 Scripts and LLM agents can study, patch and score a model with JSON commands or over MCP: see
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md).

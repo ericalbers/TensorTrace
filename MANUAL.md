@@ -11,6 +11,8 @@ read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 | use the window | [5.10](#510-the-interactive-shell-tensortrace-ui) |
 | change what the model computes | [5.11](#511-editing-weights-and-activations-part-ii) |
 | remove a behavior from the weights | [5.14](#514-tensor-surgeon) |
+| find out which part causes an answer | [5.20](#520-activation-patching-which-part-causes-the-answer) |
+| push the model toward a behavior while it writes | [5.21](#521-steering) |
 | look up a command | [5](#5-command-reference) |
 | use it from Python | [8](#8-python-api) |
 | let an LLM agent use it | [5.17](#517-tools-for-scripts-and-llm-agents) |
@@ -37,6 +39,8 @@ activation/down, and the final logits). You can:
 - **record, replay and compare** runs, and trace what produced a prediction
 - **edit** neurons, channels, heads and weights, and save an edited model as a
   new file
+- **test causes** by copying activity from one prompt into another, and **steer** the
+  model toward a behavior with a slider
 - **compare and merge** two different models
 - **let scripts and LLM agents** study and patch a model with JSON commands or over MCP
 - **render** the 3D scene to PNG frames without a display
@@ -590,7 +594,7 @@ tensortrace compare france.ttrec germany.ttrec
 #### The tabs above the scene
 
 The first four follow the timeline, the chips and a comparison, and work on live
-runs and on recordings. Clicking in one goes to that token and layer in the others. The last four
+runs and on recordings. Clicking in one goes to that token and layer in the others. The other six
 do not depend on the run.
 
 - **Model** — the 3-D scene.
@@ -613,6 +617,8 @@ do not depend on the run.
 - **Layers & heads** — what every layer, head and neuron mostly does, described below.
 - **Common ground** — this model against another one, described below.
 - **Tensor Surgeon** — section 5.14.
+- **Activation patching** — which part causes an answer, section 5.20.
+- **Steering** — pushing the model toward a behavior with a slider, section 5.21.
 
 #### Latent space: how close are two words?
 
@@ -957,7 +963,8 @@ come from the same model. Section 5.10 has an example.
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
 `tensortrace sweep`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
-`tensortrace survey`, `tensortrace align` and `tensortrace merge` print JSON and work without the window.
+`tensortrace survey`, `tensortrace swap`, `tensortrace steer`, `tensortrace align` and
+`tensortrace merge` print JSON and work without the window.
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use them together.
 
 | Command | Does |
@@ -970,6 +977,8 @@ come from the same model. Section 5.10 has an example.
 | `explain MODEL --prompt TEXT` | which heads and neurons produced a prediction, and what silencing each does |
 | `look MODEL L16.H14 L18.N2549` | what single heads and neurons respond to and write |
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
+| `swap MODEL --source TEXT --target TEXT` | which heads and neurons cause a different answer; section 5.20 |
+| `steer MODEL --direction FILE --prompt TEXT` | what the model writes when pushed toward a behavior; section 5.21 |
 | `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
 | `merge new A B --text FILE --out CHILD`, `ask`, `eval`, `show` | make a child of two models, try it and score it next to both; section 5.19 |
 | `log TESTS` | list the patches scored so far, or restore one |
@@ -1039,6 +1048,82 @@ What to know before you use a child:
 - To change a parent first, export a patched copy (`patch export`) and merge that.
 - Mixture-of-experts models cannot be merged yet.
 - The licences of both parents apply to what you do with the child.
+
+---
+
+### 5.20 Activation patching: which part causes the answer?
+
+A contribution (the prediction chain, `explain`) says what a part *added* to an answer. Activation
+patching tests what it *causes*. It runs two prompts that end in different answers, then runs
+the second again and again, each time with one piece of activity copied from the first, and measures
+how far the answer moves.
+
+In the **Activation patching** tab, enter two prompts that differ in a word or two, such as
+*The capital of France is* and *The capital of Germany is*, and press **Copy and compare**:
+
+- **Left grid:** one word's whole state, copied after one layer. It shows where the information
+  sits. Here it is on *France* up to layer 19 and moves to *is* at layer 20.
+- **Right grid:** one attention head, or in the last column all neurons of a layer.
+- **List:** the strongest heads and single neurons. Click one to fly to it.
+
+An effect of 100% means that copying this one part gives the first prompt's full preference
+for its own answer over the other prompt's. Negative (orange) works against it.
+With Qwen3-0.6B, copying only layer 20 head 13 has an effect of 62% and raises *Paris* from 0.02%
+to 35% after the prompt about Germany. The next strongest, layer 26 head 0, reaches 1.7%.
+
+From the command line:
+
+```bash
+tensortrace swap MODEL --source "The capital of France is" --target "The capital of Germany is"
+```
+
+`--token` and `--against` choose the two answers (by default each prompt's likeliest next
+token), `--top` how many parts to list, and `--patch` and `--chat` work as in `ask`.
+
+- **Keep the prompts alike.** Only tokens that differ, and those after them, are tried. Words are
+  matched by position; a token without a counterpart is left out.
+- **Effects do not add up.** Parts can do the same job twice or make up for each other.
+- **It explains this pair of prompts**, not the model in general. Try a few pairs.
+- **Single neurons** are tried only in the few layers whose neurons matter most.
+- Mixture-of-experts models are not supported.
+
+From Python: `analysis.patching.patch_activity`.
+
+### 5.21 Steering
+
+Steering adds a direction to the model's state while it writes. The weights stay as they are.
+
+In the **Steering** tab:
+
+1. Enter prompts for the usual behavior (**A**) and the behavior to push toward (**B**), 10 or
+   more of each, alike in everything else. Press **Find the direction**.
+2. Move the slider: 100% moves the state as far as A and B lie apart, and negative values push
+   toward A. The model writes an answer to your prompt at each setting, and the table keeps them
+   for comparison. *Shift* is how far the prediction of the next token moved, in bits.
+3. **Use in the Model tab** applies the setting to every token of the next runs, so that you can
+   step through it. **Stop using it**, or undoing the edit, ends that.
+
+From the command line, with a file that `contrast` saved:
+
+```bash
+tensortrace contrast MODEL --a @english.txt --b @french.txt --chat --out french.npz
+tensortrace steer MODEL --direction french.npz --prompt "What is the best way to learn to swim?" \
+    --chat --strength 0,1,2
+```
+
+With six questions in English as A and the same in French as B, Qwen3-0.6B answered an English question
+in English up to 100%, in a garbled mix at 150%, and in French at 200%.
+
+- **The layer matters.** It starts a little before the middle (12 of 28 here). At layer 22, near the
+  one that the Tensor Surgeon suggests, the same push gave garbled French.
+- **Too strong a push ruins the text**, and the content can drift before that. Use the lowest
+  strength that works.
+- **It is not saved in a model file.** To change the weights, use the
+  [Tensor Surgeon](#514-tensor-surgeon) or `patch`.
+- Direction files from older versions lack what steering needs: run `contrast` again.
+- Mixture-of-experts models are not supported.
+
+From Python: `analysis.steering.steer` and `steering_edit`.
 
 ---
 

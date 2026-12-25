@@ -66,6 +66,17 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
   concept, put a line such as `birds: owl, crow, ...` with 12 or more words in a file and pass
   `--words FILE --group birds`.
 
+- **`tensortrace swap MODEL --source "The capital of France is" --target "The capital of Germany is"`**
+  tests causes (activation patching). It copies one part's activity at a time from the source run
+  into the target run. `effect` is how far that moves the answer: 1 is the source's full preference
+  for its own answer, 0 no change, negative works against it. Effects do not add up. Use two prompts that
+  differ in a word or two. `--token` and `--against` name the two answers.
+- **`tensortrace steer MODEL --direction found.npz --prompt "..." --strength 0,1,2`** shows what the
+  model writes when it is pushed from the behavior of A toward that of B, without changing weights. It is a
+  quick test of whether a direction means what you think. The layer that `contrast` suggests is often
+  too late for steering, so by default it uses one a little before the middle. A strong push
+  garbles the text: read the answers.
+
 - **`tensortrace align MODEL OTHER --text FILE`** compares two models of any size and family.
   `match` is how often a word, translated by a map made without it, lands nearest to itself in
   the other model; compare it with `match_by_spelling`. `layers` says which layers correspond,
@@ -114,7 +125,7 @@ between calls. To add it to Claude Code:
 claude mcp add tensortrace -- /path/to/.venv/bin/tensortrace serve /path/to/model.gguf --folder /path/to/work
 ```
 
-The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `explain`, `look`, `survey`, `align`, `patch_new`,
+The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `explain`, `look`, `survey`, `swap`, `steer`, `align`, `patch_new`,
 `patch_add`, `patch_undo`, `patch_show` and `patch_export`. They take the options of the commands without the dashes, and
 no model. They can only read and write files inside `--folder` (by default the folder it was
 started in). One request is carried out at a time.

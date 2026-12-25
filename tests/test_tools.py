@@ -362,3 +362,37 @@ def test_look(tool, llama_model_path) -> None:
     shares = {r["at"]: r["share"] for r in head["in_prompt"]["attends_to"]}
     assert shares == pytest.approx({t: float(weights[2, t]) for t in shares}, abs=2e-3)
     assert "L18.N2549" in tool("look", model, "dog", fails=True)
+
+
+def test_swap_and_steer(tool, llama_model_path, tmp_path) -> None:
+    model = llama_model_path
+    given = ("--source", "abxcd", "--target", "abycd")
+    scores = {}
+    with GGUFFile(model) as gguf:
+        for prompt in given[1::2]:
+            stepper = ExecutionStepper(gguf, CharTokenizer(64))
+            scores[prompt] = [ev.values for ev in stepper.run(prompt)
+                              if ev.point.op.name == "LOGITS"][-1]
+        gap = scores["abxcd"] - scores["abycd"]
+        words = [CharTokenizer(64).decode([int(i)]) for i in (np.argmax(gap), np.argmin(gap))]
+    found = tool("swap", model, *given, "--token", words[0], "--against", words[1], "--top", 3)
+    assert [found["answer"], found["instead_of"]] == words and len(found["parts"]) == 3
+    assert [s["at"] for s in found["streams"]] == [2, 3, 4]
+    assert found["streams"][-1]["effect_after_layer"][-1] == pytest.approx(1.0, abs=1e-3)
+    assert "different answers" in tool("swap", model, "--source", "abc", "--target", "abc",
+                                       fails=True)
+
+    tool("contrast", model, "--a", "ab", "--a", "abc", "--b", "xy", "--b", "xyz", "--out", "d.npz")
+    out = tool("steer", model, "--direction", "d.npz", "--prompt", "abc",
+               "--strength=-2,0,2", "--tokens", 3)
+    assert [r["strength"] for r in out["results"]] == [-2, 0, 2]
+    assert out["results"][1]["shift_bits"] == 0 < out["results"][2]["shift_bits"]
+    plain = tool("ask", model, "--prompt", "abc", "--tokens", 3)["results"][0]["text"]
+    assert out["results"][1]["text"] == plain
+    assert "use 0-" in tool("steer", model, "--direction", "d.npz", "--prompt", "abc",
+                            "--layer", 99, fails=True)
+    old = dict(np.load(tmp_path / "d.npz"))
+    old.pop("gaps")
+    np.savez(tmp_path / "old.npz", **old)
+    assert "run contrast again" in tool("steer", model, "--direction", "old.npz",
+                                        "--prompt", "abc", fails=True)

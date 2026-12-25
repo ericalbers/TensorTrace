@@ -96,6 +96,8 @@ tensortrace/
 ├── analysis/
 │   ├── compare.py          # RecordingDiff
 │   ├── surgeon.py          # Tensor Surgeon: study, find writers, try out
+│   ├── patching.py         # activation patching: copy activity between two prompts
+│   ├── steering.py         # push the stream along a direction
 │   ├── evaluate.py         # scoring a patch on test prompts
 │   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections
@@ -108,7 +110,7 @@ tensortrace/
 ├── ui/
 │   ├── shell.py            # main window and ExecutionController
 │   ├── views.py            # Vectors, Words by layer, Attention
-│   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py  # the tabs with their own data
+│   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py  # the tabs with their own data
 │   ├── word_light.py       # lighting up a word in the scene
 │   ├── inspector.py        # the Inspector and edit bar
 │   └── token_strip.py, scope_selector.py, ledger_view.py (empty)
