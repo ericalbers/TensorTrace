@@ -199,7 +199,8 @@ Scripts and LLM agents can study, patch and score a model with JSON commands or 
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md).
 
 `tensortrace merge` makes a child of two models and scores it next to both. Fine-tunes of one model
-are averaged into a normal `.gguf` file; for models of any size and family, both predict
+are averaged into a normal `.gguf` file: a child of a French and a math version of Qwen3-0.6B was
+better than the original at both. For models of any size and family, both predict
 together: see [section 5.19 of the manual](MANUAL.md#519-merging-two-models).
 
 Most of this also works without a window, through the [command line](MANUAL.md#5-command-reference)

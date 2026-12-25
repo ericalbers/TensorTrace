@@ -1099,21 +1099,27 @@ others.
 shape. Qwen2.5-Coder-0.5B and Qwen2.5-0.5B-Instruct are at 0.47: halfway between them, code
 costs 15.8 bits per word, against 9.1 and 9.0 for the two alone.
 
-As an example, two published fine-tunes of Qwen3-0.6B were merged: Luth-0.6B-Instruct (French)
-and rStar-Coder-Qwen3-0.6B, with 600 coding tasks and 1,000 translations as the test:
+**Example: two skills in one model.** Luth-0.6B-Instruct (French) and qwen3-0.6b-grpo-gsm8k-soup
+(math) are published fine-tunes of Qwen3-0.6B. Three children were scored on 500 math problems, and the
+best, Luth plus 0.5 of the math model's changes, went on to 819 other problems (all from the
+GSM8K test) and 1,000 translations between English and five languages:
 
-| | Coding tasks solved | Translation score | English to French, against the original |
+| | Math problems solved | Translation score | English to French, against the original |
 |---|---|---|---|
-| Qwen3-0.6B, the original | 44.2% | 44.6 | |
-| Luth | 42.5% | 46.3 | +7.4 |
-| rStar-Coder | 43.0% | 44.2 | +1.5 |
-| child: Luth plus 0.5 of rStar-Coder's changes | 44.2% | 46.2 | +6.5 |
-| child: Luth plus all of rStar-Coder's changes | 40.8% | 46.1 | +7.0 |
-| child: halfway between the two | 43.7% | 46.2 | +5.7 |
+| Qwen3-0.6B, the original | 64.7% | 44.6 | |
+| Luth | 67.4% | 46.3 | +7.4 |
+| the math model | 67.8% | 44.5 | -0.2 |
+| **the child** | **69.7%** | **46.2** | **+7.6** |
 
-All children kept the gain in translation. The differences in coding are within chance, and rStar-Coder was no
-better at these tasks than the original, so there was no second skill to combine. A merge can only
-bring together what the parents have: score them first.
+The child is better than the original at both, beyond chance (math: 1.7 to 8.3 points), and as good
+at translation as Luth. Its lead of about 2 points in math over either parent is within chance.
+In coding it is level with Luth (42.3% and 42.5%; the original 44.2%, a difference within chance).
+
+**Score the parents first.** A merge can only bring together what they have, and many published
+fine-tunes are no better than the original: of five trained for math or code, four were not, on these
+tests. One of them, rStar-Coder, was merged with Luth before it was scored; the children kept the gain
+in translation, and there was no skill in coding to add. More is not always better either: with all of the
+math model's changes instead of half, the child solved 68.0% of the 500 problems, not 72.8%.
 
 Good to know:
 

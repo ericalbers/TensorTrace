@@ -101,6 +101,7 @@ neuron that prefers animals may respond to other things too.
 **Fine-tunes of the same model** (same design and tokens): `tensortrace merge average A B --base
 ORIGINAL --share 0.5,0.75,1 --tests FILE --chat --out child.gguf` adds what B learned to A and writes a
 normal model file that every other command can open. Without `--base` it averages the two.
+Score the parents on their skill first: many published fine-tunes are no better than the original.
 Compare `tried` with `a_alone` and `b_alone`, and confirm the winner with other prompts, as it was chosen
 with these. Heed `warning`: with a `likeness` below 0.9 the child is usually worse than both.
 
