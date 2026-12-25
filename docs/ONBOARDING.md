@@ -12,10 +12,11 @@ is put together, in the order you will need it. For using the program, read
 6. [What happens when you press Step](#6-what-happens-when-you-press-step)
 7. [The data structures](#7-the-data-structures)
 8. [The Tensor Surgeon](#8-the-tensor-surgeon)
-9. [Where to make common changes](#9-where-to-make-common-changes)
-10. [Testing](#10-testing)
-11. [Known gaps](#11-known-gaps)
-12. [Words used here](#12-words-used-here)
+9. [The agent tools and two models](#9-the-agent-tools-and-two-models)
+10. [Where to make common changes](#10-where-to-make-common-changes)
+11. [Testing](#11-testing)
+12. [Known gaps](#12-known-gaps)
+13. [Words used here](#13-words-used-here)
 
 ---
 
@@ -54,24 +55,34 @@ most of what is described below.
 
 ```mermaid
 %% Packages and what they import at run time. Arrows point at what is used.
+%% cli also uses every package below directly, for the commands without JSON.
 flowchart TD
-    cli["cli<br/>14 commands"]
+    agents(["scripts and LLM agents"]) -.-> cli
+    agents -.->|"MCP"| serve
+    cli["cli<br/>26 commands"]
+    serve["serve<br/>the JSON commands as MCP tools"]
+    tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, sweep, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]
     scene["scene<br/>spheres, arcs, camera, mouse"]
-    analysis["analysis<br/>compare, latent space, surgeon, probe"]
-    exec["exec<br/>stepper, events, recordings, tracing"]
-    edits["edits<br/>patch table, ledger, rules, surgery"]
+    analysis["analysis<br/>surgeon, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
+    exec["exec<br/>stepper, batch runs, events, recordings,<br/>explanations, children of two models"]
+    edits["edits<br/>patch table, checks, rules,<br/>surgery, patch files"]
     gguf["gguf<br/>file reader, dequantizers, export"]
     util["util<br/>NaN and divergence checks"]
 
     cli --> ui
-    cli --> scene
-    cli --> analysis
-    cli --> exec
+    cli --> tools
+    cli --> serve
+    serve --> tools
+    tools --> analysis
+    tools --> exec
+    tools --> edits
+    tools --> gguf
     ui --> scene
     ui --> analysis
     ui --> exec
     ui --> edits
+    ui --> gguf
     scene --> exec
     scene --> edits
     analysis --> exec
@@ -80,7 +91,7 @@ flowchart TD
     exec --> gguf
     exec --> util
     edits -->|"bake.py only"| gguf
-    edits -.->|"script.py, inside a function"| exec
+    edits -.->|"script.py and recipe.py,<br/>inside a function"| exec
 ```
 
 Source: [01-packages.mmd](diagrams/01-packages.mmd)
@@ -175,7 +186,8 @@ Things that surprise people:
 ## 5. How edits take effect
 
 ```mermaid
-%% The three places where an edit can change a computation.
+%% The three places where an edit can change a computation. PatchTable.put refuses
+%% an edit that could not work (edits/check.py), so none is silently ignored.
 flowchart TB
     subgraph read["Weights: ExecutionStepper.read(tensor, index)"]
         direction TB
@@ -416,6 +428,8 @@ classDiagram
         model: ModelDesc
         patch_table: PatchTable
         rule_engine: RuleEngine
+        weights: WeightCache
+        edit_targets() names and sizes
         run(prompt) events
         start(prompt)
         step_over() StepEvent
@@ -423,6 +437,9 @@ classDiagram
         write(tensor, values) activations
         snapshot() Checkpoint
         replay(checkpoint) events
+    }
+    class WeightCache {
+        read(tensor, index) weights as in the file
     }
     class StepEvent {
         <<dataclass>>
@@ -509,6 +526,7 @@ classDiagram
         patch_table: PatchTable
         rules: RuleEngine
     }
+    ExecutionStepper --> WeightCache : keeps decoded weights
     ExecutionStepper ..> StepEvent : yields
     StepEvent *-- ExecPoint
     StepEvent *-- "0..n" FlowEdges
@@ -536,7 +554,9 @@ after the last finished one.
 classDiagram
     direction LR
     class PatchTable {
+        check(record) raises if it cannot work
         put(record)
+        put_baked(gguf, record)
         remove(tensor, index)
         expire(point)
         apply(tensor, values, index)
@@ -775,7 +795,183 @@ Source: [11-tensor-surgeon.mmd](diagrams/11-tensor-surgeon.mmd)
 The Latent space tab uses the same `BatchRunner` to read many words at once
 (`analysis/words.py`), and so does the Layers & heads tab (`analysis/roles.py`).
 
-## 9. Where to make common changes
+## 9. The agent tools and two models
+
+The JSON commands are functions in `tools.py`. Each gets a `Session`, prints one JSON object, and
+is offered over MCP by `serve.py` (all but `merge`). An agent goes round this loop:
+
+```mermaid
+%% The loop that a script or an LLM agent goes through with the JSON commands.
+flowchart TD
+    subgraph learn["Learn"]
+        direction LR
+        ask["ask<br/>what does it say?"]
+        explain["explain, look, survey<br/>which parts, and what do they do?"]
+        contrast["contrast<br/>what separates prompts A from B?"]
+    end
+    contrast -->|"--out"| direction[("found.npz<br/>Direction")]
+    learn --> patch["patch new, patch add"]
+    direction --> patch
+    patch --> file[("patch.json<br/>Patch: a list of operations,<br/>tied to one model file")]
+    tests[("tests.jsonl<br/>what should change,<br/>what should stay")] --> eval
+    file --> eval["eval<br/>one patch"]
+    direction --> sweep["sweep<br/>many patches"]
+    tests --> sweep
+    eval --> log[("tests.log.jsonl<br/>every patch scored")]
+    sweep --> log
+    log -->|"log --restore"| file
+    eval -->|"score too low:<br/>patch undo, try another"| patch
+    eval -->|"good, also on fresh prompts"| export["patch export<br/>new GGUF file"]
+
+    session["Session (tools.py)<br/>the open model, its decoded weights, earlier results"]
+    session -.->|"one command, or kept open by serve"| learn
+    session -.-> eval
+    session -.-> sweep
+```
+
+Source: [12-agent-tools.mmd](diagrams/12-agent-tools.mmd)
+
+A patch file is not an edit script: it holds whole-part operations (`edits/recipe.py`), and
+`Patch.table()` turns them into surgeries and edit records.
+
+Two models are compared and combined through the text they read, because their tokens, sizes and
+layers differ:
+
+```mermaid
+%% Two different models: how alike they are, and a child that uses both.
+flowchart TD
+    a[("model A")] --> read
+    b[("model B")] --> read
+    text["the same words or running text"] --> read
+    read["read_both<br/>each in its own tokens;<br/>positions matched by text"]
+    read --> compare["compare_models"]
+    compare --> ground["CommonGround<br/>which layers correspond, and how often<br/>a translated word lands on itself"]
+    ground --> tab["Common ground tab,<br/>tensortrace align"]
+
+    a --> parents["two Parents"]
+    b --> parents
+    skills["one sample text per skill"] --> split["split_text<br/>two thirds to learn, one third held back"]
+    split --> blend
+    split --> stitch
+    parents --> blend["make_blend<br/>both predict; fits the Gate that mixes them"]
+    parents --> stitch["make_stitch<br/>A's early layers, a Translation,<br/>B's late layers (experiment)"]
+    blend --> child[("child.npz<br/>ChildFile: the gate or the map,<br/>and where the parents are")]
+    stitch --> child
+    child -->|"build(parents)"| write["Blend or Stitch: write(prompt)"]
+    write --> judge["merge ask, merge eval<br/>next to both parents"]
+```
+
+Source: [13-two-models.mmd](diagrams/13-two-models.mmd)
+
+`Interpreter` (`exec/vocabulary.py`) carries one parent's predictions over to the other's tokens.
+What these parts keep:
+
+```mermaid
+%% What the agent tools and merging keep: patch files, scores and children.
+classDiagram
+    direction LR
+    class Session {
+        gguf: GGUFFile
+        base: the decoded original weights
+        fingerprint: str
+        tokenizer(chat)
+        stepper(table) KeepingStepper
+        original(tests, chat, tokens) earlier results
+        survey(patch)
+    }
+    class Patch {
+        <<dataclass, saved as JSON>>
+        model_name: str
+        model_file: str
+        fingerprint: str
+        ops: list of dict
+        add_scale()
+        add_direction()
+        add_weights()
+        table(gguf) PatchTable
+    }
+    class Direction {
+        <<dataclass, saved as npz>>
+        vectors: one per layer
+        whole: with what A's prompts share
+        suggested: int
+        source: str
+        fingerprint: str
+    }
+    class Test {
+        <<dataclass>>
+        prompt: str
+        kind: change or keep
+        expect: tuple
+        avoid: tuple
+        next: str
+    }
+    class Result {
+        <<dataclass>>
+        test: Test
+        text: str
+        passed: bool
+        why: str
+        probability: float
+        shift: bits the prediction moved
+    }
+    class ChildFile {
+        <<dataclass, saved as npz>>
+        method: blend or stitch
+        parents: name, file and fingerprint of each
+        writer: int
+        arrays: the gate or the map
+        report: dict
+        build(parents) Blend or Stitch
+    }
+    class Parent {
+        gguf: GGUFFile
+        runner: BatchRunner
+        vocabulary: Vocabulary
+        read(texts)
+    }
+    class Blend {
+        writer: Parent
+        listener: Parent
+        gate: Gate
+        interpreter: Interpreter
+        write(prompt, count)
+    }
+    class Gate {
+        <<dataclass>>
+        weights: five numbers
+        fit(inputs, own, other) Gate
+    }
+    class Interpreter {
+        interpret()
+    }
+    class Stitch {
+        first: Parent
+        second: Parent
+        translation: Translation
+        write(prompt, count)
+    }
+    class Translation {
+        <<dataclass>>
+        sources: where A is read
+        depth: layer of B it continues at
+        weights: the linear map
+    }
+    Session ..> Patch : applies
+    Patch ..> Direction : add_direction copies from
+    Result --> Test
+    ChildFile ..> Blend : builds
+    ChildFile ..> Stitch : builds
+    Blend --> "2" Parent
+    Blend *-- Gate
+    Blend *-- Interpreter : turns one's tokens into the other's
+    Stitch --> "2" Parent
+    Stitch *-- Translation
+```
+
+Source: [14-data-patches-children.mmd](diagrams/14-data-patches-children.mmd)
+
+## 10. Where to make common changes
 
 **Support another quantization format.** Add a decoder to `gguf/dequant.py` and to its tables.
 `tests/test_dequant.py` compares it with gguf-py; `tensortrace dequant MODEL` checks a real file.
@@ -803,7 +999,7 @@ section to the manual. A test fails if the manual does not mention the command.
 this page. `tests/test_docs.py` fails if the two differ, or if a class diagram names a field that
 no longer exists.
 
-## 10. Testing
+## 11. Testing
 
 ```bash
 QT_QPA_PLATFORM=offscreen pytest -q      # everything
@@ -822,14 +1018,14 @@ ruff check .
 - CI (`.github/workflows/ci.yml`) runs ruff and the tests on every pull request and on pushes to
   `main`.
 
-## 11. Known gaps
+## 12. Known gaps
 
 - **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the
   Layers & heads tab and Common ground too, the Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.
 
-## 12. Words used here
+## 13. Words used here
 
 | Word | Meaning |
 |---|---|

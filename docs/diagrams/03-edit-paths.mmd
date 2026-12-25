@@ -1,4 +1,5 @@
-%% The three places where an edit can change a computation.
+%% The three places where an edit can change a computation. PatchTable.put refuses
+%% an edit that could not work (edits/check.py), so none is silently ignored.
 flowchart TB
     subgraph read["Weights: ExecutionStepper.read(tensor, index)"]
         direction TB

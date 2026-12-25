@@ -5,6 +5,8 @@ classDiagram
         model: ModelDesc
         patch_table: PatchTable
         rule_engine: RuleEngine
+        weights: WeightCache
+        edit_targets() names and sizes
         run(prompt) events
         start(prompt)
         step_over() StepEvent
@@ -12,6 +14,9 @@ classDiagram
         write(tensor, values) activations
         snapshot() Checkpoint
         replay(checkpoint) events
+    }
+    class WeightCache {
+        read(tensor, index) weights as in the file
     }
     class StepEvent {
         <<dataclass>>
@@ -98,6 +103,7 @@ classDiagram
         patch_table: PatchTable
         rules: RuleEngine
     }
+    ExecutionStepper --> WeightCache : keeps decoded weights
     ExecutionStepper ..> StepEvent : yields
     StepEvent *-- ExecPoint
     StepEvent *-- "0..n" FlowEdges

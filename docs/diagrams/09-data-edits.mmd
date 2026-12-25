@@ -2,7 +2,9 @@
 classDiagram
     direction LR
     class PatchTable {
+        check(record) raises if it cannot work
         put(record)
+        put_baked(gguf, record)
         remove(tensor, index)
         expire(point)
         apply(tensor, values, index)

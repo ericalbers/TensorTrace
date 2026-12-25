@@ -1,22 +1,32 @@
 %% Packages and what they import at run time. Arrows point at what is used.
+%% cli also uses every package below directly, for the commands without JSON.
 flowchart TD
-    cli["cli<br/>14 commands"]
+    agents(["scripts and LLM agents"]) -.-> cli
+    agents -.->|"MCP"| serve
+    cli["cli<br/>26 commands"]
+    serve["serve<br/>the JSON commands as MCP tools"]
+    tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, sweep, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]
     scene["scene<br/>spheres, arcs, camera, mouse"]
-    analysis["analysis<br/>compare, latent space, surgeon, probe"]
-    exec["exec<br/>stepper, events, recordings, tracing"]
-    edits["edits<br/>patch table, ledger, rules, surgery"]
+    analysis["analysis<br/>surgeon, scoring, word vectors,<br/>roles of parts, comparing and merging models"]
+    exec["exec<br/>stepper, batch runs, events, recordings,<br/>explanations, children of two models"]
+    edits["edits<br/>patch table, checks, rules,<br/>surgery, patch files"]
     gguf["gguf<br/>file reader, dequantizers, export"]
     util["util<br/>NaN and divergence checks"]
 
     cli --> ui
-    cli --> scene
-    cli --> analysis
-    cli --> exec
+    cli --> tools
+    cli --> serve
+    serve --> tools
+    tools --> analysis
+    tools --> exec
+    tools --> edits
+    tools --> gguf
     ui --> scene
     ui --> analysis
     ui --> exec
     ui --> edits
+    ui --> gguf
     scene --> exec
     scene --> edits
     analysis --> exec
@@ -25,4 +35,4 @@ flowchart TD
     exec --> gguf
     exec --> util
     edits -->|"bake.py only"| gguf
-    edits -.->|"script.py, inside a function"| exec
+    edits -.->|"script.py and recipe.py,<br/>inside a function"| exec

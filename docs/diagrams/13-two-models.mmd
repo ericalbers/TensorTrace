@@ -1,0 +1,21 @@
+%% Two different models: how alike they are, and a child that uses both.
+flowchart TD
+    a[("model A")] --> read
+    b[("model B")] --> read
+    text["the same words or running text"] --> read
+    read["read_both<br/>each in its own tokens;<br/>positions matched by text"]
+    read --> compare["compare_models"]
+    compare --> ground["CommonGround<br/>which layers correspond, and how often<br/>a translated word lands on itself"]
+    ground --> tab["Common ground tab,<br/>tensortrace align"]
+
+    a --> parents["two Parents"]
+    b --> parents
+    skills["one sample text per skill"] --> split["split_text<br/>two thirds to learn, one third held back"]
+    split --> blend
+    split --> stitch
+    parents --> blend["make_blend<br/>both predict; fits the Gate that mixes them"]
+    parents --> stitch["make_stitch<br/>A's early layers, a Translation,<br/>B's late layers (experiment)"]
+    blend --> child[("child.npz<br/>ChildFile: the gate or the map,<br/>and where the parents are")]
+    stitch --> child
+    child -->|"build(parents)"| write["Blend or Stitch: write(prompt)"]
+    write --> judge["merge ask, merge eval<br/>next to both parents"]

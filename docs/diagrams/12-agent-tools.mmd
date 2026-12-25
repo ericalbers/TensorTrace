@@ -1,0 +1,26 @@
+%% The loop that a script or an LLM agent goes through with the JSON commands.
+flowchart TD
+    subgraph learn["Learn"]
+        direction LR
+        ask["ask<br/>what does it say?"]
+        explain["explain, look, survey<br/>which parts, and what do they do?"]
+        contrast["contrast<br/>what separates prompts A from B?"]
+    end
+    contrast -->|"--out"| direction[("found.npz<br/>Direction")]
+    learn --> patch["patch new, patch add"]
+    direction --> patch
+    patch --> file[("patch.json<br/>Patch: a list of operations,<br/>tied to one model file")]
+    tests[("tests.jsonl<br/>what should change,<br/>what should stay")] --> eval
+    file --> eval["eval<br/>one patch"]
+    direction --> sweep["sweep<br/>many patches"]
+    tests --> sweep
+    eval --> log[("tests.log.jsonl<br/>every patch scored")]
+    sweep --> log
+    log -->|"log --restore"| file
+    eval -->|"score too low:<br/>patch undo, try another"| patch
+    eval -->|"good, also on fresh prompts"| export["patch export<br/>new GGUF file"]
+
+    session["Session (tools.py)<br/>the open model, its decoded weights, earlier results"]
+    session -.->|"one command, or kept open by serve"| learn
+    session -.-> eval
+    session -.-> sweep
