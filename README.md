@@ -32,7 +32,7 @@ tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is"
 | Read | For |
 |---|---|
 | [docs/overview/index.html](docs/overview/index.html) | what TensorTrace can do, on one page to show to others (open it in a browser) |
-| [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 12 slides with speaker notes |
+| [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 14 slides with speaker notes |
 | [docs/TensorTrace-user-guide.pptx](docs/TensorTrace-user-guide.pptx) | learning the window: every tab and feature on a slide, with captures and steps |
 | [MANUAL.md](MANUAL.md) | installing and using TensorTrace: the window, every command, the Python API |
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | working on the code: a guided tour with diagrams. **New engineers start here** |
@@ -191,6 +191,7 @@ what separates two sets of prompts, searches for the best way to remove it from 
 | Latent space | how a list of words is grouped, and how close two words are |
 | Layers & heads | what every layer, head and neuron mostly does |
 | Concepts | what a prompt activates, in parts more readable than neurons (needs a published concept set) |
+| Circuit | how a prompt's words lead to its answer through those concepts |
 | Common ground | how far another model's latent space maps onto this one's |
 | Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
 | Activation patching | which part causes one answer instead of another, tested by copying activity between two prompts |

@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 _CHUNK = 16384              # concepts decoded at once
 _KEPT = 60                  # concepts kept per token and layer
-_MANY = 2000                # more active than this: the set does not describe the token
+TOO_MANY = 2000                # more active than this: the set does not describe the token
 _LOOKED_AT = 500            # of such a token, only its most active concepts are read
 WORDS_EACH = 6              # trigger words remembered per concept
 WORD_COUNT = 1500           # words tried to find them
@@ -151,6 +151,22 @@ class ConceptSet:
         active = x @ self._layers[layer].read("W_enc", index).T + self._bias[layer][0][index]
         return np.maximum(active, 0.0)
 
+    def active(self, layer: int, x: np.ndarray):
+        """Every active concept as ``(row of x, concept, activity)`` arrays, and
+        how many each row has."""
+        rows, columns, values = [], [], []
+        for start, block in self.blocks(layer, x):
+            r, c = np.nonzero(block)
+            rows.append(r)
+            columns.append(c + start)
+            values.append(block[r, c])
+        r, c, v = (np.concatenate(part) for part in (rows, columns, values))
+        return r, c, v, np.bincount(r, minlength=len(x))
+
+    def reads(self, layer: int, index) -> np.ndarray:
+        """What concepts look for in the layer's (normed) input."""
+        return self._layers[layer].read("W_enc", np.asarray(index))
+
     def writes(self, layer: int, index) -> np.ndarray:
         """What concepts add to the layer's output at activity 1."""
         return self._layers[layer].read("W_dec", np.asarray(index))
@@ -216,7 +232,7 @@ class ConceptRun:
         return sorted(found, key=lambda a: -a.size)[:count]
 
 
-def _softmax(scores: np.ndarray) -> np.ndarray:
+def softmax(scores: np.ndarray) -> np.ndarray:
     scores = scores.astype(np.float64)
     odds = np.exp(scores - scores.max(axis=-1, keepdims=True))
     return odds / odds.sum(axis=-1, keepdims=True)
@@ -263,15 +279,8 @@ def read_concepts(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, prompt: str
         if stop():
             raise Stopped
         progress(f"layer {layer} of {model.n_layers}")
-        rows, columns, values = [], [], []
-        for start, block in concepts.blocks(layer, before):
-            r, c = np.nonzero(block)
-            rows.append(r)
-            columns.append(c + start)
-            values.append(block[r, c])
-        r, c, v = (np.concatenate(x) for x in (rows, columns, values))
-        counts[:, layer] = np.bincount(r, minlength=len(ids))
-        for token in np.flatnonzero(counts[:, layer] > _MANY):
+        r, c, v, counts[:, layer] = concepts.active(layer, before)
+        for token in np.flatnonzero(counts[:, layer] > TOO_MANY):
             mine = np.flatnonzero(r == token)
             keep = np.ones(len(r), dtype=bool)
             keep[mine[np.argsort(-v[mine])[_LOOKED_AT:]]] = False
@@ -283,7 +292,7 @@ def read_concepts(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, prompt: str
             mine = np.flatnonzero(r == token)
             told = v[mine] @ writes[at[mine]] + concepts.rest(layer)
             misses[token, layer] = (np.sum((after[token] - told) ** 2)
-                                    if counts[token, layer] <= _MANY else np.nan)
+                                    if counts[token, layer] <= TOO_MANY else np.nan)
             sizes[token, layer] = np.sum(after[token] ** 2)
             size = v[mine] * lengths[at[mine]]
             best = np.argsort(-size)[:_KEPT]
@@ -291,7 +300,7 @@ def read_concepts(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, prompt: str
             active[token].append([Active(layer, int(c[mine[b]]), float(v[mine[b]]),
                                          float(size[b]), float(p)) for b, p in zip(best, push)])
     return ConceptRun([tokenizer.decode([i]) for i in ids], answer,
-                      float(_softmax(scores[0])[answer]), active, counts, misses, sizes)
+                      float(softmax(scores[0])[answer]), active, counts, misses, sizes)
 
 
 # ------------------------------------------------------------ changing them
@@ -348,7 +357,7 @@ def try_turns(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, prompts: list[s
     for change in (None, turning(concepts, turns)):
         runner.mlp = change
         written, scores = generate(runner, ids, max(count, 1))
-        runs.append((written, _softmax(scores)))
+        runs.append((written, softmax(scores)))
     decode, out = tokenizer.decode, []
 
     def likely(chances):

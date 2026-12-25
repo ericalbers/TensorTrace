@@ -92,6 +92,13 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
   and `--common` choose what is listed, and `--set` names another folder (over MCP inside `--folder`).
   The first call tries 1,500 words and takes about a minute.
 
+- **`tensortrace circuit MODEL --prompt "The capital of France is"`** shows how the words lead to the answer through
+  those concepts ([manual](../MANUAL.md#523-circuits), section 5.23). Nodes are named `L19.C77691@4`, the concept at token 4; `from` lists
+  what feeds each one. `without` is measured by leaving the concept out, so rank by it, not by `push` or
+  `influence`: other parts often make up for a missing one. `--against Berlin` explains why the answer is not that word,
+  which gives sharper results. `--token`, `--top`, `--common` and `--set` choose what is explained and listed, and `--out FILE` keeps the graph
+  (`--force` replaces the file). Check `comes_from`: `unexplained` is what the circuit cannot tell you.
+
 - **`tensortrace align MODEL OTHER --text FILE`** compares two models of any size and family.
   `match` is how often a word, translated by a map made without it, lands nearest to itself in
   the other model; compare it with `match_by_spelling`. `layers` says which layers correspond,

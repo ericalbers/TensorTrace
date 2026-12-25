@@ -33,6 +33,8 @@ finds the best layer and strength by itself (sweep tries the ones you name); res
 To understand it: explain a prediction, look at the parts it names, survey the layers.
 swap tests which parts cause an answer, by copying activity between two prompts' runs; steer
 pushes the model along a saved direction without changing it.
+concepts and circuit need a published concept set: the parts a prompt activates, and how they lead
+to its answer.
 align compares its latent space with another model's.
 "keep" tests guard what must stay the same. File names are relative to {folder}, and only
 files inside it can be used. Prompts may be "@file" with one prompt per line."""

@@ -20,7 +20,7 @@ import numpy as np
 from tensortrace.gguf import GGUFFile
 
 COMMANDS = ("ask", "contrast", "patch", "eval", "sweep", "search", "log", "explain", "survey",
-            "look", "swap", "steer", "concepts", "align", "merge")
+            "look", "swap", "steer", "concepts", "circuit", "align", "merge")
 _LONG = 300                 # characters of a continuation that are shown
 
 
@@ -824,6 +824,63 @@ def concepts(session: Session, names: list[str], prompt: str = "", folder: str =
     return out
 
 
+def circuit(session: Session, prompt: str, token: str = "", against: str = "", folder: str = "",
+            table=None, chat: bool = False, top: int = 25, common: bool = False, out: str = "",
+            say=lambda text: None) -> dict:
+    """How a prompt's words lead to its answer, through concepts."""
+    from tensortrace.analysis.circuit import trace_circuit
+    from tensortrace.analysis.concepts import favored
+    from tensortrace.exec import BatchRunner
+
+    found, triggers = session.concepts(folder, say)
+    tokenizer = session.tokenizer(chat)
+    wanted = other = None
+    if token or against:
+        scores = BatchRunner(session.gguf, tokenizer, table, base=session.base).begin(
+            [tokenizer.encode(prompt)])[0]
+        wanted, other = (_token(session, text, scores) if text else None
+                         for text in (token, against))
+    drawn = trace_circuit(session.gguf, tokenizer, found, prompt, wanted, other, max(top, 1),
+                          table, progress=say, base=session.base,
+                          leave_out=(lambda layer, index: False) if common
+                          else triggers.always_on)
+    names = [f"{n.name}@{n.token}" if n.kind == "concept" else "answer" if n.kind == "answer"
+             else f"word@{n.token}" if n.kind == "word" else f"L{n.layer}.unexplained@{n.token}"
+             for n in drawn.nodes]
+    parts = [n for n in drawn.nodes if n.kind == "concept"]
+    raised = iter(favored(session.stepper(table), np.concatenate(
+        [found.writes(n.layer, [n.index]) for n in parts])) if parts else [])
+    rows = []
+    for number, (name, n) in enumerate(zip(names, drawn.nodes)):
+        row: dict = {"node": name}
+        if n.kind == "concept":
+            row |= {"words": [w for w, _ in triggers.of(n.layer, n.index)], "raises": next(raised),
+                    "without": {"p": round(n.without, 4), "score_lost": round(n.real, 3)}}
+        if n.kind != "answer":
+            row |= {"influence": round(n.influence, 4), "push": round(n.push, 3)}
+        fed = {names[e.source]: round(e.weight, 3) for e in drawn.into(number)}
+        rows.append(row | ({"from": fed} if fed else {}))
+    result = {"set": found.folder.name, "tokens": dict(enumerate(drawn.tokens)),
+              "answer": tokenizer.decode([drawn.answer]), "p": round(drawn.chance, 4),
+              "score": round(drawn.score, 3),
+              "comes_from": {k: round(v, 3) for k, v in drawn.ends.items()}}
+    if other is not None:
+        result["against"] = tokenizer.decode([other])
+    if out:
+        _write_json(out, result | {"nodes": rows})
+        result["out"] = out
+    return result | {"nodes": rows, "note": (
+        "node@token; without: measured by running the prompt with that concept off at that token, "
+        "the number to trust; influence: share of the score that passes through a node; push: what "
+        "it adds directly to the score; from: what each source adds to the node; words: sample "
+        "words that activate a concept, so names are guesses; comes_from: how much of the score "
+        "ends in words, in what concepts leave unexplained, or was not followed further")}
+
+
+def _write_json(path: str, data: dict) -> None:
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
 def _odds(likely: list[tuple[str, float]]) -> list[dict]:
     return [{"text": text, "p": round(chance, 4)} for text, chance in likely]
 
@@ -1406,6 +1463,23 @@ def add_parsers(sub) -> None:
                    help="also list concepts that are active for most words")
     running(p)
 
+    p = sub.add_parser("circuit", help="JSON: how a prompt's words lead to its answer, through "
+                                       "the concepts of a published set")
+    p.add_argument("model", help="path to a .gguf file")
+    p.add_argument("--prompt", required=True, metavar="TEXT", help="prompt to take apart")
+    p.add_argument("--token", default="", metavar="WORD",
+                   help="answer to explain (default: the likeliest)")
+    p.add_argument("--against", default="", metavar="WORD",
+                   help="explain why the answer is not this word")
+    p.add_argument("--set", dest="set_folder", default="", metavar="FOLDER",
+                   help="folder of the concept set (default: one beside the model that fits)")
+    p.add_argument("--top", type=int, default=25, help="nodes to list")
+    p.add_argument("--common", action="store_true",
+                   help="also list concepts that are active for most words")
+    p.add_argument("--out", default="", metavar="FILE", help="also write the circuit to this file")
+    p.add_argument("--force", action="store_true", help="replace the file if it exists")
+    running(p)
+
     p = sub.add_parser("patch", help="JSON: make, change, show and export patch files")
     todo = p.add_subparsers(dest="action", required=True)
     q = todo.add_parser("new", help="start an empty patch for a model")
@@ -1631,6 +1705,11 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
     elif args.command == "concepts":
         factors = _numbers(args.factor) if args.factor else []
         layers = _layers(args.layers) if args.layers else None
+    elif args.command == "circuit":
+        if not args.prompt:
+            raise ValueError("the prompt is empty")
+        if args.out:
+            _refuse_existing(args.out, args.force)
     elif args.command == "contrast":
         a, b = read_prompts(args.a), read_prompts(args.b)
     elif args.command in ("explain", "survey", "look"):
@@ -1689,6 +1768,10 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
             return concepts(session, args.names, args.prompt, args.set_folder, factors, args.at,
                             layers, table, args.chat, args.tokens, args.top, args.common,
                             lambda text: print(text, file=sys.stderr))
+        if args.command == "circuit":
+            return circuit(session, args.prompt, args.token, args.against, args.set_folder, table,
+                           args.chat, args.top, args.common, args.out,
+                           lambda text: print(text, file=sys.stderr))
         if args.command == "steer":
             return steer(session, args.direction, prompts, args.layer, strengths, table,
                          args.chat, args.tokens)

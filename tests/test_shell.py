@@ -539,9 +539,9 @@ def tab(name):
 def job():
     wait(lambda: not shell.job_running, "job did not end")
 
-assert [shell.tabs.tabText(i) for i in range(9)] == [
+assert [shell.tabs.tabText(i) for i in range(10)] == [
     "Model", "Vectors", "Words by layer", "Attention", "Latent space",
-    "Layers && heads", "Concepts", "Common ground", "Tensor Surgeon"]
+    "Layers && heads", "Concepts", "Circuit", "Common ground", "Tensor Surgeon"]
 for name in ("Vectors", "Words by layer", "Attention", "Model"):
     tab(name)                                   # nothing has run yet
 shell.generate_spin.setValue(0)
@@ -897,3 +897,66 @@ def test_concepts_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
         make_set(folder / "set", ModelDesc.from_gguf(gguf))
     (folder / "nothing").mkdir()
     _run_script(_CONCEPTS_SCRIPT, llama_model_path, folder)
+
+
+_CIRCUIT_SCRIPT = _TABS_SCRIPT.split("assert [shell.tabs.tabText")[0] + """
+desk = shell.circuit
+shell.generate_spin.setValue(0)
+tab("Circuit")
+assert "Concepts" in desk.message.text() and not desk.trace_button.isEnabled()
+shell.concepts.open_set(sys.argv[2] + "/set")
+desk.sync()
+assert desk.message.text() == "Press Trace"
+desk.prompt.setText("abcd")
+desk.count.setValue(12)
+click(desk.trace_button); job()
+found = desk.found
+assert found is not None, desk.message.text()
+assert "no concept explains" in desk.message.text() and shell.concepts.triggers is not None
+desk.canvas.repaint()
+
+# every part has a place, inside the drawing, and later layers lie higher
+assert len(desk.places) == len(found.nodes) == 13
+room = desk.canvas.rect()
+assert all(room.contains(p.toRect()) for p in desk.places)
+for e in found.edges:
+    assert desk.places[e.source].center().y() > desk.places[e.target].center().y()
+
+# a click describes a part; its test agrees with the concept's own token being everywhere
+which = [i for i, n in enumerate(found.nodes) if n.kind == "concept"]
+def press(i):
+    QTest.mouseClick(desk.canvas, Qt.MouseButton.LeftButton, pos=desk.places[i].center().toPoint())
+press(which[0])
+assert desk.chosen == [which[0]] and found.nodes[which[0]].name in desk.text.text()
+assert "without it" in desk.describe(desk.places[which[0]].center())
+click(desk.test_button); job()
+assert "Without this concept" in desk.text.text()
+desk.add.setChecked(True)
+press(which[1])
+assert desk.chosen == which[:2] and "Selected" in desk.text.text()
+press(0)
+assert not desk.fly_button.isEnabled()          # the answer lies in no layer
+press(0)
+click(desk.fly_button)
+assert shell.tabs.currentWidget() is shell.viewport
+tab("Circuit")
+desk.add.setChecked(False)
+desk.text.linkActivated.emit(str(which[1]))
+assert desk.chosen == [which[1]]
+
+desk.against.setText("a")
+click(desk.trace_button); job()
+assert "instead of" in desk.message.text() or "same token" in desk.message.text()
+print("SHELL-OK", flush=True)
+os._exit(0)
+"""
+
+
+def test_circuit_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
+    """Trace a prompt, look at its parts, switch one off and see its layer."""
+    from test_concepts import make_set
+    from tensortrace.exec import ModelDesc
+
+    with GGUFFile(llama_model_path) as gguf:
+        make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
+    _run_script(_CIRCUIT_SCRIPT, llama_model_path, tmp_path)

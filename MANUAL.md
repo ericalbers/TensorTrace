@@ -14,6 +14,7 @@ read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 | find out which part causes an answer | [5.20](#520-activation-patching-which-part-causes-the-answer) |
 | push the model toward a behavior while it writes | [5.21](#521-steering) |
 | see which concepts a prompt activates, and change them | [5.22](#522-concepts) |
+| see how those concepts lead to the answer | [5.23](#523-circuits) |
 | look up a command | [5](#5-command-reference) |
 | use it from Python | [8](#8-python-api) |
 | let an LLM agent use it | [5.17](#517-tools-for-scripts-and-llm-agents) |
@@ -652,6 +653,7 @@ do not depend on the run.
   the timeline.
 - **Layers & heads** — what every layer, head and neuron mostly does, described below.
 - **Concepts** — what a prompt activates, in parts more readable than neurons, section 5.22.
+- **Circuit** — how a prompt's words lead to its answer through concepts, section 5.23.
 - **Common ground** — this model against another one, described below.
 - **Tensor Surgeon** — section 5.14.
 - **Activation patching** — which part causes an answer, section 5.20.
@@ -1041,6 +1043,7 @@ come from the same model. Section 5.10 has an example.
 | `swap MODEL --source TEXT --target TEXT` | which heads and neurons cause a different answer; section 5.20 |
 | `steer MODEL --direction FILE --prompt TEXT` | what the model writes when pushed toward a behavior; section 5.21 |
 | `concepts MODEL --prompt TEXT` | which concepts of a published set are active, and what changing them does (section 5.22) |
+| `circuit MODEL --prompt TEXT` | how the prompt's words lead to the answer through those concepts (section 5.23) |
 | `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
 | `merge new A B --text FILE --out CHILD`, `ask`, `eval`, `show` | make a child of two models, try it and score it next to both; section 5.19 |
 | `merge average A B --out CHILD.gguf` | average two fine-tunes of one model into a normal model file; section 5.19 |
@@ -1337,6 +1340,61 @@ concept matters, and an unnamed one can: test it.
   cross-layer sets are not supported.
 
 From Python: `analysis.concepts.ConceptSet`, `read_concepts` and `try_turns`.
+
+### 5.23 Circuits
+
+The **Circuit** tab draws how a prompt's words lead to the answer, through the concepts of section 5.22.
+It uses the concept set that is open in the Concepts tab.
+
+1. Enter a prompt of up to 64 tokens and press **Trace**. A short prompt takes about 8 seconds with Qwen3-0.6B. To ask why
+   the answer is not some other word, enter that word under **instead of**.
+2. Read the drawing from the bottom, the prompt's words, to the top, the answer. A box is a concept, in
+   the column of the token where it is active and the row of its layer. Its label is a word that
+   activates it, or after an arrow a word it makes likelier. A dashed **?** is what a layer wrote that no
+   concept explains.
+3. Click a box for its details, what feeds it and what it feeds. **Switch off and answer** shows the answer without it;
+   tick **clicks add to the selection** to switch several off together.
+
+**Colors and lines say different things.**
+
+- **A box's color is measured.** The prompt is run again without that concept at that token. Orange
+  concepts help the answer, blue ones work against it, and gray ones change little.
+- **A line is calculated.** It shows what one part adds to (orange) or takes from (blue) the next,
+  with the attention and the normalization held as they were in this run. These amounts are exact
+  under that assumption: together with the constants, they add up to what the part received.
+
+The two can disagree, because the rest of the model reacts when a concept is missing and often makes up
+for it. In "The opposite of hot is", L23.C36510 adds 5.3 directly to the score of "cold", yet without it the score
+falls by only 0.3. **When they disagree, trust the color.**
+
+From the command line:
+
+```bash
+tensortrace circuit MODEL --prompt "The capital of France is"
+tensortrace circuit MODEL --prompt "The capital of France is" --against Berlin --top 40 --out circuit.json
+```
+
+`--token` explains another answer than the likeliest, `--common` also lists concepts that are active for most
+words, and `--set FOLDER` names a set that lies elsewhere.
+
+**An example.** For "The capital of France is", Qwen3-0.6B (Q8_0) says "Paris" (65%). The drawing shows
+*France* concepts at "France" from layer 6 to 20, then *France* and *city* concepts at "is" from
+layer 19 on. Without the city concept L19.C77691, "Paris" falls to 31%. Asked for "Paris" *instead of Berlin*, the picture
+changes: the largest loss, 1.6 of a lead of 8.5, comes from the *France* concept L23.C123952. So the city
+concepts seem to make the answer a city, and the France concepts help choose which.
+
+**What to know**
+
+- **Much stays unexplained, and the tab says how much.** Here 17% of the influence on "Paris" could be followed
+  back to the prompt's words. 54% ended in parts that no concept explains (16% at the first token
+  alone), and 29% was spread over concepts too weak to follow. Two other short prompts gave similar shares.
+- **It does not show why attention looked where it did.** For that, use the Attention tab or
+  [activation patching](#520-activation-patching-which-part-causes-the-answer).
+- **A circuit explains one answer to one prompt.** Try several before you conclude anything general.
+- The limits of section 5.22 apply: names are guesses, and only the listed kinds of sets and models work.
+
+The method follows "Circuit Tracing" (Ameisen et al., 2025), which circuit-tracer implements; the measured colors are
+an addition. From Python: `analysis.circuit.trace_circuit`.
 
 ---
 

@@ -471,3 +471,28 @@ def test_concepts(tool, llama_model_path, tmp_path) -> None:
                         ((*given, "--at", 9), "tokens 0-3"), ((*given, "--layers", 7), "layer 7"),
                         ((*given, "--factor", 0), "--factor needs")):
         assert said in tool("concepts", model, *wrong, fails=True)
+
+
+def test_circuit(tool, llama_model_path, tmp_path) -> None:
+    from test_concepts import make_set
+    from tensortrace.exec import ModelDesc
+
+    model = llama_model_path
+    assert "no concept set" in tool("circuit", model, "--prompt", "abcd", fails=True)
+    with GGUFFile(model) as gguf:
+        make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
+    given = ("--prompt", "abcd", "--set", "set", "--common")
+    found = tool("circuit", model, *given, "--top", 9, "--out", "graph.json")
+    nodes = {row["node"]: row for row in found["nodes"]}
+    assert len(found["nodes"]) == 10 and found["nodes"][0]["node"] == "answer"
+    assert sum(found["comes_from"].values()) == pytest.approx(1, abs=0.01)
+    assert set(nodes["answer"]["from"]) <= set(nodes)
+    for name, row in nodes.items():
+        if name[:2] in ("L0", "L1") and "unexplained" not in name:
+            assert 0 <= row["without"]["p"] <= 1 and row["raises"]
+    assert json.loads((tmp_path / "graph.json").read_text())["nodes"] == found["nodes"]
+    assert "exists" in tool("circuit", model, *given, "--out", "graph.json", fails=True)
+    versus = tool("circuit", model, *given, "--token", "a", "--against", "b")
+    assert versus["answer"] != versus["against"] and versus["score"] != found["score"]
+    assert "same token" in tool("circuit", model, *given, "--token", "a", "--against", "a",
+                                fails=True)

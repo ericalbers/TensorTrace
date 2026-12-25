@@ -71,6 +71,7 @@ try:
     )
 
     from .common_ground import CommonGroundTab
+    from .circuit import CircuitTab
     from .concepts import ConceptsTab
     from .flow_panels import OperationBar, PredictionPanel
     from .latent_space import LatentSpace
@@ -518,6 +519,7 @@ class TensorTraceShell(QObject):
         self.patching = PatchingTab(self)
         self.steering = SteeringTab(self)
         self.concepts = ConceptsTab(self)
+        self.circuit = CircuitTab(self)
         for title, view, tip in (
                 ("Vectors", self.vectors, "each token's hidden state as a vector"),
                 ("Words by layer", self.words, "what each layer would predict"),
@@ -533,6 +535,9 @@ class TensorTraceShell(QObject):
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.concepts.widget, "Concepts"),
             "what a prompt activates, in parts more readable than neurons")
+        self.tabs.setTabToolTip(
+            self.tabs.addTab(self.circuit.widget, "Circuit"),
+            "how a prompt's words lead to its answer, through concepts")
         self.tabs.setTabToolTip(
             self.tabs.addTab(self.common.widget, "Common ground"),
             "how far another model's latent space maps onto this one's")
@@ -808,6 +813,9 @@ class TensorTraceShell(QObject):
             self.common.sync()
         elif self.tabs.currentWidget() is self.concepts.widget:
             self.concepts.opened()
+        elif self.tabs.currentWidget() is self.circuit.widget:
+            self.concepts.opened()              # finds the set that both tabs use
+            self.circuit.sync()
         elif self.tabs.currentWidget() in (self.patching.widget, self.steering.widget):
             self.patching.sync()
             self.steering.sync()
@@ -909,7 +917,7 @@ class TensorTraceShell(QObject):
             self.roles.say(f"{self._job_title}: {text}")
         elif self.tabs.currentWidget() is self.common.widget:
             self.common.say(f"{self._job_title}: {text}")
-        for tab in (self.patching, self.steering, self.concepts):
+        for tab in (self.patching, self.steering, self.concepts, self.circuit):
             if self.tabs.currentWidget() is tab.widget:
                 tab.say(f"{self._job_title}: {text}")
 
@@ -925,6 +933,7 @@ class TensorTraceShell(QObject):
         self.patching.sync()
         self.steering.sync()
         self.concepts.sync()
+        self.circuit.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:

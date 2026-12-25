@@ -187,11 +187,11 @@ def test_a_token_that_activates_far_too_many_is_not_judged(gguf, concepts, monke
 
     tokenizer = CharTokenizer(VOCAB)
     whole = read_concepts(gguf, tokenizer, concepts, "abcd")
-    monkeypatch.setattr(module, "_MANY", int(np.sort(whole.counts[:, 0])[-2]))
+    monkeypatch.setattr(module, "TOO_MANY", int(np.sort(whole.counts[:, 0])[-2]))
     monkeypatch.setattr(module, "_LOOKED_AT", 3)
     run = read_concepts(gguf, tokenizer, concepts, "abcd")
     most = int(np.argmax(whole.counts[:, 0]))
     assert np.isnan(run.misses[most, 0]) and len(run.active[most][0]) == 3
     assert run.counts.tolist() == whole.counts.tolist() and np.isfinite(run.fit(0))
-    monkeypatch.setattr(module, "_MANY", 0)
+    monkeypatch.setattr(module, "TOO_MANY", 0)
     assert np.isnan(read_concepts(gguf, tokenizer, concepts, "abcd").fit(0))

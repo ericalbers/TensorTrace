@@ -8,6 +8,7 @@ Use TensorTrace to:
 - find out why a model predicted a word: head and neuron contributions, with and without each part
 - test which part causes an answer: activation patching (causal tracing) between two prompts
 - list the concepts a prompt activates (transcoder features, from published sets for Qwen3) and switch them off or up
+- trace the circuit behind an answer: an attribution graph from the prompt's words through concepts, with each concept's effect measured
 - steer the model while it writes: activation steering with a chosen layer and strength
 - find the layers, heads and neurons that separate two sets of prompts (difference in means, steering directions)
 - change behavior by editing weights: remove a direction (abliteration), silence or scale heads and neurons, then export a new .gguf file
@@ -50,6 +51,7 @@ Or run single commands, which print JSON:
 - `tensortrace swap MODEL --source TEXT --target TEXT`: which heads and neurons cause a different answer (activation patching)
 - `tensortrace steer MODEL --direction found.npz --prompt TEXT`: what the model writes when pushed toward a behavior
 - `tensortrace concepts MODEL --prompt TEXT`: which concepts are active, from a downloaded transcoder set, and with `--factor 0` what switching them off does
+- `tensortrace circuit MODEL --prompt TEXT`: how the words lead to the answer through those concepts; `--against WORD` explains why it is not another word
 - `tensortrace merge average A B --base ORIGINAL --out child.gguf`: combine two fine-tunes of one model
 - `tensortrace align MODEL_A MODEL_B`: how far two models' latent spaces map onto each other
 
