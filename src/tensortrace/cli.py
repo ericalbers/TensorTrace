@@ -11,7 +11,8 @@ Current subcommands:
 ``tensortrace record MODEL.gguf --prompt TEXT --out FILE``  save a run's recording
 ``tensortrace compare A.ttrec B.ttrec``       what differs between two recordings
 
-``tensortrace ask, contrast, patch, eval``    JSON tools for scripts and LLM agents
+``tensortrace ask, contrast, patch, eval, sweep, log``  JSON tools for scripts and LLM agents
+``tensortrace serve MODEL.gguf``              the same tools over MCP
 
 ``tensortrace --help`` lists the rest.
 """
@@ -186,6 +187,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="cap channel-row spheres")
 
     tools.add_parsers(sub)
+    p_serve = sub.add_parser("serve", help="offer the JSON commands as MCP tools for LLM agents")
+    p_serve.add_argument("model", help="path to a .gguf file; it stays open")
+    p_serve.add_argument("--folder", default=".",
+                         help="the only folder whose files the tools can read and write")
+    p_serve.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
     return parser
 
 
@@ -721,6 +727,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_script(args)
         if args.command == "fly":
             return cmd_fly(args)
+        if args.command == "serve":
+            from tensortrace.serve import serve
+            return serve(args.model, args.tokenizer, args.folder)
     except (KeyError, ValueError, IndexError, NotImplementedError, OSError) as exc:
         print(f"tensortrace: error: {exc}", file=sys.stderr)
         return 2

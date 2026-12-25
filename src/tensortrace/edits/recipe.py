@@ -218,8 +218,12 @@ class Patch:
 
     # ------------------------------------------------------------------ use
 
-    def table(self, gguf: "GGUFFile") -> PatchTable:
-        """Work the operations out for this model, each on top of those before."""
+    def table(self, gguf: "GGUFFile", base=None) -> PatchTable:
+        """Work the operations out for this model, each on top of those before.
+
+        ``base``, a :class:`~tensortrace.exec.KeepingStepper` without edits,
+        saves decoding the weights again.
+        """
         from tensortrace.exec import CharTokenizer, ExecutionStepper
 
         self.check_model(gguf)
@@ -227,7 +231,12 @@ class Patch:
         stepper = ExecutionStepper(gguf, CharTokenizer(2), patch_table=table, max_kv=1)
 
         def read(name, optional=False):
-            return None if optional and name not in gguf.tensor_infos else stepper.read(name)
+            if optional and name not in gguf.tensor_infos:
+                return None
+            if base is None:
+                return stepper.read(name)
+            values = base.read(name)
+            return table.apply(name, values, (slice(None),) * values.ndim)
         for number, op in enumerate(self.ops, 1):
             try:
                 table.add_surgery(self._surgery(op, read, stepper.model, gguf))
@@ -273,8 +282,9 @@ def layer_ranges(layers: list[int]) -> str:
     return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
 
 
-def describe_op(op: dict) -> str:
-    """One line that says what an operation does."""
+def describe_op(op: dict, short: bool = False) -> str:
+    """One line that says what an operation does; ``short`` leaves out where a
+    direction came from."""
     if op["op"] == "scale":
         shown = ", ".join(op["parts"][:4])
         more = f" and {len(op['parts']) - 4} more" if len(op["parts"]) > 4 else ""
@@ -282,8 +292,9 @@ def describe_op(op: dict) -> str:
                 else f"scale {shown}{more} by {op['factor']:g}")
     if op["op"] == "direction":
         what = "remove" if op["strength"] > 0 else "boost"
-        return (f"{what} {abs(op['strength']):.0%} of the layer {op['found_at']} direction "
-                f"({op['source']}) in layers {layer_ranges(op['layers'])}"
+        source = "" if short else f" ({op['source']})"
+        return (f"{what} {abs(op['strength']):.0%} of the layer {op['found_at']} direction"
+                f"{source} in layers {layer_ranges(op['layers'])}"
                 + (" and the word vectors" if op["embeddings"] else ""))
     block = ", ".join(str(a) if b == a + 1 else f"{a}:{b}" for a, b in op["block"])
     joined = {"set": "to", "add": "plus", "scale": "times"}[op["how"]]

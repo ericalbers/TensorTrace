@@ -267,6 +267,13 @@ class PatchTable:
                 if not should_expire(record, point, record.created_at in self._passed):
                     yield record
 
+    def touches(self, tensor: str) -> bool:
+        """Whether anything here changes this tensor's weights."""
+        with self._lock:
+            return (any(r.tensor == tensor for r in self._order)
+                    or any(tensor in s.tensors for s in self._surgeries)
+                    or self.has_baked(tensor))
+
     def is_clean(self) -> bool:
         return len(self._order) == 0 and not self._surgeries
 

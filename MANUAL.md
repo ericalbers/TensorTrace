@@ -876,8 +876,8 @@ come from the same model. Section 5.10 has an example.
 
 ### 5.17 Tools for scripts and LLM agents
 
-`tensortrace ask`, `tensortrace contrast`, `tensortrace patch` and `tensortrace eval` print
-JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
+`tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
+`tensortrace sweep` and `tensortrace log` print JSON and work without the window. [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use
 them together.
 
 | Command | Does |
@@ -886,9 +886,14 @@ them together.
 | `contrast MODEL --a @a.txt --b @b.txt` | the layer, heads and neurons that separate two sets of prompts; `--out` saves the directions |
 | `patch new`, `add`, `undo`, `show`, `export` | make a small patch file and write a patched copy of the model |
 | `eval MODEL --patch FILE --tests FILE` | score a patch: what changed as wanted, and what stayed the same |
+| `sweep MODEL --tests FILE --direction FILE` | score many patches in one go, best first |
+| `log TESTS` | list the patches scored so far, or restore one |
 
 Prompts can be given as text or as `@file` with one prompt per line. `ask`, `contrast` and
 `eval` take `--patch` to use a patched model and `--chat` to send prompts as chat messages.
+`tensortrace serve MODEL` keeps the model open and offers the same commands to LLM agents as MCP
+tools.
+
 These patches are not the sidecar files of section 5.13, and the window cannot open them yet.
 
 ### 5.18 Where the other commands are described
@@ -1005,7 +1010,8 @@ This tool is **intentionally slow** ([README, section 6](README.md#6-performance
 - `inspect` / `describe`: instant (metadata only)
 - `dequant` (every tensor): several seconds
 - `step`, `parity`, `record`: one to a few seconds per token (367 operations)
-- `ask`, `contrast`, `eval`: 4 to 15 seconds, and about 4.4 GB of memory each, so run only one
+- `ask`, `contrast`, `eval`: 4 to 15 seconds; `sweep`: about 4 seconds per patch with 10 tests;
+  4 to 6 GB of memory each, so run only one
   or two at a time
 - the window: slower while playing, because each step is drawn
 

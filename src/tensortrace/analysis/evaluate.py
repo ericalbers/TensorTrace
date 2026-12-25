@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 _FIELDS = {"prompt", "kind", "expect", "avoid", "next"}
 
 
-@dataclass
+@dataclass(frozen=True)
 class Test:
     """One prompt. Every test must meet its ``expect``, ``avoid`` and ``next``;
     ``keep`` tests must also go on predicting what the original weights predict."""
@@ -88,18 +88,20 @@ def _test(item, where: str) -> Test:
 
 
 def evaluate(gguf: "GGUFFile", tokenizer, tests: list[Test], table: "PatchTable | None",
-             count: int = 16, max_shift: float = 0.5) -> list[Result]:
+             count: int = 16, max_shift: float = 0.5, base=None,
+             original=None) -> list[Result]:
     """Run every test with the original weights and, if given, the patched ones.
 
     A ``keep`` test passes while the likeliest next token stays the same and
-    the prediction moves by at most ``max_shift`` bits.
+    the prediction moves by at most ``max_shift`` bits. ``base`` shares decoded
+    weights, and ``original`` is an earlier :func:`run_tests` without a patch.
     """
-    texts, scores, chances = _run(gguf, tokenizer, tests, None, count)
+    texts, scores, chances = original or run_tests(gguf, tokenizer, tests, None, count, base)
     before = [_meets(*each) for each in zip(tests, texts, chances)]
     if table is None:
         return [Result(t, texts[i], not before[i], before[i], chances[i], texts[i],
                        not before[i], chances[i]) for i, t in enumerate(tests)]
-    after, new_scores, new_chances = _run(gguf, tokenizer, tests, table, count)
+    after, new_scores, new_chances = run_tests(gguf, tokenizer, tests, table, count, base)
     shifts = _shift(scores, new_scores)
     results = []
     for i, test in enumerate(tests):
@@ -127,8 +129,9 @@ def _meets(test: Test, text: str, chance: float | None) -> str:
     return ""
 
 
-def _run(gguf, tokenizer, tests: list[Test], table, count: int):
-    runner = BatchRunner(gguf, tokenizer, patch_table=table, keep_weights=True)
+def run_tests(gguf: "GGUFFile", tokenizer, tests: list[Test], table, count: int, base=None):
+    """Every test's continuation, next-token scores and chance of its ``next``."""
+    runner = BatchRunner(gguf, tokenizer, patch_table=table, keep_weights=True, base=base)
     prompts = [tokenizer.encode(test.prompt) for test in tests]
     written, scores = generate(runner, prompts, count)
     texts = [tokenizer.decode(ids) for ids in written]

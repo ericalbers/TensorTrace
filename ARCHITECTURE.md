@@ -50,7 +50,8 @@ written. The model file is never written to. Saving an edited model creates a ne
 ```text
 tensortrace/
 ├── cli.py                  # all commands
-├── tools.py                # ask, contrast, patch, eval: JSON for scripts and agents
+├── tools.py                # ask, contrast, patch, eval, sweep, log: JSON for agents
+├── serve.py                # the same tools over MCP
 ├── gguf/
 │   ├── reader.py           # GGUFFile: header, metadata, tensor index
 │   ├── dequant.py          # block decoders
@@ -93,6 +94,7 @@ tensortrace/
 │   ├── compare.py          # RecordingDiff
 │   ├── surgeon.py          # Tensor Surgeon: study, find writers, try out
 │   ├── evaluate.py         # scoring a patch on test prompts
+│   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections
 │   ├── activity.py         # which neurons and heads write a word's vector
 │   ├── roles.py            # what every layer, head and neuron mostly does

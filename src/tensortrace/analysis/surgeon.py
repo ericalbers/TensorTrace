@@ -120,8 +120,8 @@ def compare_groups(a: Group, b: Group) -> Study:
 
 def run_group(gguf: "GGUFFile", tokenizer, prompts: list[str],
               table: "PatchTable | None" = None,
-              stop: Callable[[], bool] = lambda: False) -> Group:
-    runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop)
+              stop: Callable[[], bool] = lambda: False, base=None) -> Group:
+    runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, base=base)
     streams, neurons, heads = [], [], []
 
     def keep(layer, active, mixed, stream):
@@ -135,11 +135,11 @@ def run_group(gguf: "GGUFFile", tokenizer, prompts: list[str],
 
 def study(gguf: "GGUFFile", tokenizer, a: list[str], b: list[str],
           table: "PatchTable | None" = None,
-          stop: Callable[[], bool] = lambda: False) -> Study:
+          stop: Callable[[], bool] = lambda: False, base=None) -> Study:
     if not a or not b:
         raise ValueError("both sets need at least one prompt")
-    return compare_groups(run_group(gguf, tokenizer, a, table, stop),
-                          run_group(gguf, tokenizer, b, table, stop))
+    return compare_groups(run_group(gguf, tokenizer, a, table, stop, base),
+                          run_group(gguf, tokenizer, b, table, stop, base))
 
 
 def find_writers(found: Study, read, model, layer: int, count: int = 30) -> list[Writer]:

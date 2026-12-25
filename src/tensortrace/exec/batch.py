@@ -38,10 +38,14 @@ class KeepingStepper(ExecutionStepper):
 
     It uses at most a third of the memory that was free when it was made; what
     does not fit is decoded each time. The edits must not change meanwhile.
+
+    With ``base``, a keeping stepper of the same model without edits, only the
+    matrices that the edits change are held here; the rest are shared.
     """
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, base: "KeepingStepper | None" = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._base = base
         self._kept: dict[tuple[str, str], np.ndarray] = {}
         self._room = _free_memory() // 3
 
@@ -49,7 +53,16 @@ class KeepingStepper(ExecutionStepper):
         key = (tensor, repr(index))
         values = self._kept.get(key)
         if values is None:
-            values = super().read(tensor, index)
+            table = self.patch_table
+            if self._base is not None and (table is None or not table.touches(tensor)):
+                return self._base.read(tensor, index)
+            if self._base is not None and not table.has_baked(tensor):
+                values = self._base.read(tensor, index)
+                where = index if isinstance(index, tuple) else () if index is None else (index,)
+                values = table.apply(
+                    tensor, values, where + (slice(None),) * (values.ndim - len(where)))
+            else:
+                values = super().read(tensor, index)
             if values.nbytes <= self._room:
                 self._room -= values.nbytes
                 values.flags.writeable = False      # everyone gets the same array
@@ -72,14 +85,19 @@ class BatchRunner:
     each prompt's attention ``(heads, new tokens, tokens so far)`` and the
     stream leaving the layer, the prompts' tokens one after another.
 
-    ``keep_weights`` makes further passes much faster (:class:`KeepingStepper`).
+    ``keep_weights`` makes further passes much faster (:class:`KeepingStepper`);
+    ``base`` also shares the weights that the edits leave alone.
     """
 
     def __init__(self, gguf: "GGUFFile", tokenizer, patch_table: "PatchTable | None" = None,
                  stop: Callable[[], bool] = lambda: False,
-                 keep_weights: bool = False) -> None:
-        kind = KeepingStepper if keep_weights else ExecutionStepper
-        self.stepper = kind(gguf, tokenizer, patch_table=patch_table, max_kv=1)
+                 keep_weights: bool = False, base: KeepingStepper | None = None) -> None:
+        if base is not None:
+            self.stepper = KeepingStepper(gguf, tokenizer, patch_table=patch_table, max_kv=1,
+                                          base=base)
+        else:
+            kind = KeepingStepper if keep_weights else ExecutionStepper
+            self.stepper = kind(gguf, tokenizer, patch_table=patch_table, max_kv=1)
         self.model = self.stepper.model
         if any(roles.is_moe for roles in self.model.layers):
             raise ValueError("mixture-of-experts models are not supported here yet")

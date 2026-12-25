@@ -24,7 +24,7 @@ def tool(capsys, monkeypatch, tmp_path):
 
     def run(*args, fails=False):
         capsys.readouterr()
-        if args[0] != "patch":
+        if args[0] not in ("patch", "log"):
             args = (*args, "--tokenizer", "char")
         code = main([str(a) for a in args])
         found = json.loads(capsys.readouterr().out)
@@ -200,3 +200,74 @@ def test_mistakes_get_json_errors(tool, llama_model_path, llama_moe_model_path, 
     assert "--model" in tool("patch", "add", "p.json", "--scale", "L0.H1", fails=True)
     tool("patch", "add", "p.json", "--scale", "L0.H1", "--model", model)
     tool("patch", "add", "p.json", "--scale", "L0.H2")               # remembered
+
+
+def test_shared_weights_are_the_patched_weights(llama_model_path) -> None:
+    from tensortrace.exec import KeepingStepper
+    with GGUFFile(llama_model_path) as gguf:
+        model, tokenizer = ModelDesc.from_gguf(gguf), CharTokenizer(64)
+        patch = Patch.new(gguf, "p.json")
+        patch.add_scale(model, ["L0.H1", "L1.N3"], 0.0)
+        patch.add_weights(gguf, model.token_embd, (slice(3, 9),), "scale", 2.0)
+        base = KeepingStepper(gguf, tokenizer, max_kv=1)
+        shared, plain = patch.table(gguf, base), patch.table(gguf)
+        one = BatchRunner(gguf, tokenizer, shared, base=base)
+        prompts = [tokenizer.encode("abcdef")]
+        np.testing.assert_allclose(one.begin(prompts),
+                                   BatchRunner(gguf, tokenizer, plain).begin(prompts), atol=1e-6)
+        # the originals are still that, and only changed matrices are held twice
+        np.testing.assert_allclose(BatchRunner(gguf, tokenizer, base=base).begin(prompts),
+                                   BatchRunner(gguf, tokenizer).begin(prompts), atol=1e-6)
+        assert {name for name, _ in one.stepper._kept} <= {
+            n for s in shared.surgeries for n in s.tensors}
+
+
+@pytest.fixture()
+def tests_file(tmp_path):
+    (tmp_path / "t.jsonl").write_text(
+        '{"prompt": "abc", "avoid": "zz", "next": "d"}\n{"prompt": "ab", "kind": "keep"}\n')
+    return "t.jsonl"
+
+
+def test_sweep_and_log(tool, tests_file, llama_model_path, tmp_path) -> None:
+    model = llama_model_path
+    tool("contrast", model, "--a", "ab", "--a", "abc", "--b", "xy", "--b", "xyz", "--out", "d.npz")
+    found = tool("sweep", model, "--tests", tests_file, "--direction", "d.npz", "--layer", "0-1",
+                 "--strength", "0.5,1", "--tokens", 2)
+    assert (found["tried"], found["already_in_log"]) == (4, 0)
+    ranks = [(-r["score"], -round(r["next_p"], 1), r["keep_shift_bits"]) for r in found["results"]]
+    assert ranks == sorted(ranks)
+
+    # a patch made by hand scores the same, and is known to the log
+    best = found["results"][0]
+    assert tool("log", tests_file, "--restore", best["id"], "--out", "b.json", fails=False)
+    alone = tool("eval", model, "--tests", tests_file, "--patch", "b.json", "--tokens", 2)
+    assert alone["score"] == best["score"]
+    assert alone["keep"]["mean_shift_bits"] == best["keep_shift_bits"]
+    again = tool("sweep", model, "--tests", tests_file, "--direction", "d.npz", "--layer", "0-1",
+                 "--strength", "1,2", "--tokens", 2)
+    assert (again["tried"], again["already_in_log"]) == (4, 2)
+    assert tool("sweep", model, "--tests", tests_file, "--direction", "d.npz",
+                "--tokens", 1)["already_in_log"] == 0       # other options, other score
+
+    # parts one by one, on top of a patch
+    parts = tool("sweep", model, "--tests", tests_file, "--scale", "L0.H1", "L1.N3", "--patch",
+                 "b.json", "--tokens", 2)
+    assert {r["operation"] for r in parts["results"]} == {"silence L0.H1", "silence L1.N3"}
+    listed = tool("log", tests_file, "--recent", "--top", 1)
+    assert listed["attempts"] == 9 and len(listed["results"][0]["operations"]) == 2
+
+    log = tmp_path / "t.log.jsonl"
+    log.write_text(log.read_text() + '{"key": "cut sho')        # as after a crash
+    tool("eval", model, "--tests", tests_file, "--patch", "b.json", "--tokens", 3)
+    assert tool("log", tests_file)["attempts"] == 10
+    (tmp_path / tests_file).write_text('{"prompt": "abc", "avoid": "q"}')
+    changed = tool("log", tests_file)
+    assert changed["attempts"] == 0 and "tests changed" in changed["note"]
+
+
+def test_sweep_mistakes(tool, tests_file, llama_model_path) -> None:
+    sweep = ("sweep", llama_model_path, "--tests", tests_file, "--scale", "L0.H1", "L0.H2")
+    assert "--limit" in tool(*sweep, "--factor", "0,1,2", "--limit", 5, fails=True)
+    assert "numbers" in tool(*sweep, "--factor", "0;1", fails=True)
+    assert "no attempt 7" in tool("log", tests_file, "--restore", 7, "--out", "x.json", fails=True)

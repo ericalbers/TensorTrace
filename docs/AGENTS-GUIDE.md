@@ -1,6 +1,6 @@
 # Changing a model with TensorTrace: a guide for LLM agents
 
-Four commands let a script or an LLM agent study a GGUF model, change its weights and check
+These commands let a script or an LLM agent study a GGUF model, change its weights and check
 the result. Each prints one JSON object on standard output. On a mistake it is
 `{"error": "..."}` with exit code 2 (a mistyped option prints ordinary usage help instead).
 
@@ -30,17 +30,54 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
    tensortrace patch add try1.json --direction found.npz
    ```
 
-4. **Score it**, then vary one thing and compare:
+4. **Score it** and read the answers that failed:
 
    ```bash
    tensortrace eval MODEL --patch try1.json --tests tests.jsonl --chat
    ```
 
-5. **Write the model** once the score is good:
+5. **Try many variants at once**, best first, and keep the best:
 
    ```bash
-   tensortrace patch export try1.json edited.gguf
+   tensortrace sweep MODEL --tests tests.jsonl --chat --direction found.npz --layer 18-24 --strength 0.8,1,1.2
+   tensortrace log tests.jsonl --restore 5 --out best.json
    ```
+
+6. **Write the model** once the score is good:
+
+   ```bash
+   tensortrace patch export best.json edited.gguf
+   ```
+
+## Sweeps and the log
+
+`sweep` tries every combination of `--layer`, `--strength` and `--layers` (repeat `--layers` to
+compare several ranges). With `--scale L16.H14 L18.N2549` it tries each part by itself, which
+shows which ones matter; `--together` changes them all at once. `--patch FILE` puts every
+variant on top of that patch. More than 40 variants are refused unless you raise `--limit`.
+
+`eval` and `sweep` write every scored patch to a log beside the tests: `tests.jsonl` gets
+`tests.log.jsonl`. `sweep` does not run a patch again that is in the log with the same model,
+tests and options. `tensortrace log tests.jsonl` lists the attempts, best first, or latest first
+with `--recent`. After you change the tests, older attempts are no longer listed, because
+their scores would not compare.
+
+The best of many variants is partly luck, more so with few tests. Check it on fresh prompts
+before you trust it.
+
+## Keeping the model open
+
+`tensortrace serve MODEL` offers the same commands as MCP tools and keeps the decoded weights
+between calls. To add it to Claude Code:
+
+```bash
+claude mcp add tensortrace -- /path/to/.venv/bin/tensortrace serve /path/to/model.gguf --folder /path/to/work
+```
+
+The tools are `ask`, `contrast`, `eval`, `sweep`, `log`, `patch_new`, `patch_add`, `patch_undo`,
+`patch_show` and `patch_export`. They take the options of the commands without the dashes, and
+no model. They can only read and write files inside `--folder` (by default the folder it was
+started in). One request is carried out at a time.
 
 ## Reading the score
 
@@ -59,7 +96,7 @@ tell whether a failing patch is getting closer. Only failed tests are listed; `-
 
 ## What works
 
-- **Try the layers around the suggested one**, with `patch add --layer N`. On Qwen3-0.6B, a
+- **Try the layers around the suggested one**, with `sweep --layer A-B`. On Qwen3-0.6B, a
   patch to answer French questions in English scored 0.2 at the suggested layer 22 and 0.64 at 21.
 - **Then the strength.** `--strength 1` removes the direction; 1.5 often damages other answers.
 - **Use 10 or more matched prompts per side**, and test on prompts that are in neither file.
@@ -68,7 +105,7 @@ tell whether a failing patch is getting closer. Only failed tests are listed; `-
 - **Use `--chat`** in every command for instruction-tuned models, or in none.
 - `share` in `contrast` is how much of the difference a part writes, not proof that it is the
   cause. Silence it (`patch add --scale L18.H12`) and score that.
-- **Run one or two commands at a time.** Each holds the decoded weights: about 4.4 GB for a
+- **Run one or two commands at a time.** Each holds the decoded weights: 4 to 6 GB for a
   0.6B model. Many at once can exhaust the computer's memory.
 
 ## Patch operations
