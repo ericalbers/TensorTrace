@@ -254,5 +254,7 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 
 ## Author and License
 
-TensorTrace is made by Eric Albers and released under the [MIT License](LICENSE). Models are not
-part of it: each has its own license, which also applies to edited copies.
+TensorTrace is made by Eric Albers ([website](https://www.ericalbers.com),
+[LinkedIn](https://www.linkedin.com/in/ericalbers314)) and released under the
+[MIT License](LICENSE). Models are not part of it: each has its own license, which also applies
+to edited copies.

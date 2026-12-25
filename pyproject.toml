@@ -37,6 +37,10 @@ tokenizer = [
     "jinja2>=3",
 ]
 
+[project.urls]
+"Author website" = "https://www.ericalbers.com"
+"Author on LinkedIn" = "https://www.linkedin.com/in/ericalbers314"
+
 [project.scripts]
 tensortrace = "tensortrace.cli:main"
 
