@@ -113,3 +113,15 @@ def test_the_process_speaks_only_json(llama_model_path, tmp_path) -> None:
     assert done.returncode == 0 and [r["id"] for r in replies] == [1, 2, None], done.stderr
     assert replies[0]["result"]["protocolVersion"] == "2024-11-05"
     assert replies[2]["error"]["code"] == -32700
+
+
+def test_concepts_over_mcp(server, tmp_path) -> None:
+    from test_concepts import make_set
+
+    make_set(tmp_path / "set", server.session.base.model)
+    given = {"prompt": "abcd", "set_folder": "set"}
+    found = _call(server, "concepts", **given, common=True, top=2)
+    names = [row["concept"] for row in found["concepts"]]
+    tested = _call(server, "concepts", names=names, **given, factor="0")
+    assert [row["concept"] for row in tested["concepts"]] == names and len(tested["tests"]) == 1
+    assert "outside" in _call(server, "concepts", prompt="abcd", set_folder="..", fails=True)

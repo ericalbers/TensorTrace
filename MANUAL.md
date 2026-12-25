@@ -13,6 +13,7 @@ read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 | remove a behavior from the weights | [5.14](#514-tensor-surgeon) |
 | find out which part causes an answer | [5.20](#520-activation-patching-which-part-causes-the-answer) |
 | push the model toward a behavior while it writes | [5.21](#521-steering) |
+| see which concepts a prompt activates, and change them | [5.22](#522-concepts) |
 | look up a command | [5](#5-command-reference) |
 | use it from Python | [8](#8-python-api) |
 | let an LLM agent use it | [5.17](#517-tools-for-scripts-and-llm-agents) |
@@ -650,6 +651,7 @@ do not depend on the run.
 - **Latent space** — a list of words as vectors, described below. It does not follow
   the timeline.
 - **Layers & heads** — what every layer, head and neuron mostly does, described below.
+- **Concepts** — what a prompt activates, in parts more readable than neurons, section 5.22.
 - **Common ground** — this model against another one, described below.
 - **Tensor Surgeon** — section 5.14.
 - **Activation patching** — which part causes an answer, section 5.20.
@@ -1021,7 +1023,7 @@ come from the same model. Section 5.10 has an example.
 
 `tensortrace ask`, `tensortrace contrast`, `tensortrace patch`, `tensortrace eval`,
 `tensortrace sweep`, `tensortrace search`, `tensortrace log`, `tensortrace explain`, `tensortrace look`,
-`tensortrace survey`, `tensortrace swap`, `tensortrace steer`, `tensortrace align` and
+`tensortrace survey`, `tensortrace swap`, `tensortrace steer`, `tensortrace concepts`, `tensortrace align` and
 `tensortrace merge` print JSON and work without the window.
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md) explains how to use them together.
 
@@ -1038,6 +1040,7 @@ come from the same model. Section 5.10 has an example.
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
 | `swap MODEL --source TEXT --target TEXT` | which heads and neurons cause a different answer; section 5.20 |
 | `steer MODEL --direction FILE --prompt TEXT` | what the model writes when pushed toward a behavior; section 5.21 |
+| `concepts MODEL --prompt TEXT` | which concepts of a published set are active, and what changing them does (section 5.22) |
 | `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
 | `merge new A B --text FILE --out CHILD`, `ask`, `eval`, `show` | make a child of two models, try it and score it next to both; section 5.19 |
 | `merge average A B --out CHILD.gguf` | average two fine-tunes of one model into a normal model file; section 5.19 |
@@ -1264,6 +1267,76 @@ in English up to 100%, in a garbled mix at 150%, and in French at 200%.
 - Mixture-of-experts models are not supported.
 
 From Python: `analysis.steering.steer` and `steering_edit`.
+
+### 5.22 Concepts
+
+One neuron serves many words, which makes neurons hard to read. A **concept set** (a set of
+*transcoders*) describes what each layer's neurons do with far more units, 163,840 per layer for
+Qwen3-0.6B, of which only about 4 to 45 are active at a token. Many of them stand for one thing.
+Others train and publish these sets; TensorTrace reads them, it does not make them.
+
+**Get a set.** The one for Qwen3-0.6B takes 18.8 GB (MIT license):
+
+```bash
+hf download mwhanna/qwen3-0.6b-transcoders-lowl0 --include "layer_*.safetensors" \
+    --local-dir models/qwen3-0.6b-transcoders
+```
+
+Without `--include` it also fetches 34 GB of example texts, which TensorTrace does not read. Put
+the folder beside the model file and it is found by itself. The same author has sets for
+Qwen3 1.7B, 4B, 8B and 14B; only the 0.6B one was tested here.
+
+In the **Concepts** tab:
+
+1. Enter a prompt and press **Read concepts**. The first time for each model file, this also tries 1,500
+   common words to see what activates each concept (about a minute). Later prompts take seconds.
+2. Choose a token on the left. For each concept the table shows its *activity*; its *size*, how much it
+   writes there; its *push*, what that adds directly to the score of the predicted word; the sample
+   words that activate it most; and the next words it favors. The names are guesses from these words.
+3. Choose a layer, or sort by push. Concepts that are active for most words are left out, because they
+   say little about the prompt; tick the box to see them.
+4. Select one or more concepts, set the strength (0 is off, 2 doubles) and press **Test**. The table below
+   shows the answer with and without the change. **Show the layer in 3D** opens the layer in the Model tab.
+
+From the command line:
+
+```bash
+tensortrace concepts MODEL --prompt "The capital of France is"
+tensortrace concepts MODEL L22.C76962 L19.C77691 L22.C62435 --prompt "The capital of France is" --factor 0
+```
+
+`--at 3` lists the concepts of another token, `--layers 20-24` only some layers, `--common` also those
+active for most words, and `--set FOLDER` names a set that lies elsewhere.
+
+**An example.** For "The capital of France is", Qwen3-0.6B (Q8_0) gives "Paris" 65%. At the last token,
+L23.C123952 answers to *France* and favors *French*; L22.C62435 favors *city*; L22.C76962 and
+L19.C77691 favor capitals such as *Paris*, *Vienna* and *Berlin*. Switched off:
+
+| Off | "Paris" for France | "Berlin" for Germany |
+|---|---|---|
+| nothing | 65% | 49% |
+| the two *France* concepts (L23.C123952, L21.C24464) | 59% | 48% |
+| the three *city* concepts | **7%** | **8%** |
+
+A sentence about boiling water did not change in either case. Of 12 other concepts tried one at a time, ten
+moved "Paris" by 15 points or less. The other two moved it more: without L24.C16259 it fell to 36%, and
+without L27.C120812, which works against it, it rose to 95%. So a fitting name is no proof that a
+concept matters, and an unnamed one can: test it.
+
+**What to know**
+
+- **Concepts leave part of the layer out.** The tab shows how much they explain. On four short texts, that was
+  34% to 84% in layers 0 to 15 of Qwen3-0.6B, and 53% to 92% from layer 16 on. A test changes only the
+  chosen concepts and keeps the unexplained part, so its result holds for the real model.
+- **The first token is unlike all others** and switches on thousands of concepts. It is left out of these numbers.
+- **A set belongs to one model.** A fine-tune has the same shape, so its original's set opens, but may fit
+  worse: look at how much is explained. Compression costs little: Q4_K_M was at most 3 points behind Q8_0.
+- **Concepts cannot be saved into a model file.** To change weights, use the
+  [Tensor Surgeon](#514-tensor-surgeon) or `patch`.
+- Supported are plain per-layer sets in the format of circuit-tracer. Gemma 2 and 3, mixture-of-experts models, and
+  cross-layer sets are not supported.
+
+From Python: `analysis.concepts.ConceptSet`, `read_concepts` and `try_turns`.
 
 ---
 

@@ -101,6 +101,7 @@ tensortrace/
 │   ├── patching.py         # activation patching: copy activity between two prompts
 │   ├── search.py           # looks for the best direction edit
 │   ├── steering.py         # push the stream along a direction
+│   ├── concepts.py         # published transcoder sets: active concepts, changing them
 │   ├── evaluate.py         # scoring a patch on test prompts
 │   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections
@@ -114,7 +115,7 @@ tensortrace/
 ├── ui/
 │   ├── shell.py            # main window and ExecutionController
 │   ├── views.py            # Vectors, Words by layer, Attention
-│   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py  # the tabs with their own data
+│   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py, concepts.py  # the tabs with their own data
 │   ├── surgeon_search.py   # the Surgeon's search dialog and job
 │   ├── word_light.py       # lighting up a word in the scene
 │   ├── flow_panels.py      # operation bar and next-token predictions

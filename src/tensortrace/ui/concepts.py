@@ -95,6 +95,10 @@ class ConceptsTab:
                               "predicted word; it counts at the last token")
         self.order.currentIndexChanged.connect(self._list)
         row.addWidget(self.order)
+        self.common = QCheckBox("also those active for most words")
+        self.common.setToolTip("they are often large, but say little about this prompt")
+        self.common.toggled.connect(self._list)
+        row.addWidget(self.common)
         self.fit = QLabel()
         row.addWidget(self.fit, 1)
         self.table = _table(_COLUMNS)
@@ -184,7 +188,7 @@ class ConceptsTab:
         where = find_set(self.shell.gguf.path, self.shell.desc)
         if where is None:
             self.say("Concepts come from a set that was made for this model; none lies beside "
-                     "the model file. The manual (section 5.20) says where to get one. Then "
+                     "the model file. The manual (section 5.22) says where to get one. Then "
                      "press <b>Open concept set...</b>")
         else:
             self.open_set(where)
@@ -221,12 +225,11 @@ class ConceptsTab:
             return
         gguf, tokenizer, concepts = self.shell.gguf, self._tokenizer, self.concepts
         plain, triggers = self.shell.tokenizer, self.triggers
-        fingerprint = self.shell._model_info["fingerprint"]
         table = self.shell.patch_table.surgeries_only()
 
         def work(progress, stop):
             names = triggers or known_triggers(
-                gguf, plain, concepts, fingerprint, stop,
+                gguf, plain, concepts, stop,
                 lambda text: progress(f"naming concepts, only this first time: {text}"))
             return names, read_concepts(gguf, tokenizer, concepts, prompt, table, stop, progress)
 
@@ -251,17 +254,24 @@ class ConceptsTab:
         self.rows, self.fit_text = [], ""
         if self.run is not None and token >= 0:
             layers = None if layer < 0 else {layer}
-            rows = self.run.strongest(token, 10 ** 6, layers)
+            rows = [a for a in self.run.strongest(token, 10 ** 6, layers)
+                    if self.common.isChecked()
+                    or not self.triggers.always_on(a.layer, a.index)]
             if self.order.currentIndex() == 1:
                 rows.sort(key=lambda a: -abs(a.push))
             self.rows = rows[:_SHOWN]
             if layer < 0:
-                fits = sorted(self.run.fit(n) for n in range(self.run.counts.shape[1]))
-                self.fit_text = (f"concepts explain {fits[len(fits) // 2]:.0%} of a typical "
-                                 f"layer's output here ({max(fits[0], 0):.0%} to {fits[-1]:.0%})")
+                fits = sorted(f for n in range(self.run.counts.shape[1])
+                              if (f := self.run.fit(n)) == f)
+                self.fit_text = "too many concepts are active to describe this" if not fits else (
+                    f"concepts explain {fits[len(fits) // 2]:.0%} of a typical "
+                    f"layer's output here ({max(fits[0], 0):.0%} to {fits[-1]:.0%})")
             else:
-                self.fit_text = (f"concepts explain {max(self.run.fit(layer), 0):.0%} of this "
-                                 f"layer's output; {self.run.counts[token, layer]} are active")
+                fit, count = self.run.fit(layer), self.run.counts[token, layer]
+                self.fit_text = (f"concepts explain {max(fit, 0):.0%} of this layer's output; "
+                                 if fit == fit else "") + f"{count:,} are active at this token"
+            if token == 0 and len(self.run.tokens) > 1:
+                self.fit_text += ". The first token is unlike all others: do not read much into it"
         self.fit.setText("  " + self.fit_text)
         self.table.setRowCount(len(self.rows))
         for n, a in enumerate(self.rows):
@@ -311,8 +321,10 @@ class ConceptsTab:
         turns = [Turn(a.layer, a.index, factor) for a in picked]
         name = ", ".join(concept_name(t.layer, t.index) for t in turns) + (
             " off" if factor == 0 else f" x{factor:g}")
+        said = self.message.text()
 
         def done(outcomes) -> None:
+            self.say(said)
             found = outcomes[0]
             now, chance = found.likely[1][0]
             self.answers.insertRow(0)

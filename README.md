@@ -190,6 +190,7 @@ what separates two sets of prompts, searches for the best way to remove it from 
 | Attention | every head's attention map |
 | Latent space | how a list of words is grouped, and how close two words are |
 | Layers & heads | what every layer, head and neuron mostly does |
+| Concepts | what a prompt activates, in parts more readable than neurons (needs a published concept set) |
 | Common ground | how far another model's latent space maps onto this one's |
 | Tensor Surgeon | what separates two sets of prompts, and edits to remove it |
 | Activation patching | which part causes one answer instead of another, tested by copying activity between two prompts |

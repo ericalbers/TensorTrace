@@ -117,9 +117,10 @@ inside the function, to avoid a circular import.
 | mouse and keyboard in the 3-D view | `scene/picking.py`, `FlyControls` in `scene/render.py` |
 | the window, buttons and threads | `ui/shell.py`; the operation bar and predictions are `ui/flow_panels.py` |
 | stopping when a value becomes NaN or infinite | `util/finite.py` |
-| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py`, `ui/patching.py`, `ui/steering.py` |
+| a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py`, `ui/patching.py`, `ui/steering.py`, `ui/concepts.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
 | activation patching and steering | `analysis/patching.py`, `analysis/steering.py`; both use `BatchRunner.change` |
+| concepts from published sets | `analysis/concepts.py`, `ui/concepts.py`; uses `BatchRunner.mlp` |
 | comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |
 | merging two models | `analysis/average.py` for fine-tunes of one model; otherwise `exec/child.py`, `exec/vocabulary.py`, `analysis/merge.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
@@ -808,6 +809,11 @@ with every head output, neuron activation and stream:
   with those of a source prompt.
 - **Steering** (`analysis/steering.py`) adds a multiple of `Study.gap(layer)` to the stream. For
   runs in the Model tab, `steering_edit` makes the same push an ordinary edit record.
+
+**Concepts** (`analysis/concepts.py`) use a second hook, `BatchRunner.mlp`, which sees what every
+feed-forward layer reads and writes. `ConceptSet` maps the files and decodes one block at a time, because a
+set is far larger than its model. `turning` adds only the change of the chosen concepts to the layer's real
+output, so what the set leaves unexplained stays as it was.
 
 The Latent space tab uses the same `BatchRunner` to read many words at once
 (`analysis/words.py`), and so does the Layers & heads tab (`analysis/roles.py`).

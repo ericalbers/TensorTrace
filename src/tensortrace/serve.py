@@ -218,7 +218,7 @@ def _options(parser: argparse.ArgumentParser) -> list[argparse.Action]:
 
 
 def _is_list(option: argparse.Action) -> bool:
-    return isinstance(option, argparse._AppendAction) or option.nargs == "+"
+    return isinstance(option, argparse._AppendAction) or option.nargs in ("+", "*")
 
 
 def _schema(option: argparse.Action) -> dict:

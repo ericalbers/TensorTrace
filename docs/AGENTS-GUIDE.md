@@ -84,6 +84,14 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
   too late for steering, so by default it uses one a little before the middle. A strong push
   garbles the text: read the answers.
 
+- **`tensortrace concepts MODEL --prompt "The capital of France is"`** lists the concepts active at a token,
+  which are easier to read than neurons. It needs a published concept set beside the model ([manual](../MANUAL.md#522-concepts),
+  section 5.22). `words` and `raises` hint at the meaning, `push` is the direct effect on the answer, and
+  `explained` how much of each layer the concepts cover. Then name some, such as `L22.C76962 L19.C77691`, with
+  `--factor 0` to see the answer without them: many well-named concepts turn out not to matter. `--at`, `--layers`
+  and `--common` choose what is listed, and `--set` names another folder (over MCP inside `--folder`).
+  The first call tries 1,500 words and takes about a minute.
+
 - **`tensortrace align MODEL OTHER --text FILE`** compares two models of any size and family.
   `match` is how often a word, translated by a map made without it, lands nearest to itself in
   the other model; compare it with `match_by_spelling`. `layers` says which layers correspond,

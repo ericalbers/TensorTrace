@@ -141,11 +141,11 @@ def test_triggers(gguf, concepts, tmp_path) -> None:
     want = sorted(zip(words, active[:, index].tolist()), key=lambda p: -p[1])[:6]
     assert dict(found.of(layer, index)) == pytest.approx({w: v for w, v in want if v > 0}, rel=1e-2)
     assert found.share[layer, index] == pytest.approx((active[:, index] > 0).mean(), abs=1e-3)
-    first = known_triggers(gguf, tokenizer, concepts, "f" * 32)
+    first = known_triggers(gguf, tokenizer, concepts)
     kept, = concepts.folder.glob("triggers-*.npz")
     assert np.array_equal(Triggers.load(kept).best, first.best)
     kept.write_bytes(b"broken")
-    assert np.array_equal(known_triggers(gguf, tokenizer, concepts, "f" * 32).best, first.best)
+    assert np.array_equal(known_triggers(gguf, tokenizer, concepts).best, first.best)
 
 
 def test_favored_words(gguf, concepts) -> None:
@@ -180,3 +180,18 @@ def test_wrong_sets_are_refused(gguf, concepts, tmp_path) -> None:
     (concepts.folder / "layer_0.safetensors").unlink()
     with pytest.raises(ValueError, match="has no layer_0"):
         ConceptSet(concepts.folder)
+
+
+def test_a_token_that_activates_far_too_many_is_not_judged(gguf, concepts, monkeypatch) -> None:
+    from tensortrace.analysis import concepts as module
+
+    tokenizer = CharTokenizer(VOCAB)
+    whole = read_concepts(gguf, tokenizer, concepts, "abcd")
+    monkeypatch.setattr(module, "_MANY", int(np.sort(whole.counts[:, 0])[-2]))
+    monkeypatch.setattr(module, "_LOOKED_AT", 3)
+    run = read_concepts(gguf, tokenizer, concepts, "abcd")
+    most = int(np.argmax(whole.counts[:, 0]))
+    assert np.isnan(run.misses[most, 0]) and len(run.active[most][0]) == 3
+    assert run.counts.tolist() == whole.counts.tolist() and np.isfinite(run.fit(0))
+    monkeypatch.setattr(module, "_MANY", 0)
+    assert np.isnan(read_concepts(gguf, tokenizer, concepts, "abcd").fit(0))

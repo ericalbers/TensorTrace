@@ -111,11 +111,11 @@ class Session:
             where = folder or find_set(self.gguf.path, model)
             if where is None:
                 raise ValueError("no concept set for this model lies beside it; download one "
-                                 "(manual, section 5.20) or name its folder with --set")
+                                 "(manual, section 5.22) or name its folder with --set")
             found = ConceptSet(where)
             found.check(model)
             self._concepts[folder] = found, known_triggers(
-                self.gguf, self.tokenizer(), found, self.fingerprint, progress=say,
+                self.gguf, self.tokenizer(), found, progress=say,
                 base=self.base)
         return self._concepts[folder]
 
@@ -747,7 +747,7 @@ def steer(session: Session, direction: str, prompts: list[str], layer: int | Non
 def concepts(session: Session, names: list[str], prompt: str = "", folder: str = "",
              factors: list[float] | None = None, at: int | None = None, layers=None,
              table=None, chat: bool = False, tokens: int = 12, top: int = 15,
-             say=lambda text: None) -> dict:
+             common: bool = False, say=lambda text: None) -> dict:
     """Which concepts are active in a prompt, what they stand for, and what
     changing them does."""
     from tensortrace.analysis.concepts import (
@@ -789,17 +789,23 @@ def concepts(session: Session, names: list[str], prompt: str = "", folder: str =
                 raise ValueError(f"layer {n} does not exist; use 0-{found.n_layers - 1}")
         out["tokens"] = dict(enumerate(run.tokens))
         out["answer"], out["p"] = tokenizer.decode([run.answer]), round(run.chance, 4)
-        out["explained"] = [round(run.fit(n), 2) for n in range(found.n_layers)]
+        fits = [run.fit(n) for n in range(found.n_layers)]
+        out["explained"] = [round(f, 2) if np.isfinite(f) else None for f in fits]
         if parts:
             for row, (layer, index) in zip(out["concepts"], parts):
                 row["in_prompt"] = {t: round(a.activity, 2) for t in range(last + 1)
                                     for a in run.active[t][layer] if a.index == index}
         else:
-            best = run.strongest(at, top, layers)
+            every = run.strongest(at, 10 ** 6, layers)
+            best = [a for a in every if common or not triggers.always_on(a.layer, a.index)][:top]
             rows = [about(a.layer, a.index) | {"activity": round(a.activity, 2),
                                                "size": round(a.size, 2),
                                                "push": round(a.push, 3)} for a in best]
-            out["at"], out["concepts"] = at, described(rows, [(a.layer, a.index) for a in best])
+            out["at"] = at
+            if not common:
+                out["always_on_left_out"] = sum(triggers.always_on(a.layer, a.index)
+                                                for a in every)
+            out["concepts"] = described(rows, [(a.layer, a.index) for a in best])
         out["note"] = ("words: sample words that activate the concept most, so names are guesses; "
                        "size: how much it writes at this token; push: what that adds directly to "
                        "the answer's score; explained: share of each layer's output that its "
@@ -1396,6 +1402,8 @@ def add_parsers(sub) -> None:
                         "0 switches them off")
     p.add_argument("--tokens", type=int, default=12, help="tokens to write with --factor")
     p.add_argument("--top", type=int, default=15, help="concepts to list")
+    p.add_argument("--common", action="store_true",
+                   help="also list concepts that are active for most words")
     running(p)
 
     p = sub.add_parser("patch", help="JSON: make, change, show and export patch files")
@@ -1679,7 +1687,7 @@ def _run(args: argparse.Namespace, session: Session | None) -> dict:
                         args.against, args.top)
         if args.command == "concepts":
             return concepts(session, args.names, args.prompt, args.set_folder, factors, args.at,
-                            layers, table, args.chat, args.tokens, args.top,
+                            layers, table, args.chat, args.tokens, args.top, args.common,
                             lambda text: print(text, file=sys.stderr))
         if args.command == "steer":
             return steer(session, args.direction, prompts, args.layer, strengths, table,

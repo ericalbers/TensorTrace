@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 _CHUNK = 16384              # concepts decoded at once
 _KEPT = 60                  # concepts kept per token and layer
+_MANY = 2000                # more active than this: the set does not describe the token
+_LOOKED_AT = 500            # of such a token, only its most active concepts are read
 WORDS_EACH = 6              # trigger words remembered per concept
 WORD_COUNT = 1500           # words tried to find them
 _NAME = re.compile(r"L(\d+)\.C(\d+)", re.IGNORECASE)
@@ -193,14 +195,19 @@ class ConceptRun:
     chance: float
     active: list[list[list[Active]]]    # [token][layer], largest first
     counts: np.ndarray          # (tokens, layers): how many concepts were active
-    misses: np.ndarray          # (tokens, layers): squared length of what is unexplained
+    misses: np.ndarray          # (tokens, layers): squared length of what is unexplained;
+                                # nan where far too many are active to describe anything
     sizes: np.ndarray           # (tokens, layers): the same of the layer's output
 
     def fit(self, layer: int) -> float:
         """Share of a layer's output that its concepts explain, over all tokens
         but the first, whose states are unlike all others. Below 0: worse than
-        nothing."""
-        rows = slice(1, None) if len(self.tokens) > 1 else slice(None)
+        nothing; nan: no token could be judged."""
+        rows = np.isfinite(self.misses[:, layer])
+        if len(rows) > 1:
+            rows[0] = False
+        if not rows.any():
+            return float("nan")
         return 1.0 - float(self.misses[rows, layer].sum() / self.sizes[rows, layer].sum())
 
     def strongest(self, token: int, count: int, layers=None) -> list[Active]:
@@ -263,14 +270,20 @@ def read_concepts(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, prompt: str
             columns.append(c + start)
             values.append(block[r, c])
         r, c, v = (np.concatenate(x) for x in (rows, columns, values))
+        counts[:, layer] = np.bincount(r, minlength=len(ids))
+        for token in np.flatnonzero(counts[:, layer] > _MANY):
+            mine = np.flatnonzero(r == token)
+            keep = np.ones(len(r), dtype=bool)
+            keep[mine[np.argsort(-v[mine])[_LOOKED_AT:]]] = False
+            r, c, v = r[keep], c[keep], v[keep]
         used, at = np.unique(c, return_inverse=True)
         writes = concepts.writes(layer, used)
         lengths = np.linalg.norm(writes, axis=1)
         for token in range(len(ids)):
             mine = np.flatnonzero(r == token)
             told = v[mine] @ writes[at[mine]] + concepts.rest(layer)
-            counts[token, layer] = len(mine)
-            misses[token, layer] = np.sum((after[token] - told) ** 2)
+            misses[token, layer] = (np.sum((after[token] - told) ** 2)
+                                    if counts[token, layer] <= _MANY else np.nan)
             sizes[token, layer] = np.sum(after[token] ** 2)
             size = v[mine] * lengths[at[mine]]
             best = np.argsort(-size)[:_KEPT]
@@ -359,6 +372,10 @@ class Triggers:
     values: np.ndarray          # the same shape; 0: no (further) word activates it
     share: np.ndarray           # (layers, concepts): of the words that activate it
 
+    def always_on(self, layer: int, index: int) -> bool:
+        """Active for most words, so its activity says little about any of them."""
+        return bool(self.share[layer, index] > 0.5)
+
     def of(self, layer: int, index: int) -> list[tuple[str, float]]:
         return [(self.words[w], float(v)) for w, v in
                 zip(self.best[layer, index], self.values[layer, index]) if v > 0]
@@ -416,20 +433,25 @@ def find_triggers(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, words: list
         for start, block in concepts.blocks(layer, np.concatenate(parts)):
             if stop():
                 raise Stopped
-            rows = slice(start, start + block.shape[1])
-            share[layer, rows] = (block > 0).mean(axis=0)
-            top = np.argpartition(-block, each - 1, axis=0)[:each]
-            found = np.take_along_axis(block, top, axis=0)
-            order = np.argsort(-found, axis=0, kind="stable")
-            best[layer, rows] = np.take_along_axis(top, order, axis=0).T
-            values[layer, rows] = np.take_along_axis(found, order, axis=0).T
+            word, concept = np.nonzero(block)       # few of them are active
+            value = block[word, concept]
+            order = np.lexsort((word, -value, concept))
+            word, concept, value = word[order], concept[order], value[order]
+            total = np.bincount(concept, minlength=block.shape[1])
+            share[layer, start:start + len(total)] = total / len(words)
+            place = np.arange(len(concept)) - (np.cumsum(total) - total)[concept]
+            top = place < each
+            where = layer, concept[top] + start, place[top]
+            best[where], values[where] = word[top], value[top]
     return Triggers(list(words), best, values, share)
 
 
-def known_triggers(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, fingerprint: str,
-                   stop=lambda: False, progress=lambda text: None, base=None) -> Triggers:
+def known_triggers(gguf: "GGUFFile", tokenizer, concepts: ConceptSet, stop=lambda: False,
+                   progress=lambda text: None, base=None) -> Triggers:
     """The triggers for this model, worked out once and kept beside the set."""
-    path = concepts.folder / f"triggers-{fingerprint[:12]}.npz"
+    from tensortrace.edits.recipe import fingerprint
+
+    path = concepts.folder / f"triggers-{fingerprint(gguf)[:12]}.npz"
     if path.exists():
         try:
             return Triggers.load(path)

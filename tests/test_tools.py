@@ -449,11 +449,13 @@ def test_concepts(tool, llama_model_path, tmp_path) -> None:
     assert "no concept set" in tool("concepts", model, "--prompt", "abcd", fails=True)
     with GGUFFile(model) as gguf:
         make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
-    given = ("--prompt", "abcd", "--set", "set")
+    given = ("--prompt", "abcd", "--set", "set", "--common")
     found = tool("concepts", model, *given, "--top", 4)
     assert found["at"] == 3 and len(found["concepts"]) == 4 and len(found["explained"]) == 2
     sizes = [c["size"] for c in found["concepts"]]
     assert sizes == sorted(sizes, reverse=True) and all(c["raises"] for c in found["concepts"])
+    some = tool("concepts", model, *given[:-1], "--top", 99)
+    assert some["always_on_left_out"] > 0 and all(c["active_for"] <= 0.5 for c in some["concepts"])
     only = tool("concepts", model, *given, "--layers", "1", "--at", 0)
     assert only["at"] == 0 and all(c["concept"].startswith("L1.") for c in only["concepts"])
     name = found["concepts"][0]["concept"]
