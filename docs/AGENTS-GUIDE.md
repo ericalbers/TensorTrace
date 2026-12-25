@@ -98,14 +98,20 @@ neuron that prefers animals may respond to other things too.
 
 ## Combining two models
 
-`tensortrace merge new A B --text skill1.txt --text skill2.txt --out child.npz` makes a child in
+**Fine-tunes of the same model** (same design and tokens): `tensortrace merge average A B --base
+ORIGINAL --share 0.5,0.75,1 --tests FILE --chat --out child.gguf` adds what B learned to A and writes a
+normal model file that every other command can open. Without `--base` it averages the two.
+Compare `tried` with `a_alone` and `b_alone`, and confirm the winner with other prompts, as it was chosen
+with these. Heed `warning`: with a `likeness` below 0.9 the child is usually worse than both.
+
+**Any other pair:** `tensortrace merge new A B --text skill1.txt --text skill2.txt --out child.npz` makes a child in
 which both models predict and a gate mixes them. Read `better_than_best_parent` for every text:
 below 0 the child is worse than simply using one parent. Then check answers with
 `merge eval child.npz --tests FILE`, which scores the child next to both parents, and
 `merge ask child.npz --prompt TEXT --parents`. `keep` tests need `expect`, `avoid` or `next` here.
 `--method stitch` joins A's early layers to B's late ones; it is an experiment and usually worse
-than both parents. A child runs only in TensorTrace. `merge` keeps two models in memory and is
-not offered over MCP. Section 5.19 of the manual has the details.
+than both parents. Such a child runs only in TensorTrace, with both models in memory.
+`merge` is not offered over MCP. Section 5.19 of the manual has the details.
 
 ## Sweeps and the log
 

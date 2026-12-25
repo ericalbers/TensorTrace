@@ -1040,6 +1040,7 @@ come from the same model. Section 5.10 has an example.
 | `steer MODEL --direction FILE --prompt TEXT` | what the model writes when pushed toward a behavior; section 5.21 |
 | `align MODEL OTHER` | how far two models' latent spaces map onto each other; `--text` compares them on running text |
 | `merge new A B --text FILE --out CHILD`, `ask`, `eval`, `show` | make a child of two models, try it and score it next to both; section 5.19 |
+| `merge average A B --out CHILD.gguf` | average two fine-tunes of one model into a normal model file; section 5.19 |
 | `log TESTS` | list the patches scored so far, or restore one |
 
 **How often, not only what is likeliest.** `ask` and `eval` normally take the likeliest token each
@@ -1064,7 +1065,72 @@ options with `--help`, for example `tensortrace probe --help`.
 
 ### 5.19 Merging two models
 
-`tensortrace merge` makes a child of two models that may differ in size, layers and tokens:
+There are two kinds of children:
+
+| Your two models | Command | The child |
+|---|---|---|
+| fine-tunes of the same model | `merge average` | a normal `.gguf` file, as small and fast as one parent |
+| anything else | `merge new` | needs both parents and TensorTrace |
+
+#### Fine-tunes of one model: averaging
+
+```bash
+tensortrace merge average french.gguf code.gguf --base original.gguf --share 0.5,0.75,1 \
+    --tests skills.jsonl --chat --out child.gguf
+tensortrace ask child.gguf --prompt "Bonjour" --chat
+```
+
+Fine-tunes keep the layout of the model they were trained from, so their weights can be combined
+number by number:
+
+- **With `--base`**, the model both were trained from, the child is A plus `--share` of what B
+  learned since. Use it when you have that file: A keeps all of its own training.
+- **Without it**, the child lies `--share` of the way from A to B; 0.5 is halfway.
+
+Give several shares and something to score them on, and the best child is written. `--tests` counts
+the answers that are as wanted (`expect`, `avoid`, or `next` for what the answer begins with).
+`--text` measures bits per word on sample text, lower is better, and decides between children that
+pass equally many tests. A and B are scored too: a child that does not beat both, or keep what
+you need of each, is not worth having. The winner was chosen with these tests, so check it on
+others.
+
+`likeness` compares the weights: 1 is the same model, and fine-tunes are usually above 0.9. Below
+0.9 there is a `warning`, and below 0.2 the command refuses, because such models only share their
+shape. Qwen2.5-Coder-0.5B and Qwen2.5-0.5B-Instruct are at 0.47: halfway between them, code
+costs 15.8 bits per word, against 9.1 and 9.0 for the two alone.
+
+As an example, two published fine-tunes of Qwen3-0.6B were merged: Luth-0.6B-Instruct (French)
+and rStar-Coder-Qwen3-0.6B, with 600 coding tasks and 1,000 translations as the test:
+
+| | Coding tasks solved | Translation score | English to French, against the original |
+|---|---|---|---|
+| Qwen3-0.6B, the original | 44.2% | 44.6 | |
+| Luth | 42.5% | 46.3 | +7.4 |
+| rStar-Coder | 43.0% | 44.2 | +1.5 |
+| child: Luth plus 0.5 of rStar-Coder's changes | 44.2% | 46.2 | +6.5 |
+| child: Luth plus all of rStar-Coder's changes | 40.8% | 46.1 | +7.0 |
+| child: halfway between the two | 43.7% | 46.2 | +5.7 |
+
+All children kept the gain in translation. The differences in coding are within chance, and rStar-Coder was no
+better at these tasks than the original, so there was no second skill to combine. A merge can only
+bring together what the parents have: score them first.
+
+Good to know:
+
+- The child has A's tokens, chat format, settings and storage formats. Tokens that B does not
+  have, or writes differently, keep A's weights; if more than 1% differ, the command refuses.
+- Prefer Q8_0 or F16 files. Weights in smaller formats are already rounded, and are written as
+  Q8_0, so the child of two Q4_K_M files is larger than they are.
+- Some files spread their scales differently without changing the model, as AWQ exports do (the
+  official Qwen2.5 files, for example). B is brought to A's scales first. Without that, the average
+  of Qwen2.5-0.5B and its instruct version costs 7.8 bits per word of English instead of 6.5.
+- Mixture-of-experts models are not supported yet.
+- Only one model at a time is decoded for scoring. The merge in the example took 5.4 GB, and up to
+  3.7 GB more for the open files, which the system can take back when memory is short.
+
+#### Any two models: blending
+
+`tensortrace merge new` makes a child of two models that may differ in size, layers and tokens:
 
 ```bash
 tensortrace merge new A.gguf B.gguf --text french.txt --text code.txt --out child.npz
@@ -1078,7 +1144,7 @@ per word*, how surprised a model is by the text, so lower is better. `better_tha
 is the child's lead over whichever parent is better on that text; negative means the child is
 worse.
 
-There are two methods:
+It has two methods:
 
 - **Blend** (the default): both parents read the text, each in its own tokens, and predict what
   comes next. A small gate decides at every token how much each counts, from how well each has
@@ -1105,7 +1171,7 @@ gain. In bits per word the child was 3.2% behind the better parent on code and 0
 most that picking the right parent every time could reach. A test needs `expect`, `avoid` or
 `next`; here `next` is what the answer must begin with.
 
-What to know before you use a child:
+What to know before you use such a child:
 
 - It is not a new set of weights. The child file is small and holds the gate or the map and
   where its parents are. Both must stay where they are, or move together with it.
@@ -1114,7 +1180,8 @@ What to know before you use a child:
 - Give `merge eval` enough `--tokens`. With 48, many answers were cut off before their code.
 - To change a parent first, export a patched copy (`patch export`) and merge that.
 - Mixture-of-experts models cannot be merged yet.
-- The licences of both parents apply to what you do with the child.
+
+The licences of both parents apply to what you do with a child of either kind.
 
 ---
 

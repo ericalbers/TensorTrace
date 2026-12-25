@@ -72,6 +72,21 @@ def _own(reading: tuple) -> float:
     return _bits(p[np.arange(len(ids) - 1), ids[1:]])
 
 
+def bits_per_word(parent: Parent, texts: dict[str, str], most: int = PASSAGES,
+                  stop=lambda: False) -> dict[str, float]:
+    """How surprised one model is by each text; lower is better."""
+    out = {}
+    for name, text in texts.items():
+        parts = split_text(text, most)
+        total = 0.0
+        for reading in parent.read(parts):
+            if stop():
+                raise Stopped
+            total += _own(reading)
+        out[name] = total / sum(len(part.split()) for part in parts)
+    return out
+
+
 def _rows(test: list, first: list[float], second: list[float], child: list[float]) -> list[Row]:
     out = []
     for name in dict.fromkeys(n for n, _ in test):

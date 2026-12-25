@@ -1,4 +1,4 @@
-%% Two different models: how alike they are, and a child that uses both.
+%% Two models: how alike they are, and a child of both.
 flowchart TD
     a[("model A")] --> read
     b[("model B")] --> read
@@ -7,6 +7,10 @@ flowchart TD
     read --> compare["compare_models"]
     compare --> ground["CommonGround<br/>which layers correspond, and how often<br/>a translated word lands on itself"]
     ground --> tab["Common ground tab,<br/>tensortrace align"]
+
+    a -->|"fine-tunes of one model"| average["Average<br/>lines up B's scales, then mixes the weights,<br/>or adds what B learned since a base"]
+    b --> average
+    average --> file[("child.gguf<br/>a normal model file")]
 
     a --> parents["two Parents"]
     b --> parents

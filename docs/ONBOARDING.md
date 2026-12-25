@@ -121,7 +121,7 @@ inside the function, to avoid a circular import.
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
 | activation patching and steering | `analysis/patching.py`, `analysis/steering.py`; both use `BatchRunner.change` |
 | comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |
-| merging two models | `exec/child.py`, `exec/vocabulary.py`, `analysis/merge.py` |
+| merging two models | `analysis/average.py` for fine-tunes of one model; otherwise `exec/child.py`, `exec/vocabulary.py`, `analysis/merge.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
 | the command line | `cli.py`; the JSON commands for agents are in `tools.py`, served over MCP by `serve.py` |
 | patch files and their scores | `edits/recipe.py`, `analysis/evaluate.py`, `analysis/attempts.py` |
@@ -853,10 +853,10 @@ A patch file is not an edit script: it holds whole-part operations (`edits/recip
 `Patch.table()` turns them into surgeries and edit records.
 
 Two models are compared and combined through the text they read, because their tokens, sizes and
-layers differ:
+layers differ. Only fine-tunes of one model are combined weight by weight (`analysis/average.py`):
 
 ```mermaid
-%% Two different models: how alike they are, and a child that uses both.
+%% Two models: how alike they are, and a child of both.
 flowchart TD
     a[("model A")] --> read
     b[("model B")] --> read
@@ -865,6 +865,10 @@ flowchart TD
     read --> compare["compare_models"]
     compare --> ground["CommonGround<br/>which layers correspond, and how often<br/>a translated word lands on itself"]
     ground --> tab["Common ground tab,<br/>tensortrace align"]
+
+    a -->|"fine-tunes of one model"| average["Average<br/>lines up B's scales, then mixes the weights,<br/>or adds what B learned since a base"]
+    b --> average
+    average --> file[("child.gguf<br/>a normal model file")]
 
     a --> parents["two Parents"]
     b --> parents

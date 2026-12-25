@@ -14,6 +14,7 @@ Use TensorTrace to:
 - measure how often a behavior appears when answers are sampled with a temperature
 - explore latent space: word vectors, attention maps, and what the model would say after each layer (logit lens)
 - compare two prompts, two runs or two models, and combine two models into one child
+  (fine-tunes of one model become a normal `.gguf` file)
 
 Do not use it for fast text generation (use llama.cpp), for training, or for safetensors and PyTorch checkpoints.
 
@@ -47,6 +48,7 @@ Or run single commands, which print JSON:
 - `tensortrace sweep MODEL --tests tests.jsonl --direction found.npz`: score many patches, best first
 - `tensortrace swap MODEL --source TEXT --target TEXT`: which heads and neurons cause a different answer (activation patching)
 - `tensortrace steer MODEL --direction found.npz --prompt TEXT`: what the model writes when pushed toward a behavior
+- `tensortrace merge average A B --base ORIGINAL --out child.gguf`: combine two fine-tunes of one model
 - `tensortrace align MODEL_A MODEL_B`: how far two models' latent spaces map onto each other
 
 ## For people

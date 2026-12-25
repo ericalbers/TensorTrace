@@ -876,15 +876,19 @@ def _alone(parent, prompts: list[str], chat: bool, count: int) -> list[str]:
     return [tokenizer.decode(ids) for ids in written]
 
 
+def _check_child_tests(tests: list) -> None:
+    unclear = [t.prompt for t in tests if not (t.expect or t.avoid or t.next)]
+    if unclear:
+        raise ValueError(f"the test {unclear[0]!r} needs expect, avoid or next: "
+                         "a child has no original to be compared with")
+
+
 def score_child(child, parents, tests: list, chat: bool, tokens: int,
                 say=lambda text: None) -> dict:
     """How many tests the child passes, next to both parents."""
     from tensortrace.analysis.evaluate import meets_text
 
-    unclear = [t.prompt for t in tests if not (t.expect or t.avoid or t.next)]
-    if unclear:
-        raise ValueError(f"the test {unclear[0]!r} needs expect, avoid or next: "
-                         "a child has no original to be compared with")
+    _check_child_tests(tests)
     answers = {name: _alone(p, [t.prompt for t in tests], chat, tokens)
                for name, p in zip("ab", parents)}
     answers["child"] = []
@@ -902,6 +906,113 @@ def score_child(child, parents, tests: list, chat: bool, tokens: int,
                 for who in ("a", "b", "child")}} for i, t in enumerate(tests)]}
 
 
+def average(first: str, second: str, out: str, shares: list[float], base: str = "",
+            tests: list | None = None, texts: list[str] = (), chat: bool = False,
+            tokens: int = 16, count: int = 45, force: bool = False, tokenizer: str = "auto",
+            say=lambda text: None) -> dict:
+    """Average the weights of two models of one design into a normal model file.
+
+    With several ``shares``, each child is scored in memory and the best is written.
+    """
+    from tensortrace.analysis.average import UNRELATED, Average
+    from tensortrace.analysis.evaluate import meets_text
+    from tensortrace.analysis.merge import bits_per_word
+    from tensortrace.exec.child import Parent
+    from tensortrace.gguf.export import export_model
+
+    _refuse_existing(out, force)
+    sources = [first, second, *([base] if base else [])]
+    if any(Path(out).exists() and Path(out).samefile(p) for p in (*sources, *texts)):
+        raise ValueError("choose another name: that is one of the files it is made from")
+    if not Path(out).resolve().parent.is_dir():
+        raise ValueError(f"there is no folder {Path(out).resolve().parent}")
+    most = 2 if base else 1
+    if not shares or not all(0 < s <= most for s in shares):
+        raise ValueError(f"--share must be above 0 and at most {most}")
+    if len(shares) > 1 and not (tests or texts):
+        raise ValueError("several shares need --tests or --text to choose between them")
+    if tokens < 1 or count < 1:
+        raise ValueError("--tokens and --count must be at least 1")
+    _check_child_tests(tests or [])
+    read = {name: Path(name).read_text(encoding="utf-8") for name in texts}
+    if empty := [name for name, text in read.items() if not text.strip()]:
+        raise ValueError(f"{empty[0]} is empty")
+
+    def score(gguf, session: Session) -> tuple[dict, list[bool]]:
+        """One model at a time, so that only its weights are in memory."""
+        plain = session.tokenizer()
+        model = Parent(gguf, plain, session.tokenizer(True) if chat else None)
+        found: dict = {}
+        passed: list[bool] = []
+        if tests:
+            said = _alone(model, [t.prompt for t in tests], chat, tokens)
+            passed = [not meets_text(t, text) for t, text in zip(tests, said)]
+            found["passed"] = sum(passed)
+        if read:
+            found["bits_per_word"] = {k: round(v, 3) for k, v in
+                                      bits_per_word(model, read, count).items()}
+        return found, passed
+
+    with Session(first, tokenizer) as a, Session(second, tokenizer) as b:
+        ancestor = GGUFFile(base) if base else None
+        try:
+            child = Average(a.gguf, b.gguf, shares[0], ancestor)
+            say("comparing the weights")
+            alike = child.likeness()
+            if min(alike) < UNRELATED:
+                raise ValueError(
+                    f"these models have the same shape but are not relatives (likeness "
+                    f"{min(alike):.2f}; fine-tunes of one model are near 1), so their average "
+                    "would be noise. merge new can combine them")
+            result: dict = {"child": out, "method": "average", "a": first, "b": second}
+            if base:
+                result["base"] = base
+            result["likeness"] = {"b": round(alike[0], 3),
+                                  **({"base": round(alike[1], 3)} if base else {})}
+            if min(alike) < 0.9:
+                result["warning"] = ("these models have drifted far apart; expect the child to "
+                                     "be worse than both unless the scores say otherwise")
+            if child.kept_tokens:
+                result["tokens_only_in_a"] = child.kept_tokens
+            best = child
+            if tests or texts:
+                say("scoring a")
+                result["a_alone"], by_a = score(a.gguf, a)
+                say("scoring b")
+                result["b_alone"], by_b = score(b.gguf, b)
+                if tests:
+                    result["tests"] = len(tests)
+                    result["passed_by_a_or_b"] = sum(x or y for x, y in zip(by_a, by_b))
+                tried = []
+                for share in shares:
+                    say(f"scoring a share of {share:g}")
+                    each = Average(a.gguf, b.gguf, share, ancestor)
+                    tried.append(({"share": share, **score(each, a)[0]}, each))
+
+                def rank(item) -> tuple:
+                    found = item[0]
+                    bits = sum(v / result["a_alone"]["bits_per_word"][k]
+                               for k, v in found.get("bits_per_word", {}).items())
+                    return -found.get("passed", 0), bits
+                tried.sort(key=rank)
+                result["tried"], best = [t[0] for t in tried], tried[0][1]
+            result["share"] = best.share
+            say("writing the child")
+            how = (f"{Path(first).name} plus {best.share:g} of what {Path(second).name} learned "
+                   f"since {Path(base).name}" if base else
+                   f"{1 - best.share:g} {Path(first).name} and {best.share:g} "
+                   f"{Path(second).name}")
+            report = export_model(a.gguf, out, best.read, best.changed(),
+                                  f"Averaged by TensorTrace: {how}.", name=Path(out).stem)
+        finally:
+            if ancestor is not None:
+                ancestor.close()
+    result["made_of"] = how
+    result["megabytes"] = round(report.n_bytes / 1e6)
+    result["rounding_error"] = round(report.error, 4)
+    return result
+
+
 def _merge(args: argparse.Namespace) -> dict:
     from tensortrace.exec.child import ChildFile
 
@@ -910,6 +1021,11 @@ def _merge(args: argparse.Namespace) -> dict:
     if args.action == "new":
         return merge(args.a, args.b, args.text, args.out, args.method, args.writer, args.join,
                      args.count, args.force, args.tokenizer, say)
+    if args.action == "average":
+        from tensortrace.analysis.evaluate import load_tests
+        return average(args.a, args.b, args.out, _numbers(args.share), args.base,
+                       load_tests(args.tests) if args.tests else None, args.text, args.chat,
+                       args.tokens, args.count, args.force, args.tokenizer, say)
     saved = ChildFile.load(args.child)
     if args.action == "show":
         return show_child(saved, args.child)
@@ -1244,6 +1360,27 @@ def add_parsers(sub) -> None:
                    help="passages of 75 words to use of each text; a third are held back "
                         "for the comparison")
     q.add_argument("--force", action="store_true", help="replace an existing file")
+    v = todo.add_parser("average", help="average two fine-tunes of one model into a normal "
+                                        ".gguf file")
+    v.add_argument("a", help="path to the first .gguf file; the child keeps its tokens, "
+                             "settings and formats")
+    v.add_argument("b", help="a model of the same design, trained from the same ancestor")
+    v.add_argument("--out", required=True, help="the .gguf file to write")
+    v.add_argument("--base", default="", metavar="FILE",
+                   help="the model both were trained from: then what B learned since is added "
+                        "to A")
+    v.add_argument("--share", default="0.5", metavar="S[,S..]",
+                   help="how much of B: 0.5 is halfway from A to B, or with --base half of what "
+                        "B learned; several are scored and the best is written")
+    v.add_argument("--tests", default="", metavar="FILE",
+                   help='score A, B and the child: JSON lines {"prompt": .., "expect": .., '
+                        '"avoid": ..}')
+    v.add_argument("--text", action="append", default=[], metavar="FILE",
+                   help="score them on how well they predict this text; repeatable")
+    v.add_argument("--chat", action="store_true", help="send the tests as chat messages")
+    v.add_argument("--tokens", type=int, default=16, help="tokens to write per test")
+    v.add_argument("--count", type=int, default=45, help="passages of 75 words to use of each text")
+    v.add_argument("--force", action="store_true", help="replace an existing file")
     r = todo.add_parser("ask", help="what the child says")
     r.add_argument("child", help="file made by merge new")
     r.add_argument("--prompt", action="append", required=True, metavar="TEXT|@FILE",
@@ -1261,7 +1398,7 @@ def add_parsers(sub) -> None:
                           "(if both parents are instruction-tuned)")
     t = todo.add_parser("show", help="how a child was made and how it compared")
     t.add_argument("child", help="file made by merge new")
-    for each in (q, r, s):
+    for each in (q, v, r, s):
         each.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto")
 
 

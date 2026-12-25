@@ -47,8 +47,10 @@ def _format_for(original: Q, columns: int) -> Q:
 
 def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndarray],
                  changed: Iterable[str], note: str = "",
-                 stop: Callable[[], bool] = lambda: False) -> ExportReport | None:
+                 stop: Callable[[], bool] = lambda: False, name: str = "") -> ExportReport | None:
     """Write ``gguf`` to ``path`` with the ``changed`` tensors taken from ``read``.
+
+    ``note`` is added to the model's description; ``name`` replaces its name.
 
     The result is read back and checked before it gets its name, so ``path``
     only ever holds a complete file. Returns ``None`` if ``stop()`` came true.
@@ -62,18 +64,22 @@ def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndar
     reader = gguf._reader
     writer = GGUFWriter(partial, arch=gguf.architecture, endianess=reader.endianess)
     try:
-        for name, item in reader.fields.items():
-            if name.startswith("GGUF.") or name == "general.architecture":
+        for key, item in reader.fields.items():
+            if key.startswith("GGUF.") or key == "general.architecture":
                 continue        # the writer adds these itself
             value = item.contents()
-            if name == "general.alignment":
+            if key == "general.alignment":
                 writer.data_alignment = int(value)
-            if name == "general.description" and note:
+            if key == "general.description" and note:
                 value, note = f"{value}\n{note}", ""
-            writer.add_key_value(name, value, item.types[0],
+            if key == "general.name" and name:
+                value, name = name, ""
+            writer.add_key_value(key, value, item.types[0],
                                  item.types[-1] if item.types[0] == GGUFValueType.ARRAY else None)
         if note:
             writer.add_description(note)
+        if name:
+            writer.add_name(name)
         for tensor in reader.tensors:
             shape, dtype = tensor.data.shape, tensor.data.dtype
             n_bytes, kind = tensor.data.nbytes, tensor.tensor_type
