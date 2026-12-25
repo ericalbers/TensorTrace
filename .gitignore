@@ -12,3 +12,6 @@ build/
 frames/
 # unfinished downloads and exports
 *.part
+
+# Downloaded models and concept sets
+/models/
