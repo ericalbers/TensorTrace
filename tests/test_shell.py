@@ -597,7 +597,25 @@ assert file.part == other and file.test is None
 job(); assert file.row is not None
 shell._on_pick(None); assert file.part == other                       # it stays readable
 view.count.setValue(0); view.canvas.grab(); assert not view._pieces and view.missing is None
-view.count.setValue(8); view.mode.setCurrentIndex(0)
+view.count.setValue(8)
+
+# a token that has only begun: the step shown is the last finished token's
+at = lambda: (shell.last_point.token_pos, shell.last_point.layer)
+shell.prompt_edit.setText("abc"); click(shell.start_button); settle()
+shell._run_to_token(2); wait(lambda: at() == (2, -1) and not shell._pending, "not at token 3")
+tab("Vectors"); wait(lambda: view._drawn and not shell.job_running, "no step shown")
+live = shell.playback.live
+assert not live.complete(2) and view.moment.position == 1 and "last finished" in view.note.text()
+assert view.slider.value() == 1 and view.layer_label.text() == "1"
+view.canvas.grab(); view.slider.setValue(0)
+assert at() == (1, 0) and view._drawn[0][0].layer == 0 and view.layer_label.text() == "0"
+shell.playback.seek(len(live) - 1)
+view.mode.setCurrentIndex(0)                        # the paths follow the timeline itself
+assert view.moment.position == 2 and view.slider.value() == 0
+view.slider.setValue(1)
+assert at() == (1, 1) and view.slider.value() == 1
+shell.playback.go_live(); shell._next_token(); wait(lambda: not shell._pending, "did not go on")
+shell.playback.show(first); shell.playback.seek(len(first) - 1)
 view.canvas.grab()
 spot, line, i = next(s for s in view._spots if s[1]["position"] == 1 and s[2] == 1)
 view._seek(1, 0)
@@ -740,7 +758,7 @@ click(panel.study_button); assert "at least one" in panel.message.text()
 panel.prompts["A"].setPlainText("abc\\ndea\\nbca")
 panel.prompts["B"].setPlainText("xyz\\nzyw\\nwxx")
 click(panel.study_button); assert shell.job_running
-click(shell.start_button); assert shell.playback.live is first           # refused while busy
+click(shell.start_button); assert shell.playback.live is live            # refused while busy
 wait(lambda: panel.writers.rowCount(), "no writers"); job()
 panel.chart.canvas.grab()
 panel.chart.clicked(QPointF(panel.chart.canvas.width() - 10, 50)); job()
@@ -839,7 +857,7 @@ shell.common.open(sys.argv[3]); compared()
 common = shell.common
 assert common.found.relations.shape == (3, 2), common.message.text()
 assert common.points.shape == (2 * len(common.drawn), 2) and "translated" in common.report.text()
-settle()
+settle(); common.grid.canvas.grab()             # drawn, so that its area is known
 area = common.grid._area
 common.grid.clicked(area.bottomLeft() + QPointF(2, -2)); compared()
 assert common.shown.depths == (0, 0), common.message.text()

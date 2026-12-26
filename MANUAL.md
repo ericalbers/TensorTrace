@@ -803,7 +803,8 @@ do not depend on the run.
   part's share of the step; click to open its **Dossier**, then press **F** to fly to it.
   *Trails* sets how many parts are drawn in each layer; 0 turns them off.
   The pieces add up exactly, but a big push need not matter for the answer: switch the part off to
-  find out. Trails appear once a token is finished, and need the weights the run was recorded with. In *direction
+  find out. Trails appear once a token is finished; until then, *one layer's step* shows the
+  last finished token, and so does the **Layer** slider for layers not reached yet. They need the weights the run was recorded with. In *direction
   only*, each point is the direction the vector would have after the pushes so far. *Direction only* is
   the default because the first token's vector is far longer than the others. While
   comparing, recording A is drawn in orange.

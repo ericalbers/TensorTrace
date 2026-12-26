@@ -78,6 +78,11 @@ class Moment:
     def shown_layer(self) -> int:
         return min(max(self.layer, 0), self.n_layers - 1)
 
+    @property
+    def finished(self) -> int | None:
+        """The current token if its pass is complete, or the last one before it."""
+        return next((p for p in range(self.position, -1, -1) if self.recording.complete(p)), None)
+
     def name(self, position: int) -> str:
         return chip_text(self.recording.tokens[position][1])
 
@@ -142,8 +147,7 @@ class _View:
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setMaximumWidth(220)
         self.slider.setToolTip("moves the timeline to this layer of the current token")
-        self.slider.valueChanged.connect(
-            lambda layer: self._seek(self.moment.position, layer) if self.moment else None)
+        self.slider.valueChanged.connect(self._slide)
         self.header.addWidget(self.slider)
         self.layer_label = QLabel()
         self.layer_label.setMinimumWidth(24)
@@ -157,6 +161,18 @@ class _View:
             self.slider.setValue(self.moment.shown_layer)
             self.layer_label.setText(str(self.moment.shown_layer))
         self.slider.blockSignals(False)
+
+    def _slide(self, layer: int) -> None:
+        """Go to a layer: of the last finished token, if this one has not got there."""
+        m = self.moment
+        if m is None:
+            return
+        run, position = m.recording, m.position
+        if (m.finished is not None and not run.complete(position)
+                and run.events[run.end_of(position)].point.layer < layer):
+            position = m.finished
+        self._seek(position, layer)
+        self._sync_slider()             # the handle never stays where nothing is shown
 
     def _seek(self, position: int, layer: int) -> None:
         if self.on_seek is not None:
@@ -188,8 +204,10 @@ class VectorView(_View):
         self.scale.setToolTip("the first token's vector is often ten times longer than "
                               "the rest, which hides them when lengths are shown")
         self.header.addWidget(QLabel("Show:"))
+        self._given: Moment | None = None        # where the timeline is
+        self.mode.currentIndexChanged.connect(lambda: self.show_moment(self._given))
+        self.scale.currentIndexChanged.connect(self.refresh)
         for combo in (self.mode, self.scale):
-            combo.currentIndexChanged.connect(self.refresh)
             self.header.addWidget(combo)
         self.count = QSpinBox()
         self.count.setRange(0, MOST)
@@ -247,7 +265,12 @@ class VectorView(_View):
     # ------------------------------------------------------------- content
 
     def show_moment(self, moment: Moment | None) -> None:
-        self.moment = moment
+        self._given = self.moment = moment
+        if (moment is not None and self.mode.currentData() == "step"
+                and moment.finished not in (None, moment.position)):
+            # what moved a vector is known only once its token is finished
+            self.moment = Moment(moment.recording, moment.finished, moment.n_layers - 1,
+                                 moment.diff)
         self._sync_slider()
         self.refresh()
 
@@ -267,7 +290,8 @@ class VectorView(_View):
         """One layer's step by itself, in the directions that show it best."""
         m = self.moment
         layer = m.shown_layer
-        trail = next((t for t in self._reached() if t.layer == layer), None)
+        known = self.trails.get(m.recording, {}).get(m.position, [])
+        trail = next((t for t in known if t.layer == layer), None) if self.count.value() else None
         if trail is None:
             return
         points = trail.points(self.count.value())
@@ -281,7 +305,9 @@ class VectorView(_View):
         self._lines = [dict(points=fitted[[0, -1]], layers=np.array([layer - 1, layer]),
                             full=ends, color=SHOWN, label=f"after layer {layer}",
                             position=m.position, front=True, a_side=False)]
-        self.note.setText(f"the pieces drawn make up {1 - trail.rest(self.count.value()):.0%} "
+        behind = ("" if m is self._given else
+                  f"token {m.position + 1} {m.name(m.position)}, the last finished one · ")
+        self.note.setText(f"{behind}the pieces drawn make up {1 - trail.rest(self.count.value()):.0%} "
                           f"of this step · this picture keeps {self._fit.kept:.0%} of it")
 
     def _build(self) -> None:
@@ -410,7 +436,7 @@ class VectorView(_View):
             return "Set Trails to 1 or more to see what moved the vector"
         if not self.moment.recording.complete(self.moment.position):
             return "Finish this token to see what moved its vector (F8)"
-        return "No trails yet; the status line below says why"
+        return "Not worked out yet; the status line below says more"
 
     def _paint_trails(self, painter, width: int, height: int, taken: list[QRectF]) -> None:
         """The pushes of the layer on the slider clearly, those of others faintly."""
@@ -551,6 +577,8 @@ class VectorView(_View):
             if push is None or push.kind == "sequence":
                 self._seek(self.moment.position, trail.layer)
                 return
+            if self.moment is not self._given:      # the dossier tells about the timeline's token
+                self._seek(self.moment.position, trail.layer)
             self._picked = (push.kind, trail.layer, push.index)
             self.canvas.update()
             if self.on_part is not None:
