@@ -27,6 +27,7 @@ from tensortrace.analysis.surgeon import (
 from tensortrace.edits.surgery import PREFIX, remove_direction, scale_parts
 from tensortrace.exec import ChatTokenizer, ExecutionStepper, KeepingStepper, Recording, Stopped
 from tensortrace.gguf.export import export_model
+from tensortrace.gguf.reader import model_name
 
 from .recordings import _button
 from .surgeon_search import SearchDialog, look
@@ -796,7 +797,7 @@ class SurgeonDesk:
         source = self.shell.gguf.path
         path = path or QFileDialog.getSaveFileName(
             self.panel.widget, "Save edited model",
-            str(source.with_name(source.stem + "-edited.gguf")), "GGUF models (*.gguf)")[0]
+            str(source.with_name(model_name(source) + "-edited.gguf")), "GGUF models (*.gguf)")[0]
         if not path:
             return
         gguf, read, surgeries = self.shell.gguf, self._reader(), self.table.surgeries

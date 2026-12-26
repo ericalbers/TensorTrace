@@ -4,10 +4,15 @@ Everything is copied byte for byte except the changed tensors. Those are
 stored in their original format where this library can write it; it cannot
 write the others (Q4_K, Q2_K, IQ4_XS, ...), so such tensors become Q8_0, which is
 more precise and larger.
+
+A model that is split into several files is written as one. Two weights that the
+file keeps in one tensor (see ``GGUFFile.stacked``) are written that way again,
+so editing one of them stores both anew.
 """
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
@@ -17,9 +22,10 @@ from gguf import GGUFValueType, GGUFWriter, quants
 from gguf.constants import GGML_QUANT_SIZES
 from gguf.constants import GGMLQuantizationType as Q
 
-from .reader import GGUFFile
+from .reader import GGUFFile, parts_of
 
 _WRITABLE = (Q.F32, Q.F16, Q.Q8_0, Q.Q4_0)
+_CHUNK = 1 << 26         # bytes compared at a time; a tensor can be larger than memory
 
 
 @dataclass
@@ -56,21 +62,30 @@ def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndar
     only ever holds a complete file. Returns ``None`` if ``stop()`` came true.
     """
     path = Path(path)
-    if len(gguf.paths) > 1 or gguf.stacked:
-        raise ValueError("saving an edited copy is not supported yet for models that are split "
-                         "into several files or that keep two weights in one tensor, as Qwen 4 "
-                         "does; the edits work here, and a patch file can hold them")
-    if path.exists() and path.samefile(gguf.path):
+    if len(parts_of(path)) > 1:
+        raise ValueError("choose a name without '-00001-of-00002': the copy is one file")
+    if path.exists() and any(path.samefile(part) for part in gguf.paths):
         raise ValueError("choose another name: the original model is never overwritten")
     changed = set(changed)
     report = ExportReport(path, 0, sorted(changed))
+    stored = {name: (name,) for name in changed}        # names in the file, and what they hold
+    for both, names in gguf.stacked.items():
+        if changed.intersection(names):
+            stored[both] = names
+            changed.update(names)
+    tensors = [tensor for reader in gguf._readers for tensor in reader.tensors]
+    need = sum(int(tensor.n_bytes) for tensor in tensors)
+    free = shutil.disk_usage(path.absolute().parent).free
+    if need > free:
+        raise OSError(f"not enough disk space: the copy needs about {need / 1e9:.1f} GB and "
+                      f"{free / 1e9:.1f} GB are free")
     partial = path.with_name(path.name + ".part")
     reader = gguf._reader
     writer = GGUFWriter(partial, arch=gguf.architecture, endianess=reader.endianess)
     try:
         for key, item in reader.fields.items():
-            if key.startswith("GGUF.") or key == "general.architecture":
-                continue        # the writer adds these itself
+            if key.startswith(("GGUF.", "split.")) or key == "general.architecture":
+                continue        # the writer adds these itself, and the copy is not split
             value = item.contents()
             if key == "general.alignment":
                 writer.data_alignment = int(value)
@@ -84,11 +99,13 @@ def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndar
             writer.add_description(note)
         if name:
             writer.add_name(name)
-        for tensor in reader.tensors:
+        for tensor in tensors:
             shape, dtype = tensor.data.shape, tensor.data.dtype
             n_bytes, kind = tensor.data.nbytes, tensor.tensor_type
-            if tensor.name in changed:
-                shape = gguf.tensor_infos[tensor.name].shape
+            if tensor.name in stored:
+                shapes = [gguf.tensor_infos[name].shape for name in stored[tensor.name]]
+                shape = shapes[0] if len(shapes) == 1 else (
+                    sum(each[0] for each in shapes), *shapes[0][1:])
                 new = _format_for(Q(kind), shape[-1])
                 report.stored_as[tensor.name] = (Q(kind).name, new.name)
                 kind = new
@@ -102,12 +119,13 @@ def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndar
         writer.write_header_to_file()
         writer.write_kv_data_to_file()
         writer.write_ti_data_to_file()
-        for tensor in reader.tensors:
+        for tensor in tensors:
             if stop():
                 return None
             data = tensor.data
-            if tensor.name in changed:
-                data = quants.quantize(read(tensor.name),
+            if tensor.name in stored:
+                parts = [read(name) for name in stored[tensor.name]]
+                data = quants.quantize(parts[0] if len(parts) == 1 else np.concatenate(parts),
                                        Q[report.stored_as[tensor.name][1]])
             writer.write_tensor_data(data, tensor_endianess=reader.endianess)
         writer.close()
@@ -120,14 +138,18 @@ def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndar
         partial.unlink(missing_ok=True)
 
 
+def _same(a: np.ndarray, b: np.ndarray) -> bool:
+    return len(a) == len(b) and all(np.array_equal(a[i:i + _CHUNK], b[i:i + _CHUNK])
+                                    for i in range(0, len(a), _CHUNK))
+
+
 def _check(gguf: GGUFFile, path: Path, read, changed: set[str], report: ExportReport) -> None:
     with GGUFFile(path) as copy:
         if list(copy.tensor_infos) != list(gguf.tensor_infos):
             raise OSError("the written file does not have the same tensors")
         for name in gguf.tensor_infos:
             if name not in changed:
-                if not np.array_equal(copy.read_tensor_bytes(name),
-                                      gguf.read_tensor_bytes(name)):
+                if not _same(copy.read_tensor_bytes(name), gguf.read_tensor_bytes(name)):
                     raise OSError(f"{name} was not copied correctly")
                 continue
             wanted, stored = read(name), copy.tensor(name).dequantize()

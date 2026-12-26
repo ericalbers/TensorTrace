@@ -42,6 +42,11 @@ def parts_of(path: str | Path) -> list[Path]:
             for i in range(1, int(found[2]) + 1)]
 
 
+def model_name(path: str | Path) -> str:
+    """The file's name without its extension and, for a split model, the part's number."""
+    return _PART.sub("", Path(path).name).removesuffix(".gguf")
+
+
 @dataclass(frozen=True)
 class TensorInfo:
     """Static description of one tensor in the file (no data is read)."""

@@ -39,7 +39,8 @@ code all read the same events.
 
 **Edits are an overlay.** They are applied after a weight is decoded, or when an activation is
 written. The model file is never written to. Saving an edited model creates a new file, and
-`gguf/export.py` refuses to overwrite the original.
+`gguf/export.py` refuses to overwrite the original,
+and always writes one file, also for a model that is split into several.
 
 ---
 

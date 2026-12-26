@@ -56,6 +56,9 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
    tensortrace patch export best.json edited.gguf
    ```
 
+   The copy is one new file, also if the model was split into several. The disk needs room for all
+   of it. Changed tensors in strongly compressed formats are stored as Q8_0, which is larger.
+
 ## Understanding the model
 
 - **`tensortrace explain MODEL --prompt "The capital of France is"`** lists the heads and

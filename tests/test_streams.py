@@ -236,12 +236,41 @@ def test_heads_and_neurons_add_up_to_what_a_layer_wrote(tiny) -> None:
 def test_what_needs_one_stream_says_so(tiny, tmp_path) -> None:
     from tensortrace.analysis.patching import patch_activity
     from tensortrace.exec.lens import read_as_words
-    from tensortrace.gguf.export import export_model
     with GGUFFile(tiny) as gguf:
         stepper = ExecutionStepper(gguf, Ids(VOCAB))
         with pytest.raises(ValueError, match="Qwen 4"):
             read_as_words(stepper, np.ones((1, DIM), np.float32))
         with pytest.raises(ValueError, match="Qwen 4"):
             patch_activity(gguf, Ids(VOCAB), "a", "b")
-        with pytest.raises(ValueError, match="not supported yet"):
-            export_model(gguf, tmp_path / "copy.gguf", stepper.read, [])
+
+
+@pytest.mark.parametrize("case", [dict(), dict(stacked=False), dict(split=30)])
+def test_edited_copies_run_in_llama_cpp(case, tmp_path) -> None:
+    """The copy is one file, and it does what the edit does in memory."""
+    from tensortrace.gguf.export import export_model
+    write(tmp_path / "tiny.gguf", **case)
+    path = sorted(tmp_path.glob("tiny*.gguf"))[0]
+    copy, target = tmp_path / "copy.gguf", "blk.0.attn_gate.weight"
+    names = [target, "blk.1.ffn_down_exps.weight", "blk.2.ssm_alpha.weight"]
+    with GGUFFile(path) as gguf:
+        assert len(gguf.paths) > 1 or "split" not in case
+        plain = ExecutionStepper(gguf, Ids(VOCAB))
+
+        def read(name):
+            return plain.read(name) * (0.25 if name in names else 1)
+        report = export_model(gguf, copy, read, names, "edited")
+        assert report.changed == sorted(names) and report.error < 1e-6
+        with pytest.raises(ValueError, match="never overwritten|one file"):
+            export_model(gguf, gguf.paths[-1], read, names)
+        with pytest.raises(ValueError, match="one file"):
+            export_model(gguf, tmp_path / "c-00001-of-00002.gguf", read, names)
+        before = _scores(plain)
+        with GGUFFile(copy) as new:
+            assert len(new.paths) == 1 and not any(k.startswith("split.") for k in new.metadata)
+            assert new.stacked.keys() == gguf.stacked.keys()
+            for name in names:
+                np.testing.assert_allclose(new.tensor(name).dequantize(), read(name), rtol=1e-6)
+            ours = _scores(ExecutionStepper(new, Ids(VOCAB)))
+    theirs = _llama_cpp_scores(copy)
+    assert np.abs(ours - theirs).max() < 0.02 * np.abs(theirs).max()
+    assert np.abs(ours - before).max() > 0.05 * np.abs(before).max()

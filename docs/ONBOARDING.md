@@ -1081,6 +1081,7 @@ ruff check .
   stream to the scores cannot use the average: call `model.needs_one_stream(...)` there.
 - **Files may be split, and tensors stacked.** `GGUFFile` opens all parts, and shows two weights that a
   file keeps in one tensor (`attn_qkv_gate`, for example) as two. `GGUFFile.stacked` names them.
+  `export_model` puts both back into one tensor and writes a single file, whatever the original was.
 - `tests/test_shell.py` drives the real window in a separate process, with real mouse and key
   events.
 - `QTest.qWait` keeps Python's lock, so the worker barely moves. When a test waits for a long
@@ -1092,7 +1093,7 @@ ruff check .
 
 - **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
   Models with linear attention cannot be averaged or used with concepts.
-  Qwen 4 cannot be explained, patched between prompts or saved after an edit.
+  Qwen 4 cannot be explained or patched between prompts.
   Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.

@@ -8,6 +8,7 @@ read [docs/ONBOARDING.md](docs/ONBOARDING.md).
 | To... | Go to |
 |---|---|
 | install it and get a model | sections [2](#2-requirements) to [4](#4-getting-a-model) |
+| copy a few example commands | [4.3](#43-example-commands-to-start-with) |
 | use the window | [5.10](#510-the-interactive-shell-tensortrace-ui) |
 | change what the model computes | [5.11](#511-editing-weights-and-activations-part-ii) |
 | remove a behavior from the weights | [5.14](#514-tensor-surgeon) |
@@ -168,9 +169,10 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
   that as `SEQUENCE_ADD`.
 - **A filter on earlier tokens.** In long texts, from about 2,000 tokens, ordinary attention layers read
   only the blocks of tokens that a quick first look rates highest. Attention to the others is 0.
-- What works: stepping, recording, `ask`, `eval`, `contrast`, `survey`, and edits in memory.
-- What does not yet, and says so: explaining a prediction, reading layers as words, activation
-  patching, and saving an edited copy. `look` leaves out which next words a part raises or lowers.
+- What works: stepping, recording, `ask`, `eval`, `contrast`, `survey`, edits in memory, and saving an
+  edited copy.
+- What does not yet, and says so: explaining a prediction, reading layers as words, and activation
+  patching. `look` leaves out which next words a part raises or lowers.
 - Qwen4-35B-A3B in UD-IQ1_S (21.3 GB in two files) runs on a laptop with 32 GB of memory. More than
   half of that is the table, of which only a few rows are read per token. For a 5-token prompt, `ask` with 6
   new tokens took 34 seconds and the window 6 seconds per token. Those peaked below 10 GB.
@@ -199,6 +201,57 @@ DeepSeek, are refused rather than computed wrongly.
   `ask` with 6 new tokens took 39 seconds and `explain` 52. `contrast` with 4 prompts on each side took
   a minute and `survey` nearly 3. The window needs 5 to 6 seconds per token. The peak was 16 to 22 GB,
   which includes the parts of the file that were read; the system can drop those when memory is short.
+
+### 4.3 Example commands to start with
+
+Run these in the TensorTrace folder, with the environment active (`source .venv/bin/activate`).
+They use the small model from 4.1; any other supported model works the same way.
+
+```bash
+M=models/Qwen3-0.6B-Q4_K_M.gguf
+export OPENBLAS_NUM_THREADS=4           # often faster on machines with many cores
+```
+
+**The window**
+
+```bash
+tensortrace ui                                              # asks for a model file
+tensortrace ui $M --prompt "The capital of France is"       # with a prompt ready to run
+```
+
+Put quotes around a prompt that has spaces. For a split model, give any one of its files.
+
+**Ask, and find out why**
+
+```bash
+tensortrace models models/                                  # which models are here, and can they be opened?
+tensortrace ask $M --prompt "Who wrote Romeo and Juliet?" --chat --tokens 20
+tensortrace explain $M --prompt "The capital of France is"  # which heads and neurons did it
+tensortrace look $M L20.H13                                 # what one head responds to
+tensortrace swap $M --source "The capital of France is" --target "The capital of Germany is"
+```
+
+**Compare two runs**
+
+```bash
+tensortrace record $M --prompt "The capital of France is" --out france.npz
+tensortrace record $M --prompt "The capital of Germany is" --out germany.npz
+tensortrace compare france.npz germany.npz
+```
+
+**Change the model and save a copy**
+
+```bash
+tensortrace patch new $M fix.json                           # an empty patch
+tensortrace patch add fix.json --scale L20.H13 --factor 0   # silence one head
+tensortrace ask $M --prompt "The capital of France is" --patch fix.json     # try it first
+tensortrace patch export fix.json edited.gguf               # then write a new model
+tensortrace ui edited.gguf --prompt "The capital of France is"
+```
+
+To find what to change, use `contrast` and `search` ([5.14](#514-tensor-surgeon)). Combining two
+models is in [5.19](#519-merging-two-models), and `tensortrace serve` for AI agents in
+[5.17](#517-tools-for-scripts-and-llm-agents). Every command prints its options with `--help`.
 
 ---
 
@@ -982,6 +1035,19 @@ the block scale moves). It is lossy and badged as such; the original block
 bytes are retained and undo restores the pristine block exactly.
 K-quant bakes report `supported=False` with a clear note (gguf-py 0.19 has
 no K-quant quantizer); the exact override remains active either way.
+
+**Saving an edited copy** (**Save edited model...** in the Tensor Surgeon, or
+`tensortrace patch export`):
+
+- The copy is always one new file, even if the model was split into several. The original is never
+  overwritten, and the disk needs room for a whole copy.
+- Everything that you did not change is copied as it is. Changed tensors keep their format if it is
+  F32, F16, Q8_0 or Q4_0. Others are stored as Q8_0, which is more precise and larger, so removing a
+  direction from many layers of a strongly compressed model makes the file grow.
+  Taking a direction out of 8 of the 40 layers of Qwen4-35B-A3B (21.3 GB) gave a file of 23.0 GB, in
+  2 minutes and with 17 GB of memory.
+- Some models keep two weights in one tensor, as Qwen 4 does. Changing one stores both anew.
+- The file is read back and checked before it gets its name.
 
 ### 5.14 Tensor Surgeon
 

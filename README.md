@@ -6,7 +6,7 @@
 ![The 3-D view of Qwen3-0.6B](docs/screenshot.png)
 
 TensorTrace is an open-source tool for **LLM interpretability and model editing**. It runs a
-GGUF language model (Llama or Qwen family) one operation at a time and draws what happens as a
+GGUF language model (Llama, Qwen, Gemma and others) one operation at a time and draws what happens as a
 3-D scene you can fly through, click on and change. The picture above is a real forward pass of
 Qwen3-0.6B.
 
@@ -23,7 +23,19 @@ pip install -e ".[viz,tokenizer]"
 tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --tokenizer llamacpp
 ```
 
-[MANUAL.md](MANUAL.md) explains how to install it and get a model.
+Without a window, the same model can be asked, explained and edited:
+
+```bash
+M=models/Qwen3-0.6B-Q4_K_M.gguf
+tensortrace ask $M --prompt "Who wrote Romeo and Juliet?" --chat --tokens 20
+tensortrace explain $M --prompt "The capital of France is"
+tensortrace patch new $M fix.json
+tensortrace patch add fix.json --scale L20.H13 --factor 0      # silence one attention head
+tensortrace patch export fix.json edited.gguf                  # save the change as a new model
+```
+
+[MANUAL.md](MANUAL.md) explains how to install it and get a model, and has
+[more example commands](MANUAL.md#43-example-commands-to-start-with).
 
 ---
 
@@ -198,6 +210,7 @@ what separates two sets of prompts, searches for the best way to remove it from 
 | Activation patching | which part causes one answer instead of another, tested by copying activity between two prompts |
 | Steering | what the model writes when pushed toward a behavior, with a slider |
 
+Section 4.3 of the [manual](MANUAL.md#43-example-commands-to-start-with) has commands to copy.
 Scripts and LLM agents can study, patch and score a model with JSON commands or over MCP: see
 [docs/AGENTS-GUIDE.md](docs/AGENTS-GUIDE.md).
 
@@ -217,12 +230,12 @@ and the [Python API](MANUAL.md#8-python-api).
 
 ## 5. Supported Models and Formats
 
-**Llama-family**, **Qwen2 / Qwen3 / Qwen3.5** and **Gemma 1, 2 and 3** (text) and **Granite 3** models can be run,
+**Llama-family**, **Qwen2 / Qwen3 / Qwen3.5**, **Gemma 1, 2 and 3** (text) and **Granite 3** models can be run,
 and the **mixture-of-experts** models Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, Qwen 4 MoE, OLMoE and Granite MoE. Results are checked
 against `llama.cpp` with `tensortrace parity`; most testing has been on Qwen3-0.6B. Gemma was checked
 on Gemma 2 2B and Gemma 3 270M and 1B; the larger sizes only through tiny models with their settings.
 Qwen3.5, most of whose layers have linear attention, was checked on the 0.8B and 35B-A3B models.
-Gemma 3n, Gemma 4 and the Gemma embedding models are refused, and pictures are not read.
+Models split into several files open as one. Gemma 3n, Gemma 4 and the Gemma embedding models are refused, and pictures are not read.
 Of the mixture-of-experts models, Granite 3.1 1B A400M, OLMoE 1B-7B, Qwen3.5-35B-A3B and Qwen4-35B-A3B were checked on the released
 files; the others only through tiny random models.
 
@@ -265,8 +278,8 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 - **Mixture-of-experts models** cannot be merged, compared in Common ground, or used with concepts
   and circuits yet. Kinds with other rules, such as DeepSeek, are refused.
 - **Qwen3.5** cannot be averaged with another model or used with concepts and circuits yet.
-- **Qwen 4** can be stepped through, asked, compared and edited in memory. Explaining a prediction, reading
-  layers as words, activation patching and saving an edited copy do not support it yet.
+- **Qwen 4** can be stepped through, asked, compared and edited, and an edited copy can be saved. Explaining a
+  prediction, reading layers as words and activation patching do not support it yet.
 - **GGUF only.** Safetensors and PyTorch checkpoints are not supported.
 - **Numbers differ slightly from `llama.cpp`** on quantized models, typically by 1–2 per score,
   because `llama.cpp` also rounds activations ([manual, section 5.6](MANUAL.md#56-tensortrace-parity-model)).
