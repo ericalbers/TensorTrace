@@ -124,6 +124,7 @@ inside the function, to avoid a circular import.
 | stopping when a value becomes NaN or infinite | `util/finite.py` |
 | a tab | `ui/views.py`, `ui/latent_space.py`, `ui/layer_roles.py`, `ui/common_ground.py`, `ui/surgeon.py`, `ui/patching.py`, `ui/steering.py`, `ui/concepts.py`, `ui/circuit.py` |
 | lighting up a word in the scene | `analysis/activity.py`, `ui/word_light.py` |
+| the dossier of a part, and the silence test | `analysis/parts.py`, `ui/dossier.py`; `tensortrace look` prints the same |
 | the trails along a token's path | `analysis/trails.py`, drawn by `VectorView` in `ui/views.py` |
 | activation patching and steering | `analysis/patching.py`, `analysis/steering.py`; both use `BatchRunner.change` |
 | concepts from published sets | `analysis/concepts.py`, `ui/concepts.py`; uses `BatchRunner.mlp` |

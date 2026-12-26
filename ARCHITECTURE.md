@@ -135,6 +135,7 @@ tensortrace/
 │   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections
 │   ├── trails.py           # what each head and neuron added to a token's path
+│   ├── parts.py            # one head or neuron: what is known of it, and a run without it
 │   ├── activity.py         # which neurons and heads write a word's vector
 │   ├── common_ground.py    # two models: which layers correspond, and a map between them
 │   ├── merge.py            # fits a child of two models and compares it with both
@@ -153,6 +154,7 @@ tensortrace/
 │   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py, concepts.py, circuit.py  # the tabs with their own data
 │   ├── surgeon_search.py   # the Surgeon's search dialog and job
 │   ├── word_light.py       # lighting up a word in the scene
+│   ├── dossier.py          # the Dossier panel
 │   ├── flow_panels.py      # operation bar and next-token predictions
 │   ├── recordings.py       # widgets: timeline, recordings and prediction chain
 │   ├── inspector.py        # the Inspector and edit bar

@@ -108,6 +108,9 @@ Heads and neurons have the same names everywhere: `L16.H14` is head 14 of layer 
   and `right_occurrence` whether context is understood alike. Without `--text` it compares single
   words, which is easier (`--count` sets how many). Layers count from 0. Over MCP, OTHER must be inside `--folder`.
 
+`look PART --prompt TEXT --silence` predicts again without a head or neuron. Compare its `p_without` with
+those of `similar_parts`: `changed_more_than: "3 of 8"` means that the part is nothing special here.
+
 `raises` and `lowers` in `look` are the direct effect on the next word. A neuron can act by going
 negative: L23.N2252 of Qwen3-0.6B is at -43 for *France* and near 0 for most words, and raises
 *French* when negative. `when` says which sign the two lists are for. Parts in early layers

@@ -655,6 +655,16 @@ Layout and controls:
   block bytes. Before a layer has run for the current token, the lists show its
   largest weights instead. It refreshes as you step. Below it are the edit bar
   (section 5.11) and Undo/Redo/Revert all.
+- **Dossier (tab behind the Inspector)** — all that is measured about one neuron or
+  head. Open it with **Dossier** in the Inspector or by clicking a trail in the Vectors tab; while it is in
+  front it follows what you select anywhere. It lists the sample words that move the part most (or what
+  a head's attention rests on), the next words it favors directly, what it did in the prompt up to the
+  current token, and its share of its layer if a trail or a lit word is shown. The sample words need one
+  survey of the whole model, the one that Layers & heads makes: press **Measure what it responds to**.
+  **Silence test** predicts the next word again with the part switched off in every token, without
+  editing anything. One part often matters little, because others make up for it, so the same is done with
+  up to 8 others of the same layer: neurons that push about as hard in this prompt, or heads
+  drawn at random. A change no larger than theirs is no finding. It tells about this prompt only.
 - **Breakpoints & edits (tab behind the Inspector)** — a breakpoint editor
   (layer / tensor regex / token / condition, e.g. `values.max() > 0.3`), and the
   chain and rule tools (section 5.12).
@@ -790,7 +800,7 @@ do not depend on the run.
   split into what its strongest neurons (yellow) and heads (purple) added, joined end to end. A dashed
   gray piece stands for all the others. The layer on the slider is drawn clearly. *One layer's step*
   shows that layer by itself, with names and shares, and is the easiest place to click. Hover for a
-  part's share of the step; click to open it in the Inspector, then press **F** to fly to it.
+  part's share of the step; click to open its **Dossier**, then press **F** to fly to it.
   *Trails* sets how many parts are drawn in each layer; 0 turns them off.
   The pieces add up exactly, but a big push need not matter for the answer: switch the part off to
   find out. Trails appear once a token is finished, and need the weights the run was recorded with. In *direction
@@ -1207,7 +1217,7 @@ come from the same model. Section 5.10 has an example.
 | `sweep MODEL --tests FILE --direction FILE` | score many patches in one go, best first |
 | `search MODEL --tests FILE --direction FILE` | find the best layer, strength and layers to change by itself |
 | `explain MODEL --prompt TEXT` | which heads and neurons produced a prediction, and what silencing each does |
-| `look MODEL L16.H14 L18.N2549` | what single heads, neurons and experts respond to and write |
+| `look MODEL L16.H14 L18.N2549` | what single heads, neurons and experts respond to and write; with `--prompt` and `--silence`, also the prediction without each |
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
 | `swap MODEL --source TEXT --target TEXT` | which heads and neurons cause a different answer; section 5.20 |
 | `steer MODEL --direction FILE --prompt TEXT` | what the model writes when pushed toward a behavior; section 5.21 |

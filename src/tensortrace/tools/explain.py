@@ -207,104 +207,40 @@ def add_look(sub) -> None:
     p.add_argument("model", help="path to a .gguf file")
     p.add_argument("parts", nargs="+", metavar="PART", help="e.g. L16.H14 L18.N2549")
     p.add_argument("--prompt", default="", metavar="TEXT", help="also show what they do here")
+    p.add_argument("--silence", action="store_true",
+                   help="also predict without each part, and without similar ones")
     p.add_argument("--top", type=int, default=8, help="words to list")
     word_options(p)
     run_options(p)
 
 
 def run_look(args: argparse.Namespace, session: Session | None) -> dict:
+    if args.silence and not args.prompt:
+        raise ValueError("--silence needs a --prompt to test the parts in")
     own = read_words(args.words)
     with open_patched(args, session) as (session, patch, table):
-        return look(session, args.parts, table, patch, args.chat, args.prompt, own, args.top)
+        return look(session, args.parts, table, patch, args.chat, args.prompt, own, args.top,
+                    args.silence)
 
 
 def look(session: Session, names: list[str], table=None, patch=None, chat: bool = False,
-         prompt: str = "", own_words: str = "", top: int = 8) -> dict:
+         prompt: str = "", own_words: str = "", top: int = 8, silenced: bool = False) -> dict:
     """What single heads and neurons respond to, write, and do in a prompt."""
-    from tensortrace.analysis.roles import LOOKS
-    from tensortrace.edits.recipe import parse_part, part_name
+    from tensortrace.analysis.parts import describe_part, silence
+    from tensortrace.edits.recipe import parse_part
     from tensortrace.exec import Recording
-    from tensortrace.exec.experts import find_block
-    from tensortrace.exec.ops import as_added, attention_shares
 
     stepper = session.stepper(table, chat)
-    model = stepper.model
-    parts = [parse_part(name, model) for name in names]
+    parts = [parse_part(name, stepper.model) for name in names]
+    if silenced and any(kind == "expert" for kind, _, _ in parts):
+        raise ValueError("--silence tests heads and neurons, not whole experts")
     found = session.survey(patch, table, own_words)
     run = Recording.of_run(stepper, prompt) if prompt else None
-    texts = [text for _, text in run.tokens] if run is not None else []
-    passes = [run.passes(t) for t in range(len(texts))] if run is not None else []
     out = []
-    for kind, layer, index in parts:
-        row: dict = {"part": part_name(kind, layer, index)}
-        roles = model.layers[layer]
-        if kind == "expert":
-            row |= _expert_row(roles.blocks[index], found, layer, passes, texts, top)
-        elif kind == "ffn":
-            if roles.blocks:
-                row["in"] = part_name("expert", layer, roles.blocks.index(
-                    find_block(roles, index)))
-            values = found.activity[:, layer, index].astype(np.float64)
-            usual = float(np.median(values))    # one extreme word would pull the mean
-            order = np.argsort(-np.abs(values - usual), kind="stable")
-            row["words"] = {found.words[i]: round(float(values[i]), 2) for i in order[:top]}
-            row["usual"] = round(usual, 2)
-            special = [n for n in found.neurons if (n.layer, n.index) == (layer, index)]
-            if special:
-                row["prefers"] = {"group": special[0].group, "apart": round(special[0].apart, 3)}
-            column = as_added(stepper.read, roles.ffn_post_norm,
-                              stepper.read(roles.down, (slice(None), slice(index, index + 1))
-                                           ).reshape(-1))
-            # many neurons answer to a word by going far below zero
-            sign = -1.0 if values[order[0]] < 0 else 1.0
-            row["when"] = "negative" if sign < 0 else "positive"
-            row |= _pushes(session, stepper, sign * column, top)
-            if run is not None:
-                active = [float(p[layer].neurons[index]) for p in passes]
-                row["in_prompt"] = [{"at": t, "text": texts[t], "activation": round(active[t], 3)}
-                                    for t in np.argsort(-np.abs(active))[:top].tolist()]
-        else:
-            row["looks_at"] = {key: round(float(share), 3)
-                               for key, share in zip(LOOKS, found.looks[layer, index])}
-            order = np.argsort(-found.tells[layer, index])
-            row["tells_apart"] = {found.groups[g]: round(float(found.tells[layer, index, g]), 3)
-                                  for g in order[:3]
-                                  if found.tells[layer, index, g] > found.tells_bar}
-            if run is not None:
-                here = passes[-1][layer]
-                share = attention_shares(here.attention[index])
-                row["in_prompt"] = {
-                    "at": len(texts) - 1, "attends_to": [
-                        {"at": t, "text": texts[t], "share": round(float(share[t]), 3)}
-                        for t in np.argsort(-share)[:5].tolist() if share[t] >= 0.01]}
-                size = roles.head_dim
-                columns = stepper.read(roles.attn_o)[:, index * size:(index + 1) * size]
-                written = as_added(stepper.read, roles.attn_post_norm, columns @ here.mixed[index])
-                row["in_prompt"] |= _pushes(session, stepper, written, top)
+    for part in parts:
+        row = describe_part(stepper, found, *part, run, top=top)
+        if silenced:
+            row["silenced"] = silence(session.gguf, stepper.tokenizer, run, len(run.starts) - 1,
+                                      *part, table, base=session.base).to_dict()
         out.append(row)
     return {"parts": out}
-
-
-def _expert_row(block, found, layer: int, passes, texts, top: int) -> dict:
-    """What makes the router pick an expert: words, and tokens of the prompt."""
-    size = np.abs(found.activity[:, layer, block.span].astype(np.float32)).sum(axis=1)
-    order = np.argsort(-size, kind="stable")
-    row = {"expert": block.name(), "neurons": [block.start, block.start + block.width - 1],
-           "picked_for": f"{np.count_nonzero(size)} of {len(size)} words",
-           "words": [found.words[i] for i in order[:top] if size[i] > 0]}
-    if passes:
-        row["in_prompt"] = [{"at": t, "text": texts[t]} for t, p in enumerate(passes)
-                            if p[layer].neurons[block.span].any()]
-    return row
-
-
-def _pushes(session: Session, stepper, vector: np.ndarray, top: int) -> dict:
-    """The next words that adding a vector to the last stream favors directly."""
-    model = stepper.model
-    if model.streams:       # what the last mixing does with it depends on the other streams
-        return {}
-    scores = stepper.read(model.output or model.token_embd) @ (
-        vector * stepper.read(model.output_norm))
-    decode, order = session.tokenizer().decode, np.argsort(-scores)
-    return {"raises": [decode([int(i)]) for i in order[:top]],
-            "lowers": [decode([int(i)]) for i in order[::-1][:top]]}

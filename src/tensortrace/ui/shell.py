@@ -73,6 +73,7 @@ try:
     from .circuit import CircuitTab
     from .concepts import ConceptsTab
     from .flow_panels import OperationBar, PredictionPanel
+    from .dossier import Dossier
     from .garbage import WindowCollector
     from .latent_space import LatentSpace
     from .layer_roles import LayerRoles
@@ -150,7 +151,7 @@ class TensorTraceShell(QObject):
         self.inspector.on_undo = self._undo_edit
         self.inspector.on_redo = self._redo_edit
         self.inspector.on_revert = self._revert_edits
-        inspector_dock = self.inspector_dock = QDockWidget("Inspector", self._window)
+        inspector_dock = QDockWidget("Inspector", self._window)
         inspector_dock.setWidget(self.inspector.widget)
         inspector_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable |
                                    QDockWidget.DockWidgetFeature.DockWidgetFloatable)
@@ -252,18 +253,23 @@ class TensorTraceShell(QObject):
         self.chains.trace_all_button.clicked.connect(self._trace_all)
         self.chains.log_button.clicked.connect(lambda: self._save_chain_log())
         self._window.tabifyDockWidget(inspector_dock, tools_dock)
+        self._job_done = None        # callback of the job on the worker, if any
+        self._job_title = ""
+        self.roles = LayerRoles(self)
+        self.dossier = Dossier(self)
+        self.inspector.on_dossier = self.dossier.open
         for title, panel in (("Chain", self.chains), ("Recordings", self.playback.recordings),
-                             ("Word", self.word_light)):
+                             ("Dossier", self.dossier), ("Word", self.word_light)):
             dock = QDockWidget(title, self._window)
             dock.setWidget(panel.widget)
             self._window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
             self._window.tabifyDockWidget(inspector_dock, dock)
-        self.word_light.dock = dock
+            panel.dock = dock
+        self.dossier.dock.visibilityChanged.connect(
+            lambda on: self.dossier.follow() if on else None)
         inspector_dock.raise_()
 
         # -- the other tabs ---------------------------------------------------------
-        self._job_done = None        # callback of the job on the worker, if any
-        self._job_title = ""
         self.vectors, self.words = VectorView(), WordsView()
         self.attention = AttentionView()
         self.vectors.words = self._word_directions
@@ -272,7 +278,6 @@ class TensorTraceShell(QObject):
         self._trails_job = False
         self.surgeon = SurgeonDesk(self)
         self.latent = LatentSpace(self)
-        self.roles = LayerRoles(self)
         self.common = CommonGroundTab(self)
         self.patching = PatchingTab(self)
         self.steering = SteeringTab(self)
@@ -588,8 +593,13 @@ class TensorTraceShell(QObject):
             self._work_out_words()
         if self.tabs.currentWidget() is self.vectors.widget:
             self._work_out_trails()
+        self.dossier.sync()
 
-    def _same_weights(self, recording: Recording) -> bool:
+    def has_other_edits(self, recording: Recording) -> bool:
+        """Whether a run was changed by more than edits of whole matrices."""
+        return any(not label.startswith(PREFIX) for label in recording.edits)
+
+    def same_weights(self, recording: Recording) -> bool:
         """Whether the weights in use are those the recording was made with."""
         made = [label for label in recording.edits if label.startswith(PREFIX)]
         return (recording.model["fingerprint"] == self.playback.model_info["fingerprint"]
@@ -600,7 +610,7 @@ class TensorTraceShell(QObject):
 
     def _word_directions(self, ids: list[int]):
         """Where the stream must point to make these tokens likely."""
-        if self.desc.streams or not self._same_weights(self.playback.shown):
+        if self.desc.streams or not self.same_weights(self.playback.shown):
             return None
         read, desc = self.controller.stepper.read, self.desc
         scale = read(desc.output_norm)
@@ -612,7 +622,7 @@ class TensorTraceShell(QObject):
         recording, positions = self.playback.shown, self.words.missing
         if not positions or self._pending or self.job_running:
             return
-        if not self._same_weights(recording):
+        if not self.same_weights(recording):
             self._status("reading layers as words needs the weights this was recorded with")
             return
         stepper, decode = self.controller.stepper, self.tokenizer.decode
@@ -643,7 +653,7 @@ class TensorTraceShell(QObject):
         if position is None or self._pending or self.job_running:
             return
         recording, stepper = self.playback.shown, self.controller.stepper
-        if not self._same_weights(recording):
+        if not self.same_weights(recording):
             self._status("trails need the weights this was recorded with")
             return
 
@@ -665,9 +675,9 @@ class TensorTraceShell(QObject):
         self._sync_views()
 
     def _inspect_part(self, kind: str, layer: int, index: int) -> None:
-        """Show a head or neuron in the Inspector without leaving the tab."""
+        """Open a head or neuron's dossier without leaving the tab."""
         self._on_pick(self.graph.hit_of(_ROWS[kind], layer, index))
-        self.inspector_dock.raise_()
+        self.dossier.open()
 
     # --------------------------------------------------------------- jobs
 
@@ -717,6 +727,7 @@ class TensorTraceShell(QObject):
         self.steering.sync()
         self.concepts.sync()
         self.circuit.sync()
+        self.dossier.sync()
 
     def _busy_with_job(self) -> bool:
         if self.job_running:
@@ -735,6 +746,7 @@ class TensorTraceShell(QObject):
             self._note_edit(PREFIX + made)
         self._refresh_selection()
         self.word_light.weights_changed()
+        self.dossier.weights_changed()
         self.surgeon.sync()
         self._status("weights changed: press Start to run a prompt with them")
 
@@ -1093,7 +1105,7 @@ class TensorTraceShell(QObject):
 
     def _request_traces(self, positions: list[int]) -> None:
         recording = self.playback.shown
-        if not self._same_weights(recording):
+        if not self.same_weights(recording):
             self._status("tracing needs the weights this was recorded with: "
                          f"{recording.model['name']}, with the same surgeries")
             return
@@ -1233,7 +1245,19 @@ class TensorTraceShell(QObject):
             if self.word_light.on and hit.kind in (RowKind.FFN, RowKind.HEAD):
                 self._status(f"“{self.word_light.found.word}”: " + self.word_light.describe(
                     "ffn" if hit.kind == RowKind.FFN else "head", hit.layer, hit.index[0]))
+        if self.dossier.in_front:
+            self.dossier.follow()
         self.renderer.update()
+
+    def selected_part(self) -> tuple[str, int, int] | None:
+        """The neuron or head in the Inspector; for an arc, its head."""
+        hit = self.inspector.current_hit
+        kind = {RowKind.FFN: "ffn", RowKind.HEAD: "head"}.get(hit.kind) if hit else None
+        return None if kind is None else (kind, hit.layer, int(hit.index[0]))
+
+    @staticmethod
+    def part_title(kind: str, layer: int, index: int) -> str:
+        return f"layer {layer} {'neuron' if kind == 'ffn' else 'head'} {index}"
 
     def _report_arc(self, arc: Arc) -> None:
         run, shown = None, self.playback.shown

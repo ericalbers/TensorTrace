@@ -128,6 +128,10 @@ class LayerRoles:
         return len(now) != len(self._read_with) or any(
             old is not new for old, new in zip(self._read_with, now))
 
+    def current(self) -> "Roles | None":
+        """The survey, if it was made with the weights in use."""
+        return None if self.found is None or self._stale else self.found
+
     def measure(self) -> None:
         shell = self.shell
         made = tuple(shell.patch_table.surgeries)
@@ -138,6 +142,7 @@ class LayerRoles:
             if error:
                 return
             self.found, self._read_with = found, made
+            self.shell.dossier.measured()
             if self.group.count() == 1:
                 for name in found.groups:
                     self.group.addItem(name, name)

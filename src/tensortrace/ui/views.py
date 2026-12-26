@@ -517,7 +517,7 @@ class VectorView(_View):
         text = (f"layer {trail.layer} {_short(push)}\n{push.share:+.0%} of the layer's step"
                 + (", against it" if push.share < 0 else "")
                 + f"\nlength {np.linalg.norm(push.vector):.1f}")
-        return text + ("" if push.kind == "sequence" else "\nclick to inspect it, F to fly to it")
+        return text + ("" if push.kind == "sequence" else "\nclick for its dossier, F to fly to it")
 
     def describe(self, at: QPointF) -> str:
         piece = self._piece_at(at)

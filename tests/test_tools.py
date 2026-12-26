@@ -367,6 +367,9 @@ def test_look(tool, llama_model_path) -> None:
     shares = {r["at"]: r["share"] for r in head["in_prompt"]["attends_to"]}
     assert shares == pytest.approx({t: float(weights[2, t]) for t in shares}, abs=2e-3)
     assert "L18.N2549" in tool("look", model, "dog", fails=True)
+    row = tool("look", model, "L1.N7", "--prompt", "abc", "--silence")["parts"][0]["silenced"]
+    assert row["at"] == 2 and 0 <= row["p_without"] <= 1 and len(row["similar_parts"]) == 8
+    assert "--prompt" in tool("look", model, "L1.N7", "--silence", fails=True)
 
 
 def test_swap_and_steer(tool, llama_model_path, tmp_path) -> None:

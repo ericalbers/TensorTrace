@@ -295,6 +295,7 @@ class InspectorPanel:
         self.current_hit: SphereHit | None = None   # for an arc, its head
         self.current_arc: Arc | None = None
         self.on_fly = None        # callable()
+        self.on_dossier = None    # callable()
         self.on_apply = None      # callable(hit, op, value, lifetime)
         self.on_undo = None       # callable()
         self.on_redo = None
@@ -319,6 +320,11 @@ class InspectorPanel:
             "any View button goes back")
         self.fly_button.setEnabled(False)
         self.fly_button.clicked.connect(lambda: self.on_fly and self.on_fly())
+        self.dossier_button = QPushButton("Dossier")
+        self.dossier_button.setToolTip("all that is measured about this neuron or head")
+        self.dossier_button.setEnabled(False)
+        self.dossier_button.clicked.connect(lambda: self.on_dossier and self.on_dossier())
+        title_row.addWidget(self.dossier_button)
         title_row.addWidget(self.fly_button)
         layout.addLayout(title_row)
         layout.addWidget(self._body)
@@ -373,6 +379,7 @@ class InspectorPanel:
         self._leave_arc()
         self.current_hit = hit
         self.fly_button.setEnabled(True)
+        self.dossier_button.setEnabled(hit.kind in (RowKind.FFN, RowKind.HEAD))
         self._offer_ops(hit)
         text = inspector_text(inspector_sections(
             hit, self.gguf, self.stepper, self.trace(hit), self.record))
@@ -385,6 +392,7 @@ class InspectorPanel:
         """
         self.current_hit, self.current_arc = head, arc
         self.fly_button.setEnabled(True)
+        self.dossier_button.setEnabled(True)
         self._offer_ops(head)
         self.op_combo.setCurrentIndex(self.op_combo.findData(EditOp.MASK))
         self._op_changed()
@@ -426,6 +434,7 @@ class InspectorPanel:
         self.current_hit = None
         self.apply_button.setEnabled(False)
         self.fly_button.setEnabled(False)
+        self.dossier_button.setEnabled(False)
         self._title.setText("Inspector — click a sphere or an arc")
         self._body.setPlainText("")
 

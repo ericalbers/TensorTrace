@@ -538,7 +538,13 @@ def tab(name):
     QTest.qWait(20)
 
 def job():
-    wait(lambda: not shell.job_running, "job did not end")
+    # a real event loop: qWait keeps the GIL from the worker's many short steps
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop, timer, end = QEventLoop(), QTimer(), time.monotonic() + 20
+    timer.timeout.connect(lambda: loop.quit() if not shell.job_running
+                          or time.monotonic() > end else None)
+    timer.start(5); loop.exec(); timer.stop()
+    assert not shell.job_running, "job did not end"
 
 assert [shell.tabs.tabText(i) for i in range(10)] == [
     "Model", "Vectors", "Words by layer", "Attention", "Latent space",
@@ -571,6 +577,25 @@ QTest.mouseClick(view.canvas, Qt.MouseButton.LeftButton, pos=middle.toPoint())
 kind, layer, index = view._picked
 assert (shell.graph.selected[1], shell.graph.selected[2]) == (layer, index)
 assert shell.tabs.currentWidget() is view.widget and shell.inspector.current_hit is not None
+
+# the dossier of the clicked part: looks at once, measures on request, tests by silencing
+file = shell.dossier
+assert file.part == (kind, layer, index) and file.in_front
+job(); text = file.text.toPlainText()
+assert "In “abc”" in text and "of what the layer did" in text and "Sample words" not in text, text
+assert not file.measure_button.isHidden()
+click(file.measure_button); job(); wait(lambda: not file._waiting, "not looked again"); job()
+text = file.text.toPlainText()
+assert file.measure_button.isHidden() and shell.roles.current() is not None
+assert ("Sample words" if kind == "ffn" else "attention rests") in text, text
+click(file.silence_button); job()
+assert file.test.position == 2 and "If it is silent" in file.text.toPlainText()
+assert not first.edits and not shell.patch_table.surgeries           # nothing was edited
+other = (kind, 1 - layer, index)
+shell._on_pick(shell.graph.hit_of(RowKind.FFN if kind == "ffn" else RowKind.HEAD, *other[1:]))
+assert file.part == other and file.test is None
+job(); assert file.row is not None
+shell._on_pick(None); assert file.part == other                       # it stays readable
 view.count.setValue(0); view.canvas.grab(); assert not view._pieces and view.missing is None
 view.count.setValue(8); view.mode.setCurrentIndex(0)
 view.canvas.grab()
