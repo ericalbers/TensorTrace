@@ -57,6 +57,16 @@ def mix(read: Callable, project: Callable, mixer: Mixer, wide: Array, eps: float
     return mixed.astype(np.float32), shares
 
 
+def taken(read: Callable, project: Callable, mixer: Mixer, wide: Array, eps: float) -> Array:
+    """What :func:`mix` multiplies the streams' values by, before it adds the streams up."""
+    count, channels = wide.shape[1:]
+    norm = read(mixer.norm).reshape(count, channels)
+    flat = ops.rms_norm(wide, norm, eps, axis=-1).reshape(len(wide), -1)
+    gate = project(mixer.up, ops.silu(project(mixer.down, flat) * np.float32(1.0 / count)))
+    size = np.sqrt(np.mean(wide * wide, axis=-1, keepdims=True) + eps)
+    return norm / size * ops.sigmoid(gate).reshape(wide.shape) / count
+
+
 def add(wide: Array, out: Array, shares: Array) -> Array:
     """The streams with a part's output ``(tokens, channels)`` added."""
     return (wide + out[:, None] * shares[..., None]).astype(np.float32)

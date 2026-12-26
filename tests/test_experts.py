@@ -105,7 +105,8 @@ def test_the_direction_behind_a_neuron(stepper) -> None:
         return g / (1 + np.exp(-g)) * (up @ h)
     share = run.neurons[index] / raw(run.ffn_in)
     step = 1e-4 * np.random.default_rng(1).standard_normal(model.hidden_dim)
-    scale = explainer._scale(roles.ffn_norm, run.mid)
+    scale = explainer._behind_norm(np.ones(model.hidden_dim, np.float32), run.token_pos, 0, "ffn",
+                                   record.layers)
     slope = (raw(run.ffn_in + step * scale) - raw(run.ffn_in - step * scale)) / 2
     assert behind @ step == pytest.approx(
         model.residual_scale * share * slope * (toward @ down), rel=1e-2)

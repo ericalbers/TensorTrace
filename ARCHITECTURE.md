@@ -78,6 +78,7 @@ tensortrace/
 │   ├── recording.py        # Recording, .ttrec files
 │   ├── flow.py             # the largest contributions, for flow lines
 │   ├── trace.py            # what feeds one object and what it feeds
+│   ├── replay.py           # Qwen 4's streams, rebuilt from a recording
 │   ├── explain.py          # prediction chains
 │   ├── lens.py             # reading a hidden state as words
 │   ├── tokenizer.py        # llama.cpp tokenizer, character fallback

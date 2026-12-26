@@ -110,7 +110,7 @@ inside the function, to avoid a circular import.
 | why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
 | mixture-of-experts layers | `exec/experts.py` |
 | linear attention (Qwen3.5) | `exec/linear.py` |
-| parallel streams, the sequence table and the attention filter (Qwen 4) | `exec/streams.py` |
+| parallel streams, the sequence table and the attention filter (Qwen 4) | `exec/streams.py`; `exec/replay.py` rebuilds the streams from a recording |
 | which model designs can be run | `exec/support.py` |
 | fast runs of many prompts | `exec/batch.py` |
 | choosing the next token | `exec/sampling.py`, `ExecutionStepper.next_token`, `batch.sample` |
@@ -1078,7 +1078,8 @@ ruff check .
   `(streams, channels)`; events, edits and callbacks see the average. `BatchRunner.states` holds all of them.
   Each stream takes its own share of a layer's output, and the gains include the average share, so
   heads and neurons still add up to what the average stream gained. Code that goes from the
-  stream to the scores cannot use the average: call `model.needs_one_stream(...)` there.
+  stream to the scores cannot use the average. Either take all streams, from `Recording.streams(stepper)`
+  as `Explainer` does, or call `model.needs_one_stream(...)`.
 - **Files may be split, and tensors stacked.** `GGUFFile` opens all parts, and shows two weights that a
   file keeps in one tensor (`attn_qkv_gate`, for example) as two. `GGUFFile.stacked` names them.
   `export_model` puts both back into one tensor and writes a single file, whatever the original was.
@@ -1093,7 +1094,7 @@ ruff check .
 
 - **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
   Models with linear attention cannot be averaged or used with concepts.
-  Qwen 4 cannot be explained or patched between prompts.
+  Activity cannot be copied between prompts for Qwen 4.
   Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.

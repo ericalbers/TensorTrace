@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .ops import soft_cap
+from .streams import mix
 
 if TYPE_CHECKING:
     from .stepper import ExecutionStepper
@@ -23,13 +24,19 @@ def read_as_words(stepper: "ExecutionStepper", streams: np.ndarray, count: int =
     """The likeliest ``count`` tokens for each row of ``streams``.
 
     Returns ids and probabilities, each ``(rows, count)``, likeliest first.
-    One pass over the output weights serves all rows.
+    One pass over the output weights serves all rows. For a model with parallel
+    streams, a row holds all of them: ``(rows, streams, channels)``.
     """
     model = stepper.model
-    model.needs_one_stream("reading layers as words")
     streams = np.asarray(streams, dtype=np.float32)
-    size = np.sqrt(np.mean(streams * streams, axis=1, keepdims=True) + model.norm_eps)
-    states = (streams / size * stepper.read(model.output_norm)).T     # (dim, rows)
+    if streams.ndim == 3:
+        states = np.concatenate([
+            mix(stepper.read, stepper.project, model.out_mix, streams[i:i + 256],
+                model.norm_eps)[0] for i in range(0, len(streams), 256)]).T
+    else:
+        model.needs_one_stream("reading the average stream as words")
+        size = np.sqrt(np.mean(streams * streams, axis=1, keepdims=True) + model.norm_eps)
+        states = (streams / size * stepper.read(model.output_norm)).T     # (dim, rows)
 
     name = model.output or model.token_embd
     vocab = stepper.gguf.tensor_infos[name].shape[0]

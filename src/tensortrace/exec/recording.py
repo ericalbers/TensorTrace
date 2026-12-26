@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
 
     from .model import ModelDesc
+    from .replay import StreamReplay
 
 FORMAT = "tensortrace-recording"
 VERSION = 2         # 2 has values stored without their zeros
@@ -115,6 +116,7 @@ class Recording:
         self.n_bytes = 0
         self._decode = decode
         self._passes: dict[int, dict[int, LayerPass]] = {}
+        self._replay: StreamReplay | None = None
 
     @classmethod
     def of_run(cls, stepper, prompt: str, max_new_tokens: int = 0,
@@ -225,6 +227,21 @@ class Recording:
         if self.complete(position):
             self._passes[position] = recorder.layers
         return recorder.layers
+
+    def streams(self, stepper) -> "StreamReplay":
+        """The parallel streams of all finished tokens (Qwen 4).
+
+        ``stepper`` must have the weights that this was recorded with.
+        """
+        from .replay import StreamReplay
+
+        done = sum(self.complete(t) for t in range(len(self.starts)))
+        if self._replay is None or len(self._replay) < done:
+            self._replay = StreamReplay(
+                stepper, [i for i, _ in self.tokens[:done]],
+                np.stack([self.events[start].values for start in self.starts[:done]]),
+                [self.passes(t) for t in range(done)])
+        return self._replay
 
     def logits(self, position: int) -> np.ndarray | None:
         if not self.complete(position):

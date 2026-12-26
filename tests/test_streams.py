@@ -274,3 +274,109 @@ def test_edited_copies_run_in_llama_cpp(case, tmp_path) -> None:
     theirs = _llama_cpp_scores(copy)
     assert np.abs(ours - theirs).max() < 0.02 * np.abs(theirs).max()
     assert np.abs(ours - before).max() > 0.05 * np.abs(before).max()
+
+
+def _push(layer: int) -> PatchTable:
+    table = PatchTable()
+    table.put(EditRecord(f"act.blk.{layer}.residual", (slice(0, DIM),), EditOp.ADD,
+                         np.linspace(-1, 1, DIM, dtype=np.float32), EditScope.ACTIVATION,
+                         Lifetime.SESSION, "", ExecPoint(-1, OpType.EMBED_LOOKUP, 0)))
+    return table
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_the_streams_can_be_rebuilt_from_a_recording(tiny, edited) -> None:
+    from tensortrace.exec import Recording, read_as_words
+    with GGUFFile(tiny) as gguf:
+        table = _push(1) if edited else None
+        stepper = ExecutionStepper(gguf, Ids(VOCAB), patch_table=table)
+        run = Recording.of_run(stepper, "x")
+        rebuilt = [run.streams(stepper).leaving(t) for t in range(len(IDS))]
+        runner, seen = BatchRunner(gguf, Ids(VOCAB)), []
+        push = np.linspace(-1, 1, DIM, dtype=np.float32) * edited
+        runner.change = lambda where, layer, x: (
+            x + push if (where, layer) == ("stream", 1) else x)
+        runner.begin([IDS], on_pass=lambda layer, *_: seen.append(runner.states))
+        for layer, wide in enumerate(seen):
+            np.testing.assert_allclose([r[layer] for r in rebuilt], wide,
+                                       atol=1e-3 * np.abs(wide).max())
+        ids, chances = read_as_words(stepper, rebuilt[-1])
+    # after the last layer, reading the streams as words is the prediction
+    assert [int(i) for i in ids[-1]] == [i for i, _, _ in run.top[len(IDS) - 1][:3]]
+    np.testing.assert_allclose(chances[-1], [p for _, _, p in run.top[len(IDS) - 1][:3]],
+                               rtol=1e-3)
+
+
+@pytest.mark.parametrize("case", [dict(), dict(table=False), dict(most=2, seed=5)])
+def test_a_score_splits_exactly_over_the_streams(case, tmp_path) -> None:
+    from tensortrace.exec import Explainer, Recording
+    write(tmp_path / "tiny.gguf", **case)
+    with GGUFFile(tmp_path / "tiny.gguf") as gguf:
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        run, last = Recording.of_run(stepper, "x"), len(IDS) - 1
+        found = Explainer(stepper).explain(run, last, parts=10 ** 6, hops=4)
+        scores = run.logits(last)
+        assert found.score == pytest.approx(scores[found.token_id] - scores.mean(), rel=1e-3)
+        assert abs(found.other) < 2e-3 * max(abs(p.amount) for p in found.parts)
+        kinds = {p.kind for p in found.parts}
+        assert kinds == {"head", "ffn", "embedding"} | ({"sequence"} if case.get(
+            "table", True) else set())
+        assert found.chain
+
+
+def test_the_hops_are_the_slope_of_what_they_explain(tiny) -> None:
+    """Behind a neuron, and behind the output: a small step agrees with the direction."""
+    from tensortrace.exec import Explainer, Recording
+    from tensortrace.exec import streams as mixing
+    rng = np.random.default_rng(1)
+    with GGUFFile(tiny) as gguf:
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        run = Recording.of_run(stepper, "x")
+        wide = run.streams(stepper)
+        toward = rng.standard_normal(DIM).astype(np.float32)
+        for layer, kind, mixer in ((1, "head", stepper.model.layers[1].attn_mix),
+                                   (3, "ffn", stepper.model.layers[3].ffn_mix),
+                                   (4, "head", stepper.model.out_mix)):
+            here = wide.at(5, layer, kind)
+            mixed, _ = mixing.mix(stepper.read, stepper.project, mixer, here[None], 1e-6)
+            back = wide.behind(toward, 5, layer, kind)
+            assert (back * here).sum() == pytest.approx(float(toward @ mixed[0]), rel=1e-3)
+        explainer, last = Explainer(stepper), len(IDS) - 1
+        explainer.explain(run, last)
+        passes = [run.passes(t) for t in range(len(IDS))]
+        direction = wide.behind(toward, last, 4)
+        parts, _ = explainer._split(direction, passes[last], 4, False, last, lambda: False)
+        for kind in ("head", "ffn"):
+            part = next(p for p in parts if p.kind == kind and p.amount)
+            if kind == "head":
+                source, back = explainer._behind_head(part, direction, passes)
+            else:
+                source, back = last, explainer._behind_neuron(part, direction,
+                                                              passes[last][part.layer])
+            assert 0 <= source <= last and back.shape == (STREAMS, DIM)
+            assert np.isfinite(back).all() and np.abs(back).max() > 0
+
+
+def test_what_a_part_does_is_what_silencing_it_shows(tiny) -> None:
+    """The numbers without a part come from running on from its layer, streams and all."""
+    from tensortrace.edits.recipe import parse_part, scale_parts
+    from tensortrace.tools import Session, _chance, explain
+    with Session(tiny) as session:
+        gguf = session.gguf
+        session._tokenizers[False] = Ids(VOCAB)
+        found = explain(session, "x", top=200)
+        rows = {r["part"]: r for r in found["parts"]}
+        assert "L2.sequence" in rows and "p_without" not in rows["L2.sequence"]
+        layers = {}
+        for name, row in rows.items():
+            if "p_without" in row:
+                layers.setdefault(name.split(".")[0], (name, row))
+        assert set(layers) == {"L0", "L1", "L2", "L3"}      # before and after the table
+        scores = _scores(ExecutionStepper(gguf, Ids(VOCAB)))[-1]
+        token = int(np.argmax(scores))
+        for name, row in layers.values():
+            table = PatchTable()
+            table.add_surgery(scale_parts(session.base.model,
+                                          [parse_part(name, session.base.model)], 0.0))
+            without = _scores(ExecutionStepper(gguf, Ids(VOCAB), patch_table=table))[-1]
+            assert row["p_without"] == pytest.approx(_chance(without, token), abs=2e-4)

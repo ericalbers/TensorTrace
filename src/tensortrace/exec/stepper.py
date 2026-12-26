@@ -607,6 +607,12 @@ class ExecutionStepper:
         """:meth:`_matvec` for a single row, as :mod:`.streams` wants it."""
         return self._matvec(name, x[0])[None]
 
+    def project(self, name: str, x: Float32Array) -> Float32Array:
+        """Many rows times a small matrix, with its bias. Nothing else sees it."""
+        bias = self._bias(name)
+        out = x @ self.read(name).T
+        return out if bias is None else out + bias
+
     def _sequence(self, x: Float32Array) -> Float32Array:
         """What the table of token sequences adds to the streams."""
         table, seen = self.model.ngram, self._kv_len

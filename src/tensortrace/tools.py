@@ -503,14 +503,18 @@ def explain(session: Session, prompt: str, table=None, chat: bool = False,
         raise ValueError("the two words begin with the same token")
     found = Explainer(stepper).explain(run, at, parts=top, token=wanted, against=other)
     layers = run.passes(at)
-    ids, _ = read_as_words(stepper, np.stack([layers[n].after for n in sorted(layers)]), 1)
+    states = (run.streams(stepper).leaving(at) if stepper.model.streams else
+              np.stack([layers[n].after for n in sorted(layers)]))
+    ids, _ = read_as_words(stepper, states, 1)
     leads = len(ids)
     while leads and ids[leads - 1, 0] == wanted:
         leads -= 1
 
     def name(part) -> str:
-        if part.kind in ("embedding", "experts"):
-            return part.kind if part.kind == "embedding" else f"L{part.layer}.experts"
+        if part.kind == "embedding":
+            return part.kind
+        if part.kind in ("sequence", "experts"):
+            return f"L{part.layer}.{part.kind}"
         return part_name(part.kind, part.layer, part.index)
     out = {"tokens": texts, "at": at, "token": found.text, "p": round(found.probability, 4)}
     if other is not None:
@@ -540,14 +544,19 @@ def _silence_each(session, stepper, run, at, wanted, other, parts, rows, table) 
     # What a layer reads does not depend on later ones: start at the part's own.
     passes = [run.passes(t) for t in range(at + 1)]
     for part, row in zip(parts, rows):
-        if part.kind == "embedding":
+        if part.kind in ("embedding", "sequence"):
             continue
         without = table.surgeries_only() if table is not None else PatchTable()
         without.add_surgery(scale_parts(
             stepper.model, [(part.kind, part.layer, part.index)], 0.0))
         runner = BatchRunner(session.gguf, session.tokenizer(), without, base=session.base)
         runner.reset(1)
-        streams = np.stack([layers[part.layer].before for layers in passes])
+        if stepper.model.streams:
+            wide = run.streams(stepper)
+            streams = np.stack([wide.entering(t, part.layer) for t in range(at + 1)])
+            runner.saw([i for i, _ in run.tokens[:at + 1]])
+        else:
+            streams = np.stack([layers[part.layer].before for layers in passes])
         streams = runner.through(streams, [0], [len(passes)], first=part.layer)
         scores = runner.next_scores(streams[-1:])[0]
         row["p_without"] = round(_chance(scores, wanted), 4)

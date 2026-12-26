@@ -143,6 +143,10 @@ class BatchRunner:
         self._cache[which] = {layer: tuple(a[:, :length] for a in arrays)
                               for layer, arrays in self._cache[which].items()}
 
+    def saw(self, ids: list[int], which: int = 0) -> None:
+        """Say which tokens a prompt has, before their streams go :meth:`through`."""
+        self._ids[which] = list(ids)
+
     def embed(self, ids) -> np.ndarray:
         """The embedding of every token, one per row."""
         return np.stack([self.stepper.embed(i) for i in ids])

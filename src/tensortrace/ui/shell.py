@@ -879,16 +879,17 @@ class TensorTraceShell(QObject):
         recording, positions = self.shown, self.words.missing
         if not positions or self._pending or self.job_running:
             return
-        if self.desc.streams:
-            self._status("reading layers as words is not supported yet for Qwen 4")
-            return
         if not self._same_weights(recording):
             self._status("reading layers as words needs the weights this was recorded with")
             return
         stepper, decode = self.controller.stepper, self.tokenizer.decode
 
         def work(progress, stop):
-            streams = np.concatenate([path(recording, p)[1:] for p in positions])
+            if stepper.model.streams:
+                wide = recording.streams(stepper)
+                streams = np.concatenate([wide.leaving(p) for p in positions])
+            else:
+                streams = np.concatenate([path(recording, p)[1:] for p in positions])
             ids, chances = read_as_words(stepper, streams)
             rows = [[(decode([int(i)]), float(c)) for i, c in zip(*row)]
                     for row in zip(ids, chances)]
@@ -1537,9 +1538,6 @@ class TensorTraceShell(QObject):
 
     def _request_traces(self, positions: list[int]) -> None:
         recording = self.shown
-        if self.desc.streams:
-            self._status("tracing a prediction is not supported yet for Qwen 4")
-            return
         if not self._same_weights(recording):
             self._status("tracing needs the weights this was recorded with: "
                          f"{recording.model['name']}, with the same surgeries")

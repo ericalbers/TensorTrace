@@ -169,13 +169,15 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
   that as `SEQUENCE_ADD`.
 - **A filter on earlier tokens.** In long texts, from about 2,000 tokens, ordinary attention layers read
   only the blocks of tokens that a quick first look rates highest. Attention to the others is 0.
-- What works: stepping, recording, `ask`, `eval`, `contrast`, `survey`, edits in memory, and saving an
-  edited copy.
-- What does not yet, and says so: explaining a prediction, reading layers as words, and activation
-  patching. `look` leaves out which next words a part raises or lowers.
+- What works: stepping, recording, `ask`, `explain`, the prediction chain, Words by layer, `eval`,
+  `contrast`, `survey`, edits in memory, and saving an edited copy.
+- An explanation counts what a part wrote in each of the four streams by the share that stream took.
+  `L1.sequence` in it is what the table of token sequences added. It has no "without it" number.
+- What does not yet, and says so: activation patching. `look` leaves out which next words a part raises or lowers.
 - Qwen4-35B-A3B in UD-IQ1_S (21.3 GB in two files) runs on a laptop with 32 GB of memory. More than
   half of that is the table, of which only a few rows are read per token. For a 5-token prompt, `ask` with 6
   new tokens took 34 seconds and the window 6 seconds per token. Those peaked below 10 GB.
+  `explain` took a minute and 12 GB.
   `contrast` with 4 prompts on each side took 34 seconds, `survey` nearly 3 minutes and 18 GB, and a
   text of 2,600 tokens 3.6 minutes and 16 GB.
 - `llama-cpp-python` 0.3.38 does not know by name how Qwen 4 splits text. TensorTrace then uses the

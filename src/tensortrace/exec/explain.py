@@ -11,6 +11,10 @@ the token it copied from; a neuron to what switched it on. Each hop repeats the
 same split for the stream that part read, with attention, normalization and the
 neuron's gate held at their recorded values. That makes the hops a first-order
 account of the path, while the ranking of direct parts is exact.
+
+Qwen 4 passes on several streams and mixes them before every read-out. A
+direction then has a row for each stream, and what a part wrote counts in each
+by the share that stream took (:mod:`.replay`). The split stays exact.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from .trace import LayerPass
 
 if TYPE_CHECKING:
     from .recording import Recording
+    from .replay import StreamReplay
     from .stepper import ExecutionStepper
 
 
@@ -34,8 +39,9 @@ if TYPE_CHECKING:
 class Part:
     """One contributor; ``amount`` is in units of the predicted token's score."""
 
-    kind: str          # "head" | "ffn" | "embedding" | "experts" (a whole MoE layer,
-                       # for recordings that lack its neurons)
+    kind: str          # "head" | "ffn" | "embedding" | "sequence" (Qwen 4's table of
+                       # token sequences) | "experts" (a whole MoE layer, for
+                       # recordings that lack its neurons)
     layer: int
     index: int
     token: int         # the token whose stream it wrote to
@@ -70,6 +76,7 @@ def part_name(part: Part) -> str:
     return {"head": f"layer {part.layer} head {part.index}",
             "ffn": f"layer {part.layer} neuron {part.index}",
             "experts": f"layer {part.layer} experts",
+            "sequence": f"word sequence ending at token {part.token + 1}",
             "embedding": f"embedding of token {part.token + 1}"}[part.kind]
 
 
@@ -80,7 +87,7 @@ def chain_text(explanation: Explanation, tokens: list[tuple[int, str]]) -> str:
         name = part_name(part)
         if part.source >= 0:
             name += f" reading token {part.source + 1} {tokens[part.source][1]!r}"
-        elif part.kind == "embedding":
+        elif part.kind in ("embedding", "sequence"):
             name += f" {tokens[part.token][1]!r}"
         steps.append(name)
     return " <- ".join(steps)
@@ -106,6 +113,7 @@ class Explainer:
         self.stepper = stepper
         self.model = stepper.model
         self._mean_row: np.ndarray | None = None
+        self._streams: StreamReplay | None = None       # of the run being explained
 
     def explain(self, recording: "Recording", position: int, *, parts: int = 12,
                 hops: int = 8, stop: Callable[[], bool] = lambda: False,
@@ -117,7 +125,6 @@ class Explainer:
         taken relative to that token rather than to the average one, which
         shows why the first was preferred to the second.
         """
-        self.model.needs_one_stream("explaining a prediction")
         if not recording.complete(position):
             raise ValueError(f"token {position + 1} has no prediction yet")
         passes = [recording.passes(t) for t in range(position + 1)]
@@ -127,12 +134,13 @@ class Explainer:
             chances = np.exp(scores - scores.max())
             token_id, text = token, self.stepper.tokenizer.decode([token])
             probability = float(chances[token] / chances.sum())
-        final = passes[position][self.model.n_layers - 1].after
+        self._streams = recording.streams(self.stepper) if self.model.streams else None
+        end = self.model.n_layers
         toward = self._output_row(token_id)
         if against is not None:
             toward = toward - self._output_row(against)
-        toward = toward * self._scale(self.model.output_norm, final)
-        score = float(toward @ final)
+        toward = self._behind_norm(toward, position, end, "head", passes[position])
+        score = self._amount(toward, position, end, "head", passes[position])
         found, other = self._split(toward, passes[position], self.model.n_layers,
                                    False, position, stop)
         if found is None:
@@ -141,7 +149,7 @@ class Explainer:
                              found[:parts], [], other)
         while found and found[0].amount > 0 and len(result.chain) < hops:
             part = found[0]
-            if part.kind in ("embedding", "experts"):
+            if part.kind in ("embedding", "sequence", "experts"):
                 result.chain.append(part)
                 break
             here = passes[part.token][part.layer]
@@ -170,8 +178,16 @@ class Explainer:
         The point is the input of layer ``below``, or (``with_attention``) its
         stream between attention and feed-forward.
         """
-        found = [Part("embedding", -1, 0, token, float(toward @ layers[0].before))]
-        total = found[0].amount
+        wide, table = self._streams, self.model.ngram
+        if wide is None:
+            found = [Part("embedding", -1, 0, token, float(toward @ layers[0].before))]
+        else:
+            found = [Part("embedding", -1, 0, token,
+                          float(toward.sum(axis=0) @ wide.embedded[token]))]
+            if table is not None and table.layer <= below:
+                found.append(Part("sequence", table.layer, 0, token,
+                                  float((toward * wide.sequence[token]).sum())))
+        total = sum(part.amount for part in found)
         for layer in range(below + with_attention):
             if stop():
                 return None, 0.0
@@ -184,7 +200,8 @@ class Explainer:
             if layer == below:
                 break
             if run.neurons is None:
-                amount = float(toward @ (run.after - run.mid))
+                amount = (float(toward @ (run.after - run.mid)) if wide is None else
+                          float(wide.shared(toward, token, layer, "ffn") @ run.ffn_out))
                 total += amount
                 found.append(Part("experts", layer, 0, token, amount))
                 continue
@@ -193,13 +210,12 @@ class Explainer:
             total += float(by_neuron.sum())
             found += [Part("ffn", layer, int(i), token, float(by_neuron[i]))
                       for i in _top(by_neuron, 16)]
-        end = (layers[below].mid if with_attention
-               else layers[below - 1].after if below else layers[0].before)
+        whole = self._amount(toward, token, below, "ffn" if with_attention else "head", layers)
         # strongest supporters first, then by how strongly they oppose
         found.sort(key=lambda part: -abs(part.amount))
         supporters = [part for part in found if part.amount > 0]
         ranked = supporters[:1] + [part for part in found if part not in supporters[:1]]
-        return ranked, float(toward @ end) - total
+        return ranked, whole - total
 
     # ------------------------------------------------------------- the hops
 
@@ -229,8 +245,8 @@ class Explainer:
             values = output @ read(roles.attn_v, (roles.value_rows(part.index),))
             back = share[:, None] * values
         source = int(np.argmax((back * seen).sum(axis=1)))
-        scale = self._scale(roles.attn_norm, passes[source][part.layer].before)
-        return source, back[source] * scale
+        return source, self._behind_norm(back[source], source, part.layer, "head",
+                                         passes[source])
 
     def _behind_neuron(self, part: Part, toward: np.ndarray, run: LayerPass) -> np.ndarray:
         """The direction in the stream that raises a neuron's contribution."""
@@ -251,7 +267,8 @@ class Explainer:
                 slopes = slopes * (float(run.neurons[part.index]) / alone if alone else 0.0)
         else:
             slopes = activation_slope(self.model.activation, float(up @ run.ffn_in))[1] * up
-        return writes * slopes * self._scale(roles.ffn_norm, run.mid)
+        return self._behind_norm(writes * slopes, run.token_pos, part.layer, "ffn",
+                                 {part.layer: run})
 
     # -------------------------------------------------------------- weights
 
@@ -259,12 +276,36 @@ class Explainer:
         """A direction in the stream, for what "head" or "ffn" weights produce."""
         roles = self.model.layers[layer]
         norm = roles.attn_post_norm if kind == "head" else roles.ffn_post_norm
+        if self._streams is not None:       # the shares are the gain
+            return self._streams.shared(toward, run.token_pos, layer, kind)
         return as_added(self.stepper.read, norm, toward) * np.float32(
             run.gain(self.model, roles, kind))
 
-    def _scale(self, norm: str, stream: np.ndarray) -> np.ndarray:
-        """What an RMS norm multiplied each channel of ``stream`` by."""
-        return self.stepper.read(norm) / np.sqrt(
+    def _stream(self, layer: int, kind: str, layers: dict[int, LayerPass]) -> np.ndarray:
+        """The stream that a part of a layer (or, after the last, the output) reads."""
+        if layer == self.model.n_layers:
+            return layers[layer - 1].after
+        return layers[layer].before if kind == "head" else layers[layer].mid
+
+    def _amount(self, toward: np.ndarray, token: int, layer: int, kind: str,
+                layers: dict[int, LayerPass]) -> float:
+        """How far what is read at a point goes in a direction."""
+        if self._streams is not None:
+            return float((toward * self._streams.at(token, layer, kind)).sum())
+        return float(toward @ self._stream(layer, kind, layers))
+
+    def _behind_norm(self, toward: np.ndarray, token: int, layer: int, kind: str,
+                     layers: dict[int, LayerPass]) -> np.ndarray:
+        """A direction in what a part of a layer reads, as one in the stream."""
+        if self._streams is not None:
+            return self._streams.behind(toward, token, layer, kind)
+        stream = self._stream(layer, kind, layers)
+        if layer == self.model.n_layers:
+            norm = self.model.output_norm
+        else:
+            roles = self.model.layers[layer]
+            norm = roles.attn_norm if kind == "head" else roles.ffn_norm
+        return toward * self.stepper.read(norm) / np.sqrt(
             np.mean(stream * stream) + self.model.norm_eps)
 
     def _output_row(self, token_id: int) -> np.ndarray:
