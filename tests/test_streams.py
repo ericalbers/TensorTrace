@@ -234,14 +234,11 @@ def test_heads_and_neurons_add_up_to_what_a_layer_wrote(tiny) -> None:
 
 
 def test_what_needs_one_stream_says_so(tiny, tmp_path) -> None:
-    from tensortrace.analysis.patching import patch_activity
     from tensortrace.exec.lens import read_as_words
     with GGUFFile(tiny) as gguf:
         stepper = ExecutionStepper(gguf, Ids(VOCAB))
         with pytest.raises(ValueError, match="Qwen 4"):
             read_as_words(stepper, np.ones((1, DIM), np.float32))
-        with pytest.raises(ValueError, match="Qwen 4"):
-            patch_activity(gguf, Ids(VOCAB), "a", "b")
 
 
 @pytest.mark.parametrize("case", [dict(), dict(stacked=False), dict(split=30)])
@@ -380,3 +377,77 @@ def test_what_a_part_does_is_what_silencing_it_shows(tiny) -> None:
                                           [parse_part(name, session.base.model)], 0.0))
             without = _scores(ExecutionStepper(gguf, Ids(VOCAB), patch_table=table))[-1]
             assert row["p_without"] == pytest.approx(_chance(without, token), abs=2e-4)
+
+
+class Spelled(Ids):
+    """Two prompts that part at the third token."""
+
+    def encode(self, text):
+        return [5, 9, ord(text), 17, 8, 21]
+
+
+@pytest.mark.parametrize("case", [dict(), dict(table=False), dict(most=2, seed=5)])
+def test_copying_activity_copies_all_streams(case, tmp_path, monkeypatch) -> None:
+    from tensortrace.analysis import patching
+    write(tmp_path / "tiny.gguf", **case)
+    words = Spelled(VOCAB)
+    ids = [words.encode(t) for t in "01"]
+    with GGUFFile(tmp_path / "tiny.gguf") as gguf:
+        runner = BatchRunner(gguf, words)
+        states, heads, neurons, scores = [], [], [], []
+        for one in ids:
+            states.append([])
+            heads.append([])
+            neurons.append([])
+
+            def keep(where, _layer, x):
+                if where != "stream":
+                    (heads if where == "head" else neurons)[-1].append(x.copy())
+                return x
+            runner.change = keep
+            scores.append(runner.begin(
+                [one], on_pass=lambda *_: states[-1].append(runner.states.copy()))[0])
+        a, b = scores
+        wanted, other = int(np.argmax(a - b)), int(np.argmin(a - b))
+        found = patching.patch_activity(gguf, words, "0", "1", wanted, other, count=500)
+        assert found.pairs == [(t, t) for t in range(2, 6)]
+
+        def effect(now):
+            start, goal = b[wanted] - b[other], a[wanted] - a[other]
+            return (now[wanted] - now[other] - start) / (goal - start)
+        # the whole target again, with one thing replaced on the way
+        for layer in range(4):
+            def go_on(token=3, at=layer):
+                x = states[1][at].copy()
+                x[token] = states[0][at][token]
+                full = BatchRunner(gguf, words)
+                full.begin([ids[1]])            # its caches of later layers are not used
+                full.reset(1)
+                full.saw(ids[1])
+                return full.next_scores(full.through(x, [0], [6], first=at + 1)[-1:])[0]
+            assert found.stream[layer + 1, 1] == pytest.approx(effect(go_on()), abs=3e-3)
+            head = layer % found.heads.shape[1] if layer % 2 == 0 else layer % HEADS
+
+            def one_head(where, at, x):
+                if (where, at) == ("head", layer):
+                    x[2:, head] = heads[0][layer][2:, head]
+                return x
+
+            def all_neurons(where, at, x):
+                if (where, at) == ("ffn", layer):
+                    x[2:] = neurons[0][layer][2:]
+                return x
+            runner.change = one_head
+            assert found.heads[layer, head] == pytest.approx(
+                effect(runner.begin([ids[1]])[0]), abs=3e-3)
+            runner.change = all_neurons
+            assert found.mlps[layer] == pytest.approx(
+                effect(runner.begin([ids[1]])[0]), abs=3e-3)
+        runner.change = None
+        assert found.stream[-1, -1] == pytest.approx(1, abs=1e-3)
+        # copies that do not fit in one round give the same numbers
+        monkeypatch.setattr(patching, "_HELD", 1 << 13)
+        monkeypatch.setattr(patching, "_ROWS", 12)
+        again = patching.patch_activity(gguf, words, "0", "1", wanted, other, count=500)
+    for name in ("stream", "heads", "mlps"):
+        np.testing.assert_allclose(getattr(again, name), getattr(found, name), atol=2e-3)

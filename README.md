@@ -279,7 +279,7 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
   and circuits yet. Kinds with other rules, such as DeepSeek, are refused.
 - **Qwen3.5** cannot be averaged with another model or used with concepts and circuits yet.
 - **Qwen 4** can be stepped through, asked, compared and edited, and an edited copy can be saved. Its
-  predictions can be explained too. Activation patching does not support it yet.
+  predictions can be explained, and activation patching works. Merging, concepts and circuits do not support it yet.
 - **GGUF only.** Safetensors and PyTorch checkpoints are not supported.
 - **Numbers differ slightly from `llama.cpp`** on quantized models, typically by 1–2 per score,
   because `llama.cpp` also rounds activations ([manual, section 5.6](MANUAL.md#56-tensortrace-parity-model)).

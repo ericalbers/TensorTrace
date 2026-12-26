@@ -173,11 +173,11 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
   `contrast`, `survey`, edits in memory, and saving an edited copy.
 - An explanation counts what a part wrote in each of the four streams by the share that stream took.
   `L1.sequence` in it is what the table of token sequences added. It has no "without it" number.
-- What does not yet, and says so: activation patching. `look` leaves out which next words a part raises or lowers.
+- Activation patching works too ([5.20](#520-activation-patching-which-part-causes-the-answer)). `look` leaves out which next words a part raises or lowers.
 - Qwen4-35B-A3B in UD-IQ1_S (21.3 GB in two files) runs on a laptop with 32 GB of memory. More than
   half of that is the table, of which only a few rows are read per token. For a 5-token prompt, `ask` with 6
   new tokens took 34 seconds and the window 6 seconds per token. Those peaked below 10 GB.
-  `explain` took a minute and 12 GB.
+  `explain` took a minute and 12 GB, and `swap` with two 5-token prompts a minute and a half and 10 GB.
   `contrast` with 4 prompts on each side took 34 seconds, `survey` nearly 3 minutes and 18 GB, and a
   text of 2,600 tokens 3.6 minutes and 16 GB.
 - `llama-cpp-python` 0.3.38 does not know by name how Qwen 4 splits text. TensorTrace then uses the
@@ -1376,6 +1376,8 @@ token), `--top` how many parts to list, and `--patch` and `--chat` work as in `a
 - **Effects do not add up.** Parts can do the same job twice or make up for each other.
 - **It explains this pair of prompts**, not the model in general. Try a few pairs.
 - **Single neurons** are tried only in the few layers whose neurons matter most.
+- **Qwen 4** passes on four streams, which are copied together. Its table of token sequences goes by
+  the words themselves. Copying a word's vector alone therefore does not bring the whole word over.
 
 From Python: `analysis.patching.patch_activity`.
 

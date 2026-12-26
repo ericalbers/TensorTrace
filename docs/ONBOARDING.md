@@ -1094,7 +1094,6 @@ ruff check .
 
 - **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
   Models with linear attention cannot be averaged or used with concepts.
-  Activity cannot be copied between prompts for Qwen 4.
   Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.

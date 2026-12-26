@@ -10,6 +10,14 @@ own answer over the other's, and negative values push the other way.
 Unlike a contribution (:mod:`tensortrace.exec.explain`), this includes what
 later layers do with the change. Effects do not add up: parts can back each
 other up, or do the same job twice.
+
+In a model with parallel streams (Qwen 4), copying "the stream" copies all of
+them. Its table of token sequences goes by the words themselves, so it still
+sees the second prompt's, also when a word's vector is copied.
+
+A copy has to be run from its layer to the end. All copies go through the model
+together, each joining at its own layer, so that every weight is decoded for
+all of them at once.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
 
 _ROWS = 1024                # tokens sent through a layer at once
+_HELD = 1 << 29             # bytes of streams held for the copies that run together
 _NEURON_LAYERS = 4          # layers whose neurons are also tried one by one
 _NEURONS = 32               # neurons tried in each of them
 
@@ -66,22 +75,49 @@ class _Seen:
 
     ids: list[int]
     scores: np.ndarray
-    streams: list[np.ndarray]           # from the embedding on: layers + 1
+    streams: list[np.ndarray]           # from the embedding on: layers + 1; every row has
+                                        # all streams of a model with several
     heads: list[np.ndarray]
     neurons: list[np.ndarray]
     cache: dict
 
 
 def _watch(runner: BatchRunner, ids: list[int]) -> _Seen:
-    kept: dict[str, list[np.ndarray]] = {"head": [], "ffn": [], "stream": [runner.embed(ids)]}
+    first = runner.embed(ids)
+    if runner.model.streams:
+        first = np.repeat(first[:, None], runner.model.streams, axis=1)
+    kept: dict[str, list[np.ndarray]] = {"head": [], "ffn": [], "stream": [first]}
 
     def change(where, _layer, values):
-        kept[where].append(values.copy())
+        if where != "stream":
+            kept[where].append(values.copy())
         return values
     runner.change = change
-    scores = runner.begin([ids])[0]
+    scores = runner.begin([ids], on_pass=lambda *_: kept["stream"].append(
+        runner.states.copy()))[0]
     runner.change = None
     return _Seen(ids, scores, kept["stream"], kept["head"], kept["ffn"], runner._cache[0])
+
+
+@dataclass(frozen=True)
+class _Copy:
+    """One run of the target with one thing copied over in ``layer``.
+
+    ``what`` is "stream" (as it enters the layer, for one pair of tokens),
+    "head" or "ffn" (at all pairs); ``index`` is the pair, head or neuron, or a
+    slice for all neurons.
+    """
+
+    layer: int
+    what: str
+    index: int | slice
+
+
+def _layer_of(key, model) -> int:
+    """Which layer an entry of a runner's cache belongs to."""
+    if key == "sequence":
+        return model.ngram.layer
+    return key[1] if isinstance(key, tuple) else key
 
 
 def _chances(scores: np.ndarray, token: int) -> np.ndarray:
@@ -104,7 +140,6 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
     runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
                          base=base)
     model = runner.model
-    model.needs_one_stream("copying activity between prompts")
     a, b = (_watch(runner, tokenizer.encode(p)) for p in (source, target))
     wanted = int(np.argmax(a.scores)) if wanted is None else wanted
     other = int(np.argmax(b.scores)) if other is None else other
@@ -132,86 +167,98 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
                      for t in (wanted, other)])
     bias = runner.stepper._bias(model.output or model.token_embd)
     bias = np.float32(0.0) if bias is None else bias[[wanted, other]]
-    norm = runner.stepper.read(model.output_norm)
 
-    def effects(streams: np.ndarray) -> np.ndarray:
-        h = ops.rms_norm(streams, norm, model.norm_eps, axis=-1)
+    def effects(states: np.ndarray) -> np.ndarray:
+        h, _ = runner._enter(states, model.output_norm, model.out_mix)
         scores = ops.soft_cap((h @ ends.T + bias) * np.float32(model.logit_scale), model.final_cap)
         return (scores[:, 0] - scores[:, 1] - start) / (goal - start)
 
-    def rerun(first: int, copies: int, prepare) -> np.ndarray:
-        """Final streams of ``copies`` runs of the target from layer ``first`` on.
+    def sweep(copies: list[_Copy], what: str) -> np.ndarray:
+        """The target's final streams, one row per copy. ``copies`` are in layer order."""
+        shape = b.streams[0].shape[1:]
+        x = np.empty((len(copies), length, *shape), dtype=np.float32)
+        joined = 0
+        for layer in range(copies[0].layer, model.n_layers + 1):
+            while joined < len(copies) and copies[joined].layer == layer:
+                copy = copies[joined]
+                x[joined] = b.streams[layer][same:]
+                if copy.what == "stream":
+                    x[joined, into[copy.index]] = a.streams[layer][from_[copy.index]]
+                joined += 1
+            if layer == model.n_layers:
+                break
+            progress(f"{what}: layer {layer + 1} of {model.n_layers}")
+            before = {key: tuple(array[:, :same] for array in arrays)
+                      for key, arrays in b.cache.items()
+                      if same and _layer_of(key, model) == layer}
+            step = max(1, _ROWS // length)
+            for start_at in range(0, joined, step):
+                rows = slice(start_at, min(start_at + step, joined))
+                here, some = copies[rows], x[rows]
+                runner.reset(len(here))
+                runner.lengths = [same] * len(here)
+                runner._cache = [dict(before) for _ in here]
+                if model.ngram is not None:
+                    for n in range(len(here)):
+                        runner.saw(b.ids, n)
+                now = [(n, c) for n, c in enumerate(here)
+                       if c.layer == layer and c.what != "stream"]
 
-        ``prepare(x, numbers)`` changes the streams (copies, tokens, channels)
-        of these copies and returns a ``BatchRunner.change`` or ``None``."""
-        out, step = [], max(1, _ROWS // length)
-        for begin in range(0, copies, step):
-            numbers = range(begin, min(begin + step, copies))
-            x = np.repeat(b.streams[first][None, same:], len(numbers), axis=0)
-            runner.reset(len(numbers))
-            runner.lengths = [same] * len(numbers)
-            if same:
-                runner._cache = [{n: tuple(a[:, :same] for a in arrays) for n, arrays in b.cache.items()
-                                  if n >= first} for _ in numbers]
-            runner.change = prepare(x, numbers)
-            x = runner.through(x.reshape(-1, x.shape[-1]), list(range(len(numbers))),
-                               [length] * len(numbers), first=first)
-            out.append(x[length - 1::length])
+                def change(where, _layer, values, now=now, layer=layer, count=len(here)):
+                    shaped = values.reshape(count, length, *values.shape[1:])
+                    for n, copy in now:
+                        if copy.what == where:
+                            theirs = (a.heads if where == "head" else a.neurons)[layer]
+                            shaped[n, into, copy.index] = theirs[from_, copy.index]
+                    return values
+                runner.change = change if now else None
+                x[rows] = runner.through(
+                    some.reshape(-1, *shape), list(range(len(here))), [length] * len(here),
+                    first=layer, end=layer + 1).reshape(some.shape)
         runner.change = None
-        return np.concatenate(out)
+        return x[:, -1].copy()
 
-    # the stream, one token and one depth at a time
+    def finals_of(copies: list[_Copy], what: str) -> np.ndarray:
+        """:func:`sweep`, in as many rounds as memory asks for."""
+        together = max(1, _HELD // (b.streams[0][0].nbytes * length))
+        return np.concatenate([sweep(copies[n:n + together], what)
+                               for n in range(0, len(copies), together)])
+
+    # the stream, one token and one depth at a time; every head, and all neurons
+    # of a layer together, at all these tokens
+    copies = []
+    for layer in range(model.n_layers + 1):
+        copies += [_Copy(layer, "stream", n) for n in range(len(pairs))]
+        if layer < model.n_layers:
+            copies += [_Copy(layer, "head", h) for h in range(model.layers[layer].heads)]
+            copies.append(_Copy(layer, "ffn", slice(None)))
+    ends_here = finals_of(copies, "copying streams and heads")
     stream = np.zeros((model.n_layers + 1, len(pairs)))
-    for depth in range(model.n_layers + 1):
-        progress(f"stream after layer {depth - 1}" if depth else "word vectors")
-
-        def one_token(x, numbers, depth=depth):
-            for row, n in enumerate(numbers):
-                x[row, into[n]] = a.streams[depth][from_[n]]
-        stream[depth] = effects(rerun(depth, len(pairs), one_token))
-
-    # every head, and all neurons of a layer together, at all these tokens
     heads = np.full((model.n_layers, model.most_heads), np.nan)     # where there is none
     mlps = np.zeros(model.n_layers)
     finals: dict[tuple[str, int, int], np.ndarray] = {}
-
-    def swap(layer: int, choose):
-        """Copy ``choose(copy)`` (an index, or a slice for all) in one layer."""
-        def prepare(_x, numbers):
-            def change(where, at, values):
-                if at == layer:
-                    shaped = values.reshape(len(numbers), length, *values.shape[1:])
-                    for row, n in enumerate(numbers):
-                        name, index = choose(n)
-                        if name == where:
-                            theirs = (a.heads if name == "head" else a.neurons)[layer]
-                            shaped[row, into, index] = theirs[from_, index]
-                return values
-            return change
-        return prepare
-    for layer in range(model.n_layers):
-        progress(f"heads of layer {layer}")
-        many = model.layers[layer].heads
-        ends_here = rerun(layer, many + 1, swap(
-            layer, lambda n, many=many: ("head", n) if n < many else ("ffn", slice(None))))
-        found = effects(ends_here)
-        heads[layer, :many], mlps[layer] = found[:-1], found[-1]
-        finals |= {("head", layer, h): ends_here[h] for h in range(many)}
+    for copy, effect, final in zip(copies, effects(ends_here), ends_here):
+        if copy.what == "stream":
+            stream[copy.layer, copy.index] = effect
+        elif copy.what == "ffn":
+            mlps[copy.layer] = effect
+        else:
+            heads[copy.layer, copy.index] = effect
+            finals["head", copy.layer, copy.index] = final
 
     # single neurons, where a layer's neurons matter most
-    found_neurons = {}
-    for layer in np.argsort(-np.abs(mlps))[:_NEURON_LAYERS]:
-        layer = int(layer)
-        progress(f"neurons of layer {layer}")
+    copies = []
+    for layer in sorted(int(n) for n in np.argsort(-np.abs(mlps))[:_NEURON_LAYERS]):
         change_in = np.abs(a.neurons[layer][from_] - b.neurons[layer][into + same]).max(axis=0)
         roles, read = model.layers[layer], runner.stepper.read
         size = (write_sizes(read, roles, change_in) if roles.blocks else np.linalg.norm(
             ops.as_added(read, roles.ffn_post_norm, read(roles.ffn_down).T), axis=1))
-        tried = [int(i) for i in np.argsort(-change_in * size)[:_NEURONS]]
-        ends_here = rerun(layer, len(tried), swap(layer, lambda n: ("ffn", tried[n])))
-        for index, effect, final in zip(tried, effects(ends_here), ends_here):
-            found_neurons["ffn", layer, index] = float(effect)
-            finals["ffn", layer, index] = final
+        copies += [_Copy(layer, "ffn", int(i)) for i in np.argsort(-change_in * size)[:_NEURONS]]
+    ends_here = finals_of(copies, "copying single neurons")
+    found_neurons = {}
+    for copy, effect, final in zip(copies, effects(ends_here), ends_here):
+        found_neurons["ffn", copy.layer, copy.index] = float(effect)
+        finals["ffn", copy.layer, copy.index] = final
 
     every = {("head", n, h): float(heads[n, h]) for n in range(model.n_layers)
              for h in range(model.layers[n].heads)} | found_neurons
