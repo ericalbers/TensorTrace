@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pytest
 from gguf import GGUFWriter
 
@@ -143,3 +144,32 @@ def test_the_next_model_opens_with_the_same_prompt(llama_model_path, tmp_path,
     monkeypatch.setattr(module, "TensorTraceShell", Shell)
     assert module.run_shell(str(llama_model_path), "ab", "char") == 0
     assert seen == [(Path(llama_model_path).name, "ab"), ("other.gguf", "ba")]
+
+
+def test_text_is_split_even_if_llama_cpp_does_not_know_the_name(tmp_path, monkeypatch) -> None:
+    llama_cpp = pytest.importorskip("llama_cpp")
+    from gguf import GGUFWriter
+
+    from tensortrace.exec.tokenizer import load_llama
+
+    def model(pre: str) -> Path:
+        writer = GGUFWriter(tmp_path / f"{pre}.gguf", arch="qwen4exp")
+        writer.add_tokenizer_pre(pre)
+        writer.add_tensor("token_embd.weight", np.zeros((2, 2), np.float32))
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+        return tmp_path / f"{pre}.gguf"
+    asked = []
+
+    def old_llama(model_path, verbose, kv_overrides=None, **options):
+        asked.append(kv_overrides)
+        if kv_overrides is None:
+            raise ValueError("Failed to load model from file")
+        return "opened"
+    monkeypatch.setattr(llama_cpp, "Llama", old_llama)
+    assert load_llama(model("qwen4"), n_ctx=8) == "opened"
+    assert asked == [None, {"tokenizer.ggml.pre": "qwen35"}]
+    with pytest.raises(ValueError, match="Failed to load"):
+        load_llama(model("something-new"), n_ctx=8)

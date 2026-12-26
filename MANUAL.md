@@ -127,8 +127,8 @@ does the same (see [5.10](#510-the-interactive-shell-tensortrace-ui)).
 
 A design that is not supported is refused with the reason, rather than run by the wrong rules.
 PyTorch and safetensors files have to be converted to GGUF first, with llama.cpp's
-`convert_hf_to_gguf.py`; for most models somebody has already published a GGUF version. Files split
-into parts (`...-00001-of-00002.gguf`) have to be joined with `llama-gguf-split --merge`.
+`convert_hf_to_gguf.py`; for most models somebody has already published a GGUF version. A model split
+into parts (`...-00001-of-00002.gguf`) opens as one model: keep all parts in one folder and open any of them.
 
 Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3, Qwen3.5, Gemma 1, 2 or 3 or Granite 3 model works,
 and so do the mixture-of-experts models named below. Use
@@ -158,8 +158,30 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 - Stepping shows one operation, `ATTN_LINEAR`, in place of `ATTN_SCORES` and `ATTN_SOFTMAX`.
 - Averaging two models, concepts and circuits do not support Qwen3.5 yet. Pictures are not read.
 
+**Qwen 4** (the mixture-of-experts kind, `qwen4exp` in the file; tested with the 35B-A3B model) has the linear attention and experts of Qwen3.5, and:
+
+- **Four streams between layers** instead of one. Every part of a layer reads a mixture of them and
+  adds its output to each in a different amount. The Inspector, the 3D view and the Vectors tab show
+  their average. An edit to the stream moves all four alike. The four can differ a lot in size, so
+  the average mostly shows the largest.
+- **A table of token sequences.** Layer 1 also looks up the last two and three tokens in a very large table. Stepping shows
+  that as `SEQUENCE_ADD`.
+- **A filter on earlier tokens.** In long texts, from about 2,000 tokens, ordinary attention layers read
+  only the blocks of tokens that a quick first look rates highest. Attention to the others is 0.
+- What works: stepping, recording, `ask`, `eval`, `contrast`, `survey`, and edits in memory.
+- What does not yet, and says so: explaining a prediction, reading layers as words, activation
+  patching, and saving an edited copy. `look` leaves out which next words a part raises or lowers.
+- Qwen4-35B-A3B in UD-IQ1_S (21.3 GB in two files) runs on a laptop with 32 GB of memory. More than
+  half of that is the table, of which only a few rows are read per token. For a 5-token prompt, `ask` with 6
+  new tokens took 34 seconds and the window 6 seconds per token. Those peaked below 10 GB.
+  `contrast` with 4 prompts on each side took 34 seconds, `survey` nearly 3 minutes and 18 GB, and a
+  text of 2,600 tokens 3.6 minutes and 16 GB.
+- `llama-cpp-python` 0.3.38 does not know by name how Qwen 4 splits text. TensorTrace then uses the
+  rules of Qwen3.5, which gave the same 79,672 tokens as a newer llama.cpp on prose, code and
+  several scripts. About 200 rare vocabulary entries, mostly Chinese phrases, come out in smaller pieces.
+
 **Mixture-of-experts models** split each layer's neurons among experts, and a router picks a few
-experts for every token. Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, OLMoE and Granite MoE run; others, such as
+experts for every token. Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, Qwen 4 MoE, OLMoE and Granite MoE run; others, such as
 DeepSeek, are refused rather than computed wrongly.
 
 - All experts' neurons form one long row, expert after expert. Granite 3.1 1B has 32 experts of 512

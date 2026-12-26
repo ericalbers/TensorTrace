@@ -218,12 +218,12 @@ and the [Python API](MANUAL.md#8-python-api).
 ## 5. Supported Models and Formats
 
 **Llama-family**, **Qwen2 / Qwen3 / Qwen3.5** and **Gemma 1, 2 and 3** (text) and **Granite 3** models can be run,
-and the **mixture-of-experts** models Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, OLMoE and Granite MoE. Results are checked
+and the **mixture-of-experts** models Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, Qwen 4 MoE, OLMoE and Granite MoE. Results are checked
 against `llama.cpp` with `tensortrace parity`; most testing has been on Qwen3-0.6B. Gemma was checked
 on Gemma 2 2B and Gemma 3 270M and 1B; the larger sizes only through tiny models with their settings.
 Qwen3.5, most of whose layers have linear attention, was checked on the 0.8B and 35B-A3B models.
 Gemma 3n, Gemma 4 and the Gemma embedding models are refused, and pictures are not read.
-Of the mixture-of-experts models, Granite 3.1 1B A400M, OLMoE 1B-7B and Qwen3.5-35B-A3B were checked on the released
+Of the mixture-of-experts models, Granite 3.1 1B A400M, OLMoE 1B-7B, Qwen3.5-35B-A3B and Qwen4-35B-A3B were checked on the released
 files; the others only through tiny random models.
 
 `inspect` lists the tensors of any GGUF file whose formats are supported. `describe` lists
@@ -265,6 +265,8 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 - **Mixture-of-experts models** cannot be merged, compared in Common ground, or used with concepts
   and circuits yet. Kinds with other rules, such as DeepSeek, are refused.
 - **Qwen3.5** cannot be averaged with another model or used with concepts and circuits yet.
+- **Qwen 4** can be stepped through, asked, compared and edited in memory. Explaining a prediction, reading
+  layers as words, activation patching and saving an edited copy do not support it yet.
 - **GGUF only.** Safetensors and PyTorch checkpoints are not supported.
 - **Numbers differ slightly from `llama.cpp`** on quantized models, typically by 1–2 per score,
   because `llama.cpp` also rounds activations ([manual, section 5.6](MANUAL.md#56-tensortrace-parity-model)).

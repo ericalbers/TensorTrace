@@ -68,6 +68,7 @@ tensortrace/
 │   ├── weights.py          # keeps decoded weights between tokens
 │   ├── experts.py          # mixture-of-experts layers as one wide layer
 │   ├── linear.py           # linear attention, as weights on earlier tokens
+│   ├── streams.py          # Qwen 4: parallel streams, sequence table, attention filter
 │   ├── support.py          # what a file is, and which designs can be run
 │   ├── batch.py            # BatchRunner: many prompts at once
 │   ├── sampling.py         # Sampler: draws the next token

@@ -205,6 +205,12 @@ def test_chat_format() -> None:
     assert chat.eos_token_id == 7
     with pytest.raises(ValueError, match="no chat format"):
         ChatTokenizer(Inner(), {})
+    # Qwen 4 marks the model's own words, which only matters for training
+    marked = "{% generation %}" + template + "{% endgeneration %}"
+    same = ChatTokenizer(Inner(), metadata | {"tokenizer.chat_template": marked})
+    assert same.render("hi") == chat.render("hi")
+    with pytest.raises(ValueError, match="cannot be read"):
+        ChatTokenizer(Inner(), metadata | {"tokenizer.chat_template": "{% nonsense %}"})
     with pytest.raises(ValueError, match="own tokenizer"):
         ChatTokenizer(CharTokenizer(VOCAB), metadata)
     with pytest.raises(ValueError, match="template failed"):

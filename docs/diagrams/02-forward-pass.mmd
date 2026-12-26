@@ -6,6 +6,7 @@ flowchart TD
 
     subgraph layer["repeated for every layer: 13 events"]
         direction TB
+        stream1 -. "Qwen 4, layer 1: SEQUENCE_ADD" .-> norm1
         stream1 --> norm1["LAYERNORM"]
         norm1 --> qkv["ATTN_QKV_PROJ"]
         qkv --> pos["Q/K norm (Qwen3), RoPE,<br/>append K and V to the cache<br/>(no event)"]

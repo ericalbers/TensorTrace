@@ -19,6 +19,8 @@ class ChatTokenizer:
         if not hasattr(tokenizer, "encode_special"):
             raise ValueError("the chat format needs the model's own tokenizer (llama.cpp)")
         try:
+            from jinja2 import TemplateError
+            from jinja2.ext import Extension
             from jinja2.sandbox import ImmutableSandboxedEnvironment
         except ImportError as exc:
             raise ValueError("the chat format needs the jinja2 package") from exc
@@ -26,9 +28,23 @@ class ChatTokenizer:
         def refuse(message):
             raise ValueError(message)
 
-        environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        class Generation(Extension):
+            """Marks the model's own words for training; here it changes nothing."""
+
+            tags = {"generation"}
+
+            def parse(self, parser):
+                next(parser.stream)
+                return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+        environment = ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True,
+            extensions=[Generation, "jinja2.ext.loopcontrols"])
         environment.globals["raise_exception"] = refuse
-        self._template = environment.from_string(str(template))
+        try:
+            self._template = environment.from_string(str(template))
+        except TemplateError as exc:
+            raise ValueError(f"the model's chat template cannot be read: {exc}") from exc
         self.inner = tokenizer
         tokens = metadata.get("tokenizer.ggml.tokens")
         bos = metadata.get("tokenizer.ggml.bos_token_id")

@@ -110,6 +110,7 @@ inside the function, to avoid a circular import.
 | why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
 | mixture-of-experts layers | `exec/experts.py` |
 | linear attention (Qwen3.5) | `exec/linear.py` |
+| parallel streams, the sequence table and the attention filter (Qwen 4) | `exec/streams.py` |
 | which model designs can be run | `exec/support.py` |
 | fast runs of many prompts | `exec/batch.py` |
 | choosing the next token | `exec/sampling.py`, `ExecutionStepper.next_token`, `batch.sample` |
@@ -146,6 +147,7 @@ flowchart TD
 
     subgraph layer["repeated for every layer: 13 events"]
         direction TB
+        stream1 -. "Qwen 4, layer 1: SEQUENCE_ADD" .-> norm1
         stream1 --> norm1["LAYERNORM"]
         norm1 --> qkv["ATTN_QKV_PROJ"]
         qkv --> pos["Q/K norm (Qwen3), RoPE,<br/>append K and V to the cache<br/>(no event)"]
@@ -1072,6 +1074,13 @@ ruff check .
   independent implementation, not against stored numbers.
 - Tests that need the real model or `llama_cpp` skip themselves when it is missing. Run them
   before changing the math: a layout mistake once passed every synthetic test.
+- **Qwen 4 passes on four streams.** Inside the stepper and `BatchRunner` the state is
+  `(streams, channels)`; events, edits and callbacks see the average. `BatchRunner.states` holds all of them.
+  Each stream takes its own share of a layer's output, and the gains include the average share, so
+  heads and neurons still add up to what the average stream gained. Code that goes from the
+  stream to the scores cannot use the average: call `model.needs_one_stream(...)` there.
+- **Files may be split, and tensors stacked.** `GGUFFile` opens all parts, and shows two weights that a
+  file keeps in one tensor (`attn_qkv_gate`, for example) as two. `GGUFFile.stacked` names them.
 - `tests/test_shell.py` drives the real window in a separate process, with real mouse and key
   events.
 - `QTest.qWait` keeps Python's lock, so the worker barely moves. When a test waits for a long
@@ -1083,6 +1092,7 @@ ruff check .
 
 - **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
   Models with linear attention cannot be averaged or used with concepts.
+  Qwen 4 cannot be explained, patched between prompts or saved after an edit.
   Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.

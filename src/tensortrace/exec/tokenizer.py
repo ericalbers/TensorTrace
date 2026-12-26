@@ -62,6 +62,27 @@ class CharTokenizer:
         return "".join(out)
 
 
+# Ways to split text that an older llama.cpp does not know by name, and the one it knows
+# that gives the same tokens. Qwen 4 differs from Qwen3.5 only in about 200 rare entries of
+# its vocabulary, mostly Chinese phrases, which come out in smaller pieces.
+_SAME_SPLIT = {"qwen4": "qwen35"}
+
+
+def load_llama(path: str | object, **options):
+    """Open a model with llama.cpp, also where it is too old for the model's text splitting."""
+    from llama_cpp import Llama  # type: ignore[import-not-found]
+    try:
+        return Llama(model_path=str(path), verbose=False, **options)
+    except ValueError:
+        from ..gguf import GGUFFile
+        with GGUFFile(str(path)) as gguf:
+            known = _SAME_SPLIT.get(gguf.metadata.get("tokenizer.ggml.pre"))
+        if known is None:
+            raise
+        return Llama(model_path=str(path), verbose=False,
+                     kv_overrides={"tokenizer.ggml.pre": known}, **options)
+
+
 class LlamaCppTokenizer:
     """Byte-exact tokenizer via llama-cpp-python's low-level API.
 
@@ -72,14 +93,20 @@ class LlamaCppTokenizer:
 
     def __init__(self, model_path: str | object, *, n_ctx: int = 4096) -> None:
         try:
-            from llama_cpp import Llama  # type: ignore[import-not-found]
+            import llama_cpp  # type: ignore[import-not-found]
+            import llama_cpp._logger
         except ImportError as exc:
             raise ImportError(
                 "llama-cpp-python is required for real tokenization; "
                 "install it with: pip install 'tensortrace[tokenizer]'"
             ) from exc
-        self._llm = Llama(model_path=str(model_path), n_ctx=n_ctx, verbose=False,
-                          embedding=False, logits_all=False)
+        # without the weights it warns that the context is longer than the model's, which it took as 0
+        silent = llama_cpp.llama_log_callback(lambda level, text, data: None)
+        llama_cpp.llama_log_set(silent, None)
+        try:
+            self._llm = load_llama(model_path, n_ctx=n_ctx, vocab_only=True)
+        finally:
+            llama_cpp.llama_log_set(llama_cpp._logger.llama_log_callback, None)
 
     @property
     def vocab_size(self) -> int:

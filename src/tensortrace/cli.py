@@ -423,9 +423,8 @@ def cmd_parity(args: argparse.Namespace) -> int:
     """Compare our per-token logits against llama.cpp's f32 evaluation."""
     import time
 
-    from llama_cpp import Llama
-
     from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer, OpType, WeightCache
+    from tensortrace.exec.tokenizer import load_llama
 
     prompts = args.prompt or [
         "The meaning of life is",
@@ -437,8 +436,7 @@ def cmd_parity(args: argparse.Namespace) -> int:
 
     print(f"loading llama.cpp oracle (n_ctx={args.n_ctx})...")
     t0 = time.time()
-    oracle = Llama(model_path=str(args.model), n_ctx=args.n_ctx, verbose=False,
-                   logits_all=True)
+    oracle = load_llama(args.model, n_ctx=args.n_ctx, logits_all=True)
     print(f"oracle loaded in {time.time() - t0:.1f}s")
 
     tokenizer = LlamaCppTokenizer(args.model)
