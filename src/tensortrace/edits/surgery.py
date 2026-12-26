@@ -170,7 +170,7 @@ def scale_parts(model: "ModelDesc", parts: Iterable[tuple[str, int, int]],
                     block.down, (slice(block.at, block.at + 1), slice(0, model.hidden_dim),
                                  columns), "scale", factor))
             continue
-        width = model.head_dim if kind == "head" else 1
+        width = roles.head_dim if kind == "head" else 1
         tensor = roles.attn_o if kind == "head" else roles.ffn_down
         changes.append(ScaleColumns(tensor, index * width, (index + 1) * width, factor))
     if not changes:

@@ -133,7 +133,7 @@ def run_group(gguf: "GGUFFile", tokenizer, prompts: list[str],
     def keep(layer, active, mixed, stream):
         attention, feed_forward = runner.gains
         neurons.append(active * feed_forward)
-        heads.append(mixed * np.asarray(attention).reshape(-1, 1, 1))
+        heads.append(runner.model.pad_heads(mixed * np.asarray(attention).reshape(-1, 1, 1)))
         streams.append(stream)
 
     runner.begin([tokenizer.encode(p) for p in prompts], keep)
@@ -163,7 +163,8 @@ def find_writers(found: Study, read, model, layer: int, count: int = 30) -> list
     writers: list[Writer] = []
     for n in range(layer + 1):
         roles = model.layers[n]
-        reads = (as_added(read, roles.attn_post_norm, direction) @ read(roles.attn_o)).reshape(model.n_heads, model.head_dim)
+        reads = as_added(read, roles.attn_post_norm, direction) @ read(roles.attn_o)
+        reads = model.pad_heads(reads.reshape(roles.heads, roles.head_dim))
         heads = [(g.heads[:, n].mean(axis=0) * reads).sum(axis=1) for g in (found.a, found.b)]
         means = np.stack([g.neurons[:, n].mean(axis=0) for g in (found.a, found.b)])
         neurons = means * onto(read, roles, as_added(read, roles.ffn_post_norm, direction), means)

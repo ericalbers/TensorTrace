@@ -110,6 +110,9 @@ class Average:
         self.first, self.share = first, float(share)
         others = [second] if base is None else [second, base]
         model = ModelDesc.from_gguf(first)
+        if any(roles.is_linear or roles.gated for roles in model.layers):
+            raise ValueError(f"{first.path.name} has linear attention layers; "
+                             "such models cannot be averaged yet")
         if model.is_moe:
             raise ValueError(f"{first.path.name} is a mixture-of-experts model; "
                              "those cannot be merged yet")

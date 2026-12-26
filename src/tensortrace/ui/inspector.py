@@ -86,7 +86,7 @@ def _feeding_tensors(hit: SphereHit, stepper: "ExecutionStepper | None"
         return [(block.gate, row), (block.up, row)]
     return {
         RowKind.RESIDUAL: [(roles.attn_o, index), (roles.ffn_down, index)],
-        RowKind.HEAD: [(roles.attn_q, index * stepper.model.head_dim)],
+        RowKind.HEAD: [(roles.query, roles.query_rows(index).start)],
         RowKind.FFN: [(name, index) for name in (roles.ffn_gate, roles.ffn_up) if name],
     }[hit.kind]
 

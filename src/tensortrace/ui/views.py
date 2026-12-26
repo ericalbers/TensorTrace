@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from tensortrace.analysis.latent import path, project, similarity, unit
+from tensortrace.exec.ops import attention_shares
 
 from .token_strip import chip_text
 
@@ -485,7 +486,7 @@ class AttentionView(_View):
             for p in range(moment.position + 1):
                 run = moment.recording.passes(p).get(moment.shown_layer)
                 hidden = p == moment.position and moment.layer < moment.shown_layer
-                rows.append(None if run is None or hidden else run.attention)
+                rows.append(None if run is None or hidden else attention_shares(run.attention))
             heads = next((len(r) for r in rows if r is not None), 0)
             self.maps = np.full((heads, len(rows), len(rows)), np.nan, dtype=np.float32)
             for p, row in enumerate(rows):

@@ -48,8 +48,8 @@ def snapshot(stepper: "ExecutionStepper", created_at: "ExecPoint | None" = None,
              note: str = "") -> Checkpoint:
     """Capture the stepper's state (KV, residual, logits, position)."""
     kv: dict[int, tuple] = {}
-    for layer, (k, v) in stepper._kv.items():
-        kv[layer] = (k[:, : stepper._kv_len].copy(), v[:, : stepper._kv_len].copy())
+    for layer, arrays in stepper._kv.items():
+        kv[layer] = tuple(a[:, : stepper._kv_len].copy() for a in arrays)
     return Checkpoint(
         kv=kv,
         kv_len=stepper._kv_len,
@@ -65,12 +65,10 @@ def snapshot(stepper: "ExecutionStepper", created_at: "ExecPoint | None" = None,
 
 def restore(stepper: "ExecutionStepper", cp: Checkpoint) -> None:
     """Rewind the stepper to the checkpointed state."""
-    for layer, (k, v) in cp.kv.items():
-        k_target, v_target = stepper._kv[layer]
-        k_target[:, : cp.kv_len] = k
-        v_target[:, : cp.kv_len] = v
-        k_target[:, cp.kv_len:] = 0.0
-        v_target[:, cp.kv_len:] = 0.0
+    for layer, arrays in cp.kv.items():
+        for target, saved in zip(stepper._kv[layer], arrays):
+            target[:, : cp.kv_len] = saved
+            target[:, cp.kv_len:] = 0.0
     stepper._kv_len = cp.kv_len
     stepper._residual = None if cp.residual is None else cp.residual.copy()
     stepper._logits = None if cp.logits is None else cp.logits.copy()

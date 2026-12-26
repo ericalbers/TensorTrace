@@ -11,6 +11,8 @@ flowchart TD
         qkv --> pos["Q/K norm (Qwen3), RoPE,<br/>append K and V to the cache<br/>(no event)"]
         pos --> scores["ATTN_SCORES"]
         scores --> soft["ATTN_SOFTMAX<br/>attention per head and token"]
+        qkv -. "Qwen3.5, most layers" .-> linear["ATTN_LINEAR<br/>weights per head and token"]
+        linear -.-> agg
         soft --> agg["ATTN_VALUE_AGG<br/>one vector per head"]
         agg --> out["ATTN_OUT_PROJ"]
         out -. "Gemma 2, 3: POST_NORM" .-> add1["RESIDUAL_ADD<br/>x + attention"]
@@ -30,6 +32,7 @@ flowchart TD
     logits --> next(["likeliest token, or drawn by a Sampler,<br/>when generating"])
 
     mask["act.blk.N.attention<br/>MASK"] -.-> soft
+    mask -.-> linear
     head["act.blk.N.head"] -.-> agg
     ffn["act.blk.N.ffn"] -.-> act
     res1["residual"] -.-> add1

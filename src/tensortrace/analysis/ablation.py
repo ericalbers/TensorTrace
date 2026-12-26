@@ -52,7 +52,7 @@ def ablation_rule(
         return (-strength * projection).astype(np.float32)
 
     return TampRule(
-        condition='point.op.name == "ATTN_SCORES"',
+        condition='point.op.name in ("ATTN_SCORES", "ATTN_LINEAR")',
         tensor="residual",
         index=(slice(None),),
         op=EditOp.ADD,

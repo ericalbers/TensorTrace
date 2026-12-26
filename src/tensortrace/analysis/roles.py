@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
+from tensortrace.exec import ops
 from tensortrace.exec.batch import BatchRunner
 
 from .words import SENTENCE, STARTER_WORDS, parse_words
@@ -69,6 +70,10 @@ class Roles:
     neurons: list[NeuronRole]       # surest first
     words: list[str] = field(default_factory=list)      # the sample words
     activity: np.ndarray | None = None      # (words, layers, neurons); float16
+    heads: list[int] = field(default_factory=list)      # of each layer; the tables fit the most
+
+    def heads_of(self, layer: int) -> range:
+        return range(self.heads[layer] if self.heads else self.looks.shape[1])
 
     def main_look(self, layer: int, head: int) -> str:
         """The key in ``LOOKS`` that describes this head best, or "".
@@ -164,7 +169,7 @@ def _looks(runner: BatchRunner, singles: list[int]):
     order = np.random.default_rng(0).permutation(singles)[:min(40, limit // 2)]
     n = len(order)
     prompts = [*texts, [*map(int, order)] * 2]
-    looks = np.zeros((model.n_layers, model.n_heads, len(LOOKS)), dtype=np.float32)
+    looks = np.zeros((model.n_layers, model.most_heads, len(LOOKS)), dtype=np.float32)
     lengths = [len(ids) for ids in texts]
     ends = np.cumsum(lengths)
     rows = np.concatenate([np.arange(end - size + 3, end) for end, size in zip(ends, lengths)])
@@ -174,14 +179,16 @@ def _looks(runner: BatchRunner, singles: list[int]):
     def keep(layer, attention, stream):
         streams[layer] = stream[rows]
         parts = []
+        attention = [ops.attention_shares(weights) for weights in attention]
+        many = len(attention[0])
         for weights in attention[:-1]:
             at = np.arange(3, weights.shape[1])         # the first tokens have little choice
             parts.append(np.stack([weights[:, at, at - 1], weights[:, at, 0],
                                    weights[:, at, at]], axis=-1))
-        looks[layer, :, :3] = np.concatenate(parts, axis=1).mean(axis=1)
+        looks[layer, :many, :3] = np.concatenate(parts, axis=1).mean(axis=1)
         at = np.arange(n + 1, 2 * n)
-        looks[layer, :, 3] = attention[-1][:, at, at - n].mean(axis=1)
-        looks[layer, :, 4] = attention[-1][:, at, at - n + 1].mean(axis=1)
+        looks[layer, :many, 3] = attention[-1][:, at, at - n].mean(axis=1)
+        looks[layer, :many, 4] = attention[-1][:, at, at - n + 1].mean(axis=1)
     runner.begin(prompts, scores=False, on_pass=keep)
     final = np.argmax(runner.next_scores(streams[-1]), axis=1)
     ids = np.concatenate(texts)[rows]
@@ -244,7 +251,7 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
     states = np.empty((model.n_layers + 1, len(words), model.hidden_dim), dtype=np.float32)
     states[0] = np.stack([np.mean(runner.embed(ids[lead:] or ids[-1:]), axis=0)
                           for ids in prompts])
-    tells = np.empty((model.n_layers, model.n_heads, len(groups)), dtype=np.float32)
+    tells = np.zeros((model.n_layers, model.most_heads, len(groups)), dtype=np.float32)
     by_chance, neurons = [], []
     activity = np.empty((len(words), model.n_layers, model.intermediate_dim), dtype=np.float16)
 
@@ -253,9 +260,10 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
         states[layer + 1] = stream[:len(words)]
         activity[:, layer] = active[:len(words)]
         outputs = heads[:len(words)].transpose(1, 0, 2)
-        tells[layer] = _heads_apart(outputs, labels, len(groups))
+        here = tells[layer, :len(outputs)]
+        here[:] = _heads_apart(outputs, labels, len(groups))
         capital = _heads_apart(heads[capitals].transpose(1, 0, 2), labels, len(groups))
-        tells[layer][:, proper] = np.minimum(tells[layer], capital)[:, proper]
+        here[:, proper] = np.minimum(here, capital)[:, proper]
         by_chance.extend(_heads_apart(outputs, wrong, len(groups)).max(axis=1)
                          for wrong in mixed_up)
         apart = _apart(active[:len(words)], member)
@@ -281,4 +289,5 @@ def survey(gguf: "GGUFFile", tokenizer, table: "PatchTable | None" = None,
         meaning=_told(states, labels, len(groups)), settled=settled,
         chance=(1 / len(letters), 1 / len(groups)), looks=looks, tells=tells,
         tells_bar=float(np.quantile(np.concatenate(by_chance), 0.99)),
-        neurons=[neuron for _, neuron in neurons], words=words, activity=activity)
+        neurons=[neuron for _, neuron in neurons], words=words, activity=activity,
+        heads=[roles.heads for roles in model.layers])

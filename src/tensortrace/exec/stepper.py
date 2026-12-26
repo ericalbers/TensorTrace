@@ -31,7 +31,7 @@ from numpy.typing import NDArray
 from tensortrace.gguf import GGUFFile
 from tensortrace.gguf.tensors import normalize_index
 
-from . import experts, ops, support
+from . import experts, linear, ops, support
 from .events import ExecPoint, OpType, StepEvent
 from .model import LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
@@ -100,7 +100,7 @@ class ExecutionStepper:
         self._activate = ops.ACTIVATIONS[self.model.activation]
         self._rope_tables: dict[bool, tuple[Float32Array, Float32Array]] = {}
 
-        self._kv: dict[int, tuple[Float32Array, Float32Array]] = {}
+        self._kv: dict[int, tuple[Float32Array, ...]] = {}
         self._kv_len = 0
         self._reset_kv()
 
@@ -124,7 +124,7 @@ class ExecutionStepper:
                               else (model.rope_theta, model.rope_stretch))
             size = max(256, n_positions, 2 * len(table[0]) if table else 0)
             factors = self.read(model.rope_freqs) if model.rope_freqs else None
-            table = ops.rope_table(theta, model.head_dim, size, stretch, factors)
+            table = ops.rope_table(theta, model.rope_dim, size, stretch, factors)
             self._rope_tables[own] = table
         return table
 
@@ -143,8 +143,8 @@ class ExecutionStepper:
         for lr in model.layers:
             act = f"act.blk.{lr.index}"
             found[f"{act}.residual"] = (model.hidden_dim,)
-            found[f"{act}.head"] = (model.n_heads, model.head_dim)
-            found[f"{act}.attention"] = (model.n_heads, model.context_length)
+            found[f"{act}.head"] = (lr.heads, lr.head_dim)
+            found[f"{act}.attention"] = (lr.heads, model.context_length)
             found[f"{act}.ffn"] = (lr.width or infos[lr.ffn_down].shape[1],)
         return found
 
@@ -172,15 +172,16 @@ class ExecutionStepper:
         return self._kv_capacity
 
     def _reset_kv(self) -> None:
-        n_kv = self.model.n_kv_heads
-        head_dim = self.model.head_dim
         n_ctx = self._kv_capacity
+
+        def room(*sizes: tuple[int, int]) -> tuple[Float32Array, ...]:
+            return tuple(np.zeros((first, n_ctx, last), dtype=np.float32) for first, last in sizes)
+
         self._kv = {
-            i: (
-                np.zeros((n_kv, n_ctx, head_dim), dtype=np.float32),
-                np.zeros((n_kv, n_ctx, head_dim), dtype=np.float32),
-            )
-            for i in range(self.model.n_layers)
+            lr.index: room((lr.heads, lr.head_dim + 2), (lr.heads, lr.head_dim),
+                           (1, self.gguf.tensor_infos[lr.attn_qkv].shape[0]))
+            if lr.is_linear else room((lr.kv_heads, lr.head_dim), (lr.kv_heads, lr.head_dim))
+            for lr in self.model.layers
         }
         self._kv_len = 0
         self.token_ids = []
@@ -515,48 +516,8 @@ class ExecutionStepper:
             yield StepEvent(ExecPoint(lr.index, OpType.LAYERNORM, token_idx),
                             lr.attn_norm, values=h.copy())
 
-            q = self._proj(lr.attn_q, h, OpType.ATTN_QKV_PROJ)
-            k = self._proj(lr.attn_k, h, OpType.ATTN_QKV_PROJ)
-            v = self._proj(lr.attn_v, h, OpType.ATTN_QKV_PROJ)
-            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_QKV_PROJ, token_idx),
-                            lr.attn_q, values=q.copy())
-
-            q = q.reshape(model.n_heads, model.head_dim)
-            k = k.reshape(model.n_kv_heads, model.head_dim)
-            # Q/K RMSNorm before RoPE: per head in Qwen3, over all heads in OLMoE.
-            if lr.attn_q_norm is not None:
-                q = ops.head_norm(q, self.read(lr.attn_q_norm), model.norm_eps)
-            if lr.attn_k_norm is not None:
-                k = ops.head_norm(k, self.read(lr.attn_k_norm), model.norm_eps)
-
-            # RoPE pairing layout: Llama interleaves adjacent pairs; the Qwen
-            # and Gemma families use the split-half (neox) layout.
-            cos, sin = self.rope(lr.index, position + 1)
-            q = ops.rope_apply(q, position, cos, sin, style=model.rope_style)
-            k = ops.rope_apply(k, position, cos, sin, style=model.rope_style)
-            v = v.reshape(model.n_kv_heads, model.head_dim)
-
-            k_cache, v_cache = self._kv[lr.index]
-            k_cache[:, self._kv_len] = k
-            v_cache[:, self._kv_len] = v
-
-            n_pos = self._kv_len + 1
-            k_rep = ops.repeat_kv(k_cache[:, :n_pos], model.n_kv_repeat)
-            scores = ops.soft_cap(ops.attention_scores(q, k_rep, model.attn_scale),
-                                  model.attn_cap)
-            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
-                            lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
-
-            probs = self._attend(lr.index, scores)
-            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SOFTMAX, token_idx),
-                            lr.attn_q, attention_weights=probs.copy())
-
-            values = ops.repeat_kv(v_cache[:, :n_pos], model.n_kv_repeat)
-            attn = np.einsum("hp,hpd->hd", probs, values)
-            attn = self.write(f"act.blk.{lr.index}.head", attn, layer=lr.index)
-            yield StepEvent(ExecPoint(lr.index, OpType.ATTN_VALUE_AGG, token_idx),
-                            lr.attn_v, values=attn.copy())
-
+            attn = yield from (self._linear_heads if lr.is_linear else self._heads)(
+                lr, h, position, token_idx)
             attn_out = self._proj(lr.attn_o, attn.reshape(-1), OpType.ATTN_OUT_PROJ)
             yield StepEvent(ExecPoint(lr.index, OpType.ATTN_OUT_PROJ, token_idx),
                             lr.attn_o, values=attn_out.copy())
@@ -597,6 +558,84 @@ class ExecutionStepper:
         self._proj_ctx[OpType.LOGITS] = (model.output or model.token_embd, h, logits.shape[0])
         yield StepEvent(ExecPoint(model.n_layers, OpType.LOGITS, token_idx),
                         model.output or model.token_embd, values=logits.copy())
+
+    def _heads(self, lr: LayerRoles, h: Float32Array, position: int,
+               token_idx: int) -> Iterator[StepEvent]:
+        """Ordinary attention; returns what each head passes on."""
+        model = self.model
+        q = self._proj(lr.attn_q, h, OpType.ATTN_QKV_PROJ)
+        k = self._proj(lr.attn_k, h, OpType.ATTN_QKV_PROJ)
+        v = self._proj(lr.attn_v, h, OpType.ATTN_QKV_PROJ)
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_QKV_PROJ, token_idx),
+                        lr.attn_q, values=q.copy())
+
+        gate = None
+        if lr.gated:            # half of what is projected gates the head's output
+            q, gate = q.reshape(lr.heads, 2, lr.head_dim).transpose(1, 0, 2)
+        q = q.reshape(lr.heads, lr.head_dim)
+        k = k.reshape(lr.kv_heads, lr.head_dim)
+        # Q/K RMSNorm before RoPE: per head in Qwen3, over all heads in OLMoE.
+        if lr.attn_q_norm is not None:
+            q = ops.head_norm(q, self.read(lr.attn_q_norm), model.norm_eps)
+        if lr.attn_k_norm is not None:
+            k = ops.head_norm(k, self.read(lr.attn_k_norm), model.norm_eps)
+
+        # RoPE pairing layout: Llama interleaves adjacent pairs; the Qwen
+        # and Gemma families use the split-half (neox) layout.
+        cos, sin = self.rope(lr.index, position + 1)
+        q = ops.rope_apply(q, position, cos, sin, style=model.rope_style)
+        k = ops.rope_apply(k, position, cos, sin, style=model.rope_style)
+        v = v.reshape(lr.kv_heads, lr.head_dim)
+
+        k_cache, v_cache = self._kv[lr.index]
+        k_cache[:, self._kv_len] = k
+        v_cache[:, self._kv_len] = v
+
+        n_pos = self._kv_len + 1
+        k_rep = ops.repeat_kv(k_cache[:, :n_pos], model.n_kv_repeat)
+        scores = ops.soft_cap(ops.attention_scores(q, k_rep, model.attn_scale),
+                              model.attn_cap)
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
+                        lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
+
+        probs = self._attend(lr.index, scores)
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SOFTMAX, token_idx),
+                        lr.attn_q, attention_weights=probs.copy())
+
+        values = ops.repeat_kv(v_cache[:, :n_pos], model.n_kv_repeat)
+        attn = np.einsum("hp,hpd->hd", probs, values)
+        if gate is not None:
+            attn = attn * ops.sigmoid(gate)
+        attn = self.write(f"act.blk.{lr.index}.head", attn, layer=lr.index)
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_VALUE_AGG, token_idx),
+                        lr.attn_v, values=attn.copy())
+        return attn
+
+    def _linear_heads(self, lr: LayerRoles, h: Float32Array, position: int,
+                      token_idx: int) -> Iterator[StepEvent]:
+        """Linear attention (:mod:`.linear`), as the weights that it amounts to."""
+        model, seen = self.model, self._kv_len
+        caches = self._kv[lr.index]
+        # stepping into the projection shows the matrix of queries, keys and values
+        parts = linear.split(
+            self.read, lambda name, x: self._proj(name, x[0], OpType.ATTN_QKV_PROJ)[None],
+            lr, model.norm_eps, h[None], caches[2][:, max(0, seen - 8):seen])
+        self._proj_ctx[OpType.ATTN_QKV_PROJ] = (lr.attn_qkv, h, parts.raw.shape[-1])
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_QKV_PROJ, token_idx),
+                        lr.attn_qkv, values=parts.raw[0, 0].copy())
+        for cache, new in zip(caches, parts.cache):
+            cache[:, seen] = new[:, 0]
+        weights = linear.weights(parts.q, caches[0][:, :seen + 1])[:, 0]
+        if self.patch_table is not None:
+            weights[np.isneginf(self.patch_table.mask_attention(lr.index, weights))] = 0.0
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_LINEAR, token_idx),
+                        lr.attn_qkv, attention_weights=weights.copy())
+        mixed = np.einsum("hp,hpd->hd", weights, caches[1][:, :seen + 1])
+        attn = linear.finish(self.read, lr, model.norm_eps, mixed, parts.gate[0])
+        attn = self.write(f"act.blk.{lr.index}.head", attn, layer=lr.index)
+        yield StepEvent(ExecPoint(lr.index, OpType.ATTN_VALUE_AGG, token_idx),
+                        lr.attn_qkv, values=attn.copy())
+        return attn
 
     def _forward_ffn(self, lr: LayerRoles, h: Float32Array, token_idx: int) -> Iterator[StepEvent]:
         model = self.model

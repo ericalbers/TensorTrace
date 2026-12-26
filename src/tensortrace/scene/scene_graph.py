@@ -37,7 +37,8 @@ from typing import TYPE_CHECKING, Callable
 import numpy as np
 from numpy.typing import NDArray
 
-from tensortrace.exec.events import OpType, StepEvent
+from tensortrace.exec.events import ATTENDED, OpType, StepEvent
+from tensortrace.exec.ops import attention_shares
 from tensortrace.exec.flow import FlowEdges
 from tensortrace.exec.model import ModelDesc
 from tensortrace.exec.trace import ATTENDS, READS, ObjectTrace
@@ -198,6 +199,18 @@ WORD_QUIET = 0.3
 _FLOW_ROWS = {"residual": RowKind.RESIDUAL, "head": RowKind.HEAD, "ffn": RowKind.FFN}
 
 
+def _linear_heads(roles, start: int, stop: int) -> tuple[int, int]:
+    """The heads that use these blocks of rows of a matrix with all queries,
+    then all keys, then all values."""
+    shared = roles.kv_heads
+    if start >= 2 * shared:
+        return start - 2 * shared, stop - 2 * shared
+    if stop <= shared or shared <= start < stop <= 2 * shared:
+        if shared == roles.heads:
+            return start % shared, (stop - 1) % shared + 1
+    return 0, roles.heads
+
+
 class SceneGraph:
     """NumPy-side state of the 3D scene; consumes StepEvents."""
 
@@ -286,8 +299,7 @@ class SceneGraph:
         ys = y + (((n - 1) // cols) / 2 - i // cols) * self.lane_gap
         return np.stack([xs, ys, np.full(n, z)], axis=1).astype(np.float32)
 
-    def _head_centers(self, z: float) -> Float32Array:
-        n = self.model.n_heads
+    def _head_centers(self, n: int, z: float) -> Float32Array:
         spacing = min(0.7, self.plane_width / max(1, n))
         xs = (np.arange(n) - (n - 1) / 2) * spacing
         return np.stack([xs, np.full(n, self.row_gap), np.full(n, z)],
@@ -314,9 +326,9 @@ class SceneGraph:
             self.rows[(RowKind.RESIDUAL, layer.index)] = residual
 
             head = SphereRow(
-                RowKind.HEAD, layer.index, layer.attn_q,
-                self._head_centers(z),
-                np.arange(self.model.n_heads, dtype=np.int64))
+                RowKind.HEAD, layer.index, layer.query,
+                self._head_centers(layer.heads, z),
+                np.arange(layer.heads, dtype=np.int64))
             head.radii[:] = 0.14
             self.rows[(RowKind.HEAD, layer.index)] = head
 
@@ -459,18 +471,21 @@ class SceneGraph:
             # a weight matrix's rows are what it computes
             roles = self.model.layers[row.layer]
             computed = {RowKind.RESIDUAL: (roles.attn_o, roles.ffn_down),
-                        RowKind.HEAD: (roles.attn_q,),
+                        RowKind.HEAD: (roles.query,),
                         RowKind.FFN: (roles.ffn_gate, roles.ffn_up)}[row.kind]
             if record.tensor not in computed:
                 return None
             if row.kind == RowKind.HEAD:
-                per = max(1, self.model.head_dim)
+                per = max(1, roles.head_dim * (2 if roles.gated else 1))
         if isinstance(entry, slice):
             start = entry.start or 0
             stop = entry.stop if entry.stop is not None else row.n_source * per
         else:
             start, stop = entry, entry + 1
-        return start // per, -(-stop // per)
+        start, stop = start // per, -(-stop // per)
+        if row.kind == RowKind.HEAD and record.scope != EditScope.ACTIVATION and roles.is_linear:
+            return _linear_heads(roles, start, stop)
+        return start, stop
 
     def _tint_layer(self, record: EditRecord) -> None:
         import re
@@ -646,8 +661,8 @@ class SceneGraph:
                     top = int(np.argmax(np.abs(row.full[:row.n_source])))
                     value = float(row.full[top])
                     self._spikes.append((abs(value) / row.vmax, layer, top, value))
-        elif op == OpType.ATTN_SOFTMAX and ev.attention_weights is not None:
-            w = ev.attention_weights                    # (n_heads, n_pos)
+        elif op in ATTENDED and ev.attention_weights is not None:
+            w = attention_shares(ev.attention_weights)  # (n_heads, n_pos)
             n_pos = w.shape[1]
             if n_pos > 1:
                 reach = 1.0 - w[:, -1]                  # how much it reaches back
@@ -871,7 +886,7 @@ class SceneGraph:
         y0, y1 = self._token_y(arc.key_token), self._token_y(arc.query_token)
         t = np.linspace(0.0, 1.0, 25)
         bow = np.sin(np.pi * t)
-        across = (arc.head + 0.5) / max(1, self.model.n_heads)     # 0..1 over the heads
+        across = (arc.head + 0.5) / max(1, self.model.most_heads)  # 0..1 over the heads
         height = (0.2 + 0.4 * across) * abs(x1 - x0)
         lean = (across - 0.5) * 0.7 * self.layer_gap
         return np.stack([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + height * bow,

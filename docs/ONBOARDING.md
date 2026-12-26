@@ -109,6 +109,8 @@ inside the function, to avoid a circular import.
 | recordings and the `.ttrec` format | `exec/recording.py` |
 | why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
 | mixture-of-experts layers | `exec/experts.py` |
+| linear attention (Qwen3.5) | `exec/linear.py` |
+| which model designs can be run | `exec/support.py` |
 | fast runs of many prompts | `exec/batch.py` |
 | choosing the next token | `exec/sampling.py`, `ExecutionStepper.next_token`, `batch.sample` |
 | the search for the best settings | `analysis/search.py` (the strategy); `tools.search` and `ui/surgeon_search.py` measure |
@@ -149,6 +151,8 @@ flowchart TD
         qkv --> pos["Q/K norm (Qwen3), RoPE,<br/>append K and V to the cache<br/>(no event)"]
         pos --> scores["ATTN_SCORES"]
         scores --> soft["ATTN_SOFTMAX<br/>attention per head and token"]
+        qkv -. "Qwen3.5, most layers" .-> linear["ATTN_LINEAR<br/>weights per head and token"]
+        linear -.-> agg
         soft --> agg["ATTN_VALUE_AGG<br/>one vector per head"]
         agg --> out["ATTN_OUT_PROJ"]
         out -. "Gemma 2, 3: POST_NORM" .-> add1["RESIDUAL_ADD<br/>x + attention"]
@@ -168,6 +172,7 @@ flowchart TD
     logits --> next(["likeliest token, or drawn by a Sampler,<br/>when generating"])
 
     mask["act.blk.N.attention<br/>MASK"] -.-> soft
+    mask -.-> linear
     head["act.blk.N.head"] -.-> agg
     ffn["act.blk.N.ffn"] -.-> act
     res1["residual"] -.-> add1
@@ -177,7 +182,8 @@ flowchart TD
 Source: [02-forward-pass.mmd](diagrams/02-forward-pass.mmd)
 
 A dense layer gives 13 events. Add the embedding, the final norm and the logits, and
-Qwen3-0.6B, with 28 layers, gives 367 events per token. Gemma 2 and 3 layers give 15.
+Qwen3-0.6B, with 28 layers, gives 367 events per token. Gemma 2 and 3 layers give 15,
+and the linear attention layers of Qwen3.5 give 12.
 
 Things that surprise people:
 
@@ -196,6 +202,12 @@ Things that surprise people:
   what a layer writes is one matrix times that row. `exec/experts.py` joins that matrix from the
   experts' tensors: read `roles.down`, not `roles.ffn_down`, and use `experts.onto` for a product with
   all of it. `tests/test_moe_parity.py` checks each family, `tests/test_experts.py` the tools.
+- **Layers of one model can differ.** In Qwen3.5 most layers have linear attention, with other heads
+  than the ordinary ones. Use `roles.heads`, `roles.head_dim`, `roles.query_rows(head)` and
+  `roles.value_rows(head)`, never `model.n_heads`; `model.pad_heads` makes room for any layer in one array.
+  A linear layer's event is `ATTN_LINEAR` instead of scores and softmax (`events.ATTENDED` names
+  both kinds). Its weights are exact but can be negative and do not add up to 1;
+  `ops.attention_shares` turns them into shares for display. `tests/test_linear.py` checks all this.
 
 ## 5. How edits take effect
 
@@ -1070,6 +1082,7 @@ ruff check .
 ## 12. Known gaps
 
 - **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
+  Models with linear attention cannot be averaged or used with concepts.
   Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.

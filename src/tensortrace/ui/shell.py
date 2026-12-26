@@ -41,6 +41,7 @@ from tensortrace.exec import (
     model_info,
 )
 from tensortrace.exec.events import ExecPoint, OpType, StepEvent
+from tensortrace.exec.ops import attention_shares
 from tensortrace.edits import (
     Chain,
     ChainLink,
@@ -583,9 +584,11 @@ class TensorTraceShell(QObject):
         # start with the scene as large as the panels allow
         self._window.resizeDocks([controls_dock], [1], Qt.Orientation.Vertical)
         self._window.resizeDocks([inspector_dock], [430], Qt.Orientation.Horizontal)
+        linear = sum(roles.is_linear for roles in self.desc.layers)
         self._window.statusBar().showMessage(
             f"loaded {model_path} · {self.desc.n_layers} layers · "
-            f"{self.desc.n_heads} heads ({self.desc.n_kv_heads} kv)")
+            f"{self.desc.n_heads} heads ({self.desc.n_kv_heads} kv)"
+            + (f" · {linear} layers with linear attention" if linear else ""))
         self.step_count = 0
 
         # -- run state (UI thread only) -------------------------------------------
@@ -757,7 +760,7 @@ class TensorTraceShell(QObject):
         self.arcs_action.toggled.connect(self._toggle_arcs)
         bar.addWidget(QLabel(" Head: "))
         self.head_buttons = []
-        for head in range(self.desc.n_heads):
+        for head in range(self.desc.most_heads):
             button = QToolButton()
             button.setText(str(head))
             button.setCheckable(True)
@@ -1829,7 +1832,7 @@ class TensorTraceShell(QObject):
         self.inspector.show_arc(
             arc, self.graph.hit_of(RowKind.HEAD, arc.layer, arc.head),
             arc_sections(arc, self.shown.tokens if self.shown is not None else [],
-                         None if run is None else run.attention))
+                         None if run is None else attention_shares(run.attention)))
 
     def _on_run_started(self, run_id: int) -> None:
         if run_id != self._run_id:

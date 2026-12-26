@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from .events import ExecPoint, OpType, StepEvent
+from .events import ATTENDED, ExecPoint, OpType, StepEvent
 from .flow import FlowEdges
 from .trace import LayerPass, PassRecorder
 
@@ -33,7 +33,7 @@ VERSION = 1
 #: Predictions kept per token, with their text.
 TOP = 10
 #: What rebuilding a scene needs from tokens long past (tokens, arcs, fading).
-_LASTING = (OpType.EMBED_LOOKUP, OpType.ATTN_SOFTMAX, OpType.LOGITS)
+_LASTING = (OpType.EMBED_LOOKUP, *ATTENDED, OpType.LOGITS)
 
 
 def model_info(gguf: "GGUFFile", model: "ModelDesc") -> dict:

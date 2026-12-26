@@ -126,6 +126,9 @@ class ConceptSet:
         if model.is_moe or model.residual_scale != 1.0:
             raise ValueError("concepts are not supported yet for mixture-of-experts models or "
                              "models that scale what each layer adds, such as Granite")
+        if any(roles.is_linear or roles.gated for roles in model.layers):
+            raise ValueError("concepts are not supported yet for models with linear attention "
+                             "layers, such as Qwen3.5")
         if any(roles.ffn_post_norm for roles in model.layers):
             raise ValueError("concepts are not supported yet for models that norm each layer's "
                              "output, such as Gemma 2 and 3")

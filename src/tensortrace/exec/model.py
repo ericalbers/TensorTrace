@@ -65,6 +65,7 @@ class Role(Enum):
     FFN_UP_SHEXP = auto()
     FFN_DOWN_SHEXP = auto()
     SHEXP_GATE = auto()       # decides how much of it is added
+    ATTN_LINEAR = auto()      # a part of linear attention (Qwen3.5)
     HYBRID = auto()           # recognized-but-deferred (e.g. DeltaNet)
     UNRECOGNIZED = auto()
 
@@ -101,6 +102,20 @@ class LayerRoles:
     ffn_up_shexp: str | None = None
     ffn_down_shexp: str | None = None
     shared_gate: str | None = None
+    # Linear attention (:mod:`.linear`): queries, keys and values in one matrix.
+    attn_qkv: str | None = None
+    attn_gate: str | None = None
+    ssm_conv: str | None = None
+    ssm_alpha: str | None = None
+    ssm_beta: str | None = None
+    ssm_dt: str | None = None
+    ssm_a: str | None = None
+    ssm_norm: str | None = None
+    #: The layer's own attention heads; layers of one model can differ.
+    heads: int = 0
+    kv_heads: int = 0
+    head_dim: int = 0
+    gated: bool = False             # each head's queries are followed by its output gate
     #: Where each expert's neurons are in the layer's row (:mod:`.experts`).
     blocks: list[Block] = field(default_factory=list)
     hybrid: list[str] = field(default_factory=list)
@@ -121,6 +136,34 @@ class LayerRoles:
         return f"blk.{self.index}.ffn_down.experts" if self.blocks else self.ffn_down
 
     @property
+    def is_linear(self) -> bool:
+        return self.attn_qkv is not None
+
+    @property
+    def query(self) -> str | None:
+        """The matrix that makes the queries, first heads first."""
+        return self.attn_qkv or self.attn_q
+
+    @property
+    def value(self) -> str | None:
+        """The matrix that makes the values."""
+        return self.attn_qkv or self.attn_v
+
+    def query_rows(self, head: int) -> slice:
+        """The rows of ``query`` that make one head's query."""
+        size = self.head_dim
+        start = (head % max(1, self.kv_heads) if self.is_linear
+                 else 2 * head if self.gated else head) * size
+        return slice(start, start + size)
+
+    def value_rows(self, head: int) -> slice:
+        """The rows of ``value`` that make the values one head passes on."""
+        size = self.head_dim
+        start = (2 * self.kv_heads + head if self.is_linear
+                 else head // max(1, self.heads // max(1, self.kv_heads))) * size
+        return slice(start, start + size)
+
+    @property
     def width(self) -> int:
         """The neurons of an expert layer; 0 for others."""
         return sum(block.width for block in self.blocks)
@@ -139,7 +182,10 @@ class LayerRoles:
 
     @property
     def is_complete_dense(self) -> bool:
-        needed = (self.attn_norm, self.attn_q, self.attn_k, self.attn_v, self.attn_o,
+        attention = ((self.attn_qkv, self.attn_gate, self.ssm_conv, self.ssm_alpha,
+                      self.ssm_beta, self.ssm_dt, self.ssm_a, self.ssm_norm)
+                     if self.is_linear else (self.attn_q, self.attn_k, self.attn_v))
+        needed = (self.attn_norm, *attention, self.attn_o,
                   self.ffn_norm, self.ffn_up, self.ffn_down)
         return all(n is not None for n in needed)
 
@@ -229,6 +275,38 @@ def _lookup(gguf: "GGUFFile", key: str, arch: str, default=None):
     return default
 
 
+_LINEAR = {"attn_qkv": "attn_qkv.weight", "attn_gate": "attn_gate.weight",
+           "ssm_conv": "ssm_conv1d.weight", "ssm_alpha": "ssm_alpha.weight",
+           "ssm_beta": "ssm_beta.weight", "ssm_dt": "ssm_dt.bias", "ssm_a": "ssm_a",
+           "ssm_norm": "ssm_norm.weight", "attn_o": "ssm_out.weight"}
+
+
+def _qwen35(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
+            unrecognized: list[str], head_dim: int) -> dict:
+    """Qwen3.5: most layers have linear attention (:mod:`.linear`), the others a gate."""
+    for lr in layers:
+        # here this name means the norm before the feed-forward part
+        lr.ffn_norm, lr.attn_post_norm = lr.attn_post_norm, None
+        if lr.ffn_norm:
+            roles[lr.ffn_norm] = (Role.FFN_NORM, lr.index)
+        for part, tail in _LINEAR.items():
+            name = f"blk.{lr.index}.{tail}"
+            if name in gguf.tensor_infos:
+                setattr(lr, part, name)
+                roles[name] = (Role.ATTN_O if part == "attn_o" else Role.ATTN_LINEAR, lr.index)
+                if name in unrecognized:
+                    unrecognized.remove(name)
+        if lr.is_linear:
+            lr.heads = int(gguf.get(f"{arch}.ssm.time_step_rank", 0) or 0)
+            lr.head_dim = int(gguf.get(f"{arch}.ssm.state_size", 0) or 0)
+            # every head has its own values; queries and keys may be fewer and serve in turn
+            both = gguf.tensor_infos[lr.attn_qkv].shape[0] - lr.heads * lr.head_dim
+            lr.kv_heads = both // max(1, 2 * lr.head_dim)
+        else:
+            lr.gated = True
+    return {"rope_dim": int(gguf.get(f"{arch}.rope.dimension_count", 0) or head_dim)}
+
+
 #: The Gemma generations whose layers this program knows.
 GEMMAS = ("gemma", "gemma2", "gemma3")
 
@@ -285,6 +363,7 @@ class ModelDesc:
     rope_style: str = "interleaved"     # or "neox"
     rope_stretch: float = 1.0           # positions are divided by this
     rope_freqs: str | None = None       # tensor of frequency divisors
+    rope_dim: int = 0                   # how much of a head is rotated; 0: all of it
     embed_scale: float = 1.0
     residual_scale: float = 1.0         # of what attention and the FFN add (Granite)
     logit_scale: float = 1.0            # of the next-token scores (Granite)
@@ -307,6 +386,29 @@ class ModelDesc:
     def __post_init__(self) -> None:
         if not self.attn_scale and self.head_dim > 0:
             self.attn_scale = 1.0 / self.head_dim ** 0.5
+        self.rope_dim = self.rope_dim or self.head_dim
+        for lr in self.layers:
+            if not lr.heads:
+                lr.heads, lr.kv_heads = self.n_heads, self.n_kv_heads
+                lr.head_dim = self.head_dim
+
+    @property
+    def most_heads(self) -> int:
+        """The heads of the layer that has the most."""
+        return max((lr.heads for lr in self.layers), default=self.n_heads)
+
+    @property
+    def largest_head(self) -> int:
+        return max((lr.head_dim for lr in self.layers), default=self.head_dim)
+
+    def pad_heads(self, values: np.ndarray) -> np.ndarray:
+        """Head outputs ``(..., heads, head_dim)`` in an array that fits any layer."""
+        heads, size = values.shape[-2:]
+        if (heads, size) == (self.most_heads, self.largest_head):
+            return values
+        out = np.zeros((*values.shape[:-2], self.most_heads, self.largest_head), values.dtype)
+        out[..., :heads, :size] = values
+        return out
 
     def is_windowed(self, layer: int) -> bool:
         return self.window > 0 and layer < len(self.windowed) and self.windowed[layer]
@@ -373,6 +475,8 @@ class ModelDesc:
                 lr.ffn_gate = None
 
         n_layers = int(_lookup(gguf, "block_count", arch, 0) or 0)
+        # Layers that only guess ahead, for speed; they are not part of the answer.
+        n_layers -= int(_lookup(gguf, "nextn_predict_layers", arch, 0) or 0)
         max_layer = max(per_layer, default=-1)
         if n_layers == 0 and max_layer >= 0:
             n_layers = max_layer + 1
@@ -438,7 +542,9 @@ class ModelDesc:
                             or _lookup(gguf, "rope.scale_linear", arch, 0) or 1.0)
         special = (_gemma(gguf, arch, n_layers, hidden_dim, n_heads, rope_theta, stretch)
                    if arch.startswith("gemma") else _granite(gguf, arch)
-                   if arch.startswith("granite") else {})
+                   if arch.startswith("granite")
+                   else _qwen35(gguf, arch, layers, roles, unrecognized, head_dim)
+                   if arch == "qwen35" else {})
 
         return cls(
             architecture=arch,
@@ -485,10 +591,13 @@ class ModelDesc:
         return candidate if candidate != weight_name else None
 
     def describe(self) -> str:
+        linear = [lr for lr in self.layers if lr.is_linear]
         lines = [
             f"architecture:   {self.architecture}",
             f"layers:         {self.n_layers}",
             f"heads:          {self.n_heads} (kv: {self.n_kv_heads}, head_dim: {self.head_dim})",
+            *([f"linear layers:  {len(linear)} of {self.n_layers} "
+               f"(heads: {linear[0].heads}, head_dim: {linear[0].head_dim})"] if linear else []),
             f"hidden:         {self.hidden_dim}",
             f"ffn:            {self.intermediate_dim}"
             + (" (gated)" if self.ffn_gated else " (non-gated)")

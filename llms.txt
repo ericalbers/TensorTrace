@@ -23,7 +23,7 @@ Do not use it for fast text generation (use llama.cpp), for training, or for saf
 Facts:
 
 - Install, in a clone of the repository: `pip install -e ".[viz,tokenizer]"`. Without the 3D window: `pip install -e ".[tokenizer]"`. Python 3.12 or later. It is developed and tested on Linux.
-- Runs: Llama-family, Qwen2, Qwen3, Gemma 1 to 3 (text only) and Granite 3 GGUF models, and the mixture-of-experts models Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE. Merging, concepts and circuits do not support mixture-of-experts. Reads the usual quantizations, from IQ1 and Q2_K to Q8_0, F16 and BF16.
+- Runs: Llama-family, Qwen2, Qwen3, Qwen3.5 (tested on 0.8B), Gemma 1 to 3 (text only) and Granite 3 GGUF models, and the mixture-of-experts models Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE. Merging, concepts and circuits do not support mixture-of-experts; averaging, concepts and circuits do not support Qwen3.5. Reads the usual quantizations, from IQ1 and Q2_K to Q8_0, F16 and BF16.
 - Author: Eric Albers ([website](https://www.ericalbers.com), [LinkedIn](https://www.linkedin.com/in/ericalbers314)).
 - License: [MIT](LICENSE). Models have their own licenses.
 - Memory: a 0.6B model needs about 4 GB. Run one or two models at a time.

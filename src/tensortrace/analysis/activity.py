@@ -100,13 +100,13 @@ class WordActivity:
 def _run(runner: BatchRunner, words: list[str]):
     model, layers = runner.model, runner.model.n_layers
     neurons = np.empty((len(words), layers, model.intermediate_dim), dtype=np.float32)
-    heads = np.empty((len(words), layers, model.n_heads, model.head_dim), dtype=np.float32)
+    heads = np.empty((len(words), layers, model.most_heads, model.largest_head), dtype=np.float32)
     streams = np.empty((len(words), layers, model.hidden_dim), dtype=np.float32)
 
     def keep(layer, n, h, s):
         attention, feed_forward = runner.gains
         neurons[:, layer], streams[:, layer] = n * feed_forward, s
-        heads[:, layer] = h * np.asarray(attention).reshape(-1, 1, 1)
+        heads[:, layer] = model.pad_heads(h * np.asarray(attention).reshape(-1, 1, 1))
     encode = runner.stepper.tokenizer.encode
     runner.begin([encode(f"{SENTENCE} {w}") for w in words], keep, scores=False)
     return neurons, heads, streams
@@ -141,7 +141,7 @@ def word_activity(gguf: "GGUFFile", tokenizer, word: str,
         read = runner.stepper.read
         by_neuron[layer] = excess[layer] * (
             onto(read, roles, as_added(read, roles.ffn_post_norm, vectors[layer]), excess[layer]))
-        by_head[layer] = (heads[layer] * (as_added(read, roles.attn_post_norm, vectors[layer])
-                                           @ read(roles.attn_o))
-                          .reshape(heads[layer].shape)).sum(axis=1)
+        reads = as_added(read, roles.attn_post_norm, vectors[layer]) @ read(roles.attn_o)
+        by_head[layer] = (heads[layer] * runner.model.pad_heads(
+            reads.reshape(roles.heads, roles.head_dim))).sum(axis=1)
     return WordActivity(word, vectors, by_neuron / length, by_head / length, excess, usual)

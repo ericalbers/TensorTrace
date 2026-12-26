@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import ops
-from .events import OpType, StepEvent
+from .events import ATTENDED, OpType, StepEvent
 from .flow import _top
 
 if TYPE_CHECKING:
@@ -112,7 +112,7 @@ class PassRecorder:
             return
         if op == OpType.LAYERNORM:
             run.ffn_in = ev.values
-        elif op == OpType.ATTN_SOFTMAX:
+        elif op in ATTENDED:
             run.attention = ev.attention_weights
         elif op == OpType.ATTN_VALUE_AGG:
             run.mixed = ev.values
@@ -229,15 +229,15 @@ class _Trace:
 
     def _query_strength(self, layer: int, channel: int) -> np.ndarray:
         """How strongly each head's query weights read one channel."""
-        column = self._column(self.model.layers[layer].attn_q, channel)
-        return np.linalg.norm(
-            column.reshape(self.model.n_heads, self.model.head_dim), axis=1)
+        roles = self.model.layers[layer]
+        column = self._column(roles.query, channel)
+        return np.array([np.linalg.norm(column[roles.query_rows(head)])
+                         for head in range(roles.heads)])
 
     def _head(self) -> None:
         run, layer, head = self.run, self.layer, self.index
-        size = self.model.head_dim
-        rows = self.stepper.read(self.roles.attn_q,
-                                 (slice(head * size, (head + 1) * size),))
+        size = self.roles.head_dim
+        rows = self.stepper.read(self.roles.query, (self.roles.query_rows(head),))
         strength = np.linalg.norm(rows, axis=0)
         if run is not None:
             strength = strength * np.abs(run.attn_in)
@@ -247,8 +247,9 @@ class _Trace:
             self.inputs.append(Link(source, layer - 1, int(channel),
                                     float(strength[channel]), how))
         if run is not None and run.attention is not None:
-            for token in _top(run.attention[head], self.k):
-                share = float(run.attention[head, token])
+            shares = ops.attention_shares(run.attention[head])
+            for token in _top(shares, self.k):
+                share = float(shares[token])
                 if share >= 0.01:
                     self.inputs.append(Link("token", layer, int(token), share, ATTENDS))
 
@@ -265,7 +266,7 @@ class _Trace:
     def _residual(self) -> None:
         run, layer, channel = self.run, self.layer, self.index
         by_head = self._row(self.roles.attn_o, channel).reshape(
-            self.model.n_heads, self.model.head_dim)
+            self.roles.heads, self.roles.head_dim)
         by_head = by_head * self._share("head", channel)
         if run is not None:
             below = "residual" if layer > 0 else "embedding"

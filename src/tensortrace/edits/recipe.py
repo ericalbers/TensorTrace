@@ -76,7 +76,7 @@ def parse_part(name: str, model: "ModelDesc") -> tuple[str, int, int]:
                             if model.is_moe else ""))
     layer, index = int(found[1]), int(found[3])
     check_layers([layer], model)
-    kind, count = {"H": ("head", model.n_heads), "N": ("ffn", model.intermediate_dim),
+    kind, count = {"H": ("head", model.layers[layer].heads), "N": ("ffn", model.intermediate_dim),
                    "E": ("expert", len(model.layers[layer].blocks))}[found[2].upper()]
     if kind == "expert" and not count:
         raise ValueError(f"{name}: this model has no experts")

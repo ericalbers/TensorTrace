@@ -130,7 +130,7 @@ PyTorch and safetensors files have to be converted to GGUF first, with llama.cpp
 `convert_hf_to_gguf.py`; for most models somebody has already published a GGUF version. Files split
 into parts (`...-00001-of-00002.gguf`) have to be joined with `llama-gguf-split --merge`.
 
-Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3, Gemma 1, 2 or 3 or Granite 3 model works,
+Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3, Qwen3.5, Gemma 1, 2 or 3 or Granite 3 model works,
 and so do the mixture-of-experts models named below. Use
 quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 
@@ -144,6 +144,20 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
   anything earlier is 0 there.
 - Gemma 2 limits its next-token scores softly to 30. The scores in an explanation are from before
   that limit.
+
+**Qwen3.5** (tested with the 0.8B model) has two kinds of layers:
+
+- Every fourth layer has ordinary attention. The others have **linear attention**: each head keeps a
+  running memory instead of looking back. What it takes from the memory is still a sum over earlier
+  tokens, so TensorTrace works out those weights, exactly, and shows them as attention.
+- These weights can be negative and do not add up to 1. The arcs, the Attention tab and the Inspector
+  show each token's share of their total size instead.
+- A token's value in such a layer also holds a little of the three tokens before it. The
+  prediction chain takes that apart, so the token it names is the one the head really drew on.
+- The two kinds have different heads: 16 and 8 in the 0.8B model. `L0.H12` exists, `L3.H12` does not.
+- Stepping shows one operation, `ATTN_LINEAR`, in place of `ATTN_SCORES` and `ATTN_SOFTMAX`.
+- Averaging two models, concepts and circuits do not support Qwen3.5 yet. Pictures are not read, and its
+  mixture-of-experts versions are refused.
 
 **Mixture-of-experts models** split each layer's neurons among experts, and a router picks a few
 experts for every token. Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE run; others, such as
@@ -1174,7 +1188,7 @@ Good to know:
 - Some files spread their scales differently without changing the model, as AWQ exports do (the
   official Qwen2.5 files, for example). B is brought to A's scales first. Without that, the average
   of Qwen2.5-0.5B and its instruct version costs 7.8 bits per word of English instead of 6.5.
-- Mixture-of-experts models are not supported yet.
+- Mixture-of-experts models and Qwen3.5 are not supported yet.
 - Only one model at a time is decoded for scoring. The merge in the example took 5.4 GB, and up to
   3.7 GB more for the open files, which the system can take back when memory is short.
 
@@ -1372,7 +1386,7 @@ concept matters, and an unnamed one can: test it.
   worse: look at how much is explained. Compression costs little: Q4_K_M was at most 3 points behind Q8_0.
 - **A test is not saved.** To make a change permanent, turn it into an edit of the weights
   ([section 5.24](#524-editing-by-concept)).
-- Supported are plain per-layer sets in the format of circuit-tracer. Gemma 2 and 3, Granite,
+- Supported are plain per-layer sets in the format of circuit-tracer. Qwen3.5, Gemma 2 and 3, Granite,
   mixture-of-experts models, and cross-layer sets are not supported.
 
 From Python: `analysis.concepts.ConceptSet`, `read_concepts` and `try_turns`.
@@ -1511,7 +1525,7 @@ branch_id)` — the tool's equivalent of a program counter.
 - `layer = -1` is the embedding lookup; `layer = n_layers` is the output norm/logits.
 - `values` is the float32 tensor slice produced or consumed by the operation.
 - `attention_weights` carries the (heads, positions) attention matrix for
-  score/softmax events.
+  score/softmax events, and the weights of an `ATTN_LINEAR` event (Qwen3.5).
 - MoE models add a `ROUTER` event with `router_logits` and `selected_experts`.
   Their feed-forward events hold the neurons of all experts, zero for those that were not picked.
 

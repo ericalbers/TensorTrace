@@ -67,6 +67,7 @@ tensortrace/
 │   ├── branch.py           # checkpoint + edits + rules, replayable
 │   ├── weights.py          # keeps decoded weights between tokens
 │   ├── experts.py          # mixture-of-experts layers as one wide layer
+│   ├── linear.py           # linear attention, as weights on earlier tokens
 │   ├── support.py          # what a file is, and which designs can be run
 │   ├── batch.py            # BatchRunner: many prompts at once
 │   ├── sampling.py         # Sampler: draws the next token

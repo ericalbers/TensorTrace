@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from . import experts, ops
+from . import experts, linear, ops
 from .stepper import ExecutionStepper
 from .weights import free_memory
 
@@ -114,7 +114,7 @@ class BatchRunner:
         self.mlp: Callable[[int, np.ndarray, np.ndarray], np.ndarray] | None = None
         self.lengths: list[int] = []
         self.gains: tuple = (np.float32(1.0), np.float32(1.0))
-        self._cache: list[dict[int, tuple[np.ndarray, np.ndarray]]] = []
+        self._cache: list[dict[int, tuple[np.ndarray, ...]]] = []
 
     def begin(self, prompts: list[list[int]], on_layer=None,
               scores: bool = True, on_pass=None) -> np.ndarray | None:
@@ -135,8 +135,8 @@ class BatchRunner:
     def trim(self, which: int, length: int) -> None:
         """Forget what a prompt holds after its first ``length`` tokens."""
         self.lengths[which] = length
-        self._cache[which] = {layer: (k[:, :length], v[:, :length])
-                              for layer, (k, v) in self._cache[which].items()}
+        self._cache[which] = {layer: tuple(a[:, :length] for a in arrays)
+                              for layer, arrays in self._cache[which].items()}
 
     def embed(self, ids) -> np.ndarray:
         """The embedding of every token, one per row."""
@@ -170,45 +170,13 @@ class BatchRunner:
         positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + count)
                                     for p, count in zip(which, counts)])
         activate = ops.ACTIVATIONS[model.activation]
-        style, head_dim = model.rope_style, model.head_dim
 
         for roles in model.layers[first:end]:
             if self.stop():
                 raise Stopped
             h = ops.rms_norm(x, read(roles.attn_norm), model.norm_eps, axis=-1)
-            q = project(roles.attn_q, h).reshape(-1, model.n_heads, head_dim)
-            k = project(roles.attn_k, h).reshape(-1, model.n_kv_heads, head_dim)
-            v = project(roles.attn_v, h).reshape(-1, model.n_kv_heads, head_dim)
-            if roles.attn_q_norm is not None:
-                q = ops.head_norm(q, read(roles.attn_q_norm), model.norm_eps)
-            if roles.attn_k_norm is not None:
-                k = ops.head_norm(k, read(roles.attn_k_norm), model.norm_eps)
-            q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
-            cos, sin = self.stepper.rope(roles.index, int(positions.max()) + 1)
-            q = ops.rope_apply(q, positions, cos, sin, style=style)
-            k = ops.rope_apply(k, positions, cos, sin, style=style)
-            mixed = np.empty((len(x), model.n_heads, head_dim), dtype=np.float32)
-            attention = []
-            for p, span in zip(which, spans):
-                keys, values = k[:, span], v[:, span]
-                if roles.index in self._cache[p]:
-                    old = self._cache[p][roles.index]
-                    keys = np.concatenate([old[0], keys], axis=1)
-                    values = np.concatenate([old[1], values], axis=1)
-                self._cache[p][roles.index] = (keys, values)
-                keys = ops.repeat_kv(keys, model.n_kv_repeat)
-                values = ops.repeat_kv(values, model.n_kv_repeat)
-                match = q[:, span] @ keys.transpose(0, 2, 1) * np.float32(model.attn_scale)
-                match = ops.soft_cap(match, model.attn_cap)
-                queries, seen = match.shape[1:]
-                future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
-                if model.is_windowed(roles.index):
-                    future |= np.tri(queries, seen, seen - queries - model.window, dtype=bool)
-                match[:, future] = -np.inf
-                weights = ops.softmax(match)
-                mixed[span] = (weights @ values).transpose(1, 0, 2)
-                if on_pass is not None:
-                    attention.append(weights)
+            mixed, attention = (self._linear_heads if roles.is_linear else self._heads)(
+                roles, h, which, spans, positions, on_pass is not None)
             if self.change is not None:
                 mixed = self.change("head", roles.index, mixed)
             out, attn_gain = self._normed(roles.attn_post_norm,
@@ -239,6 +207,74 @@ class BatchRunner:
             if on_pass is not None:
                 on_pass(roles.index, attention, x)
         return x
+
+    def _heads(self, roles, h: np.ndarray, which: list[int], spans: list[slice],
+               positions: np.ndarray, wanted: bool):
+        """What every head passes on for every row, and its attention if ``wanted``."""
+        read, model, project = self.stepper.read, self.model, self._project
+        gate = None
+        q = project(roles.attn_q, h)
+        if roles.gated:
+            q, gate = q.reshape(len(h), roles.heads, 2, -1).transpose(2, 0, 1, 3)
+        q = q.reshape(-1, roles.heads, roles.head_dim)
+        k = project(roles.attn_k, h).reshape(-1, roles.kv_heads, roles.head_dim)
+        v = project(roles.attn_v, h).reshape(-1, roles.kv_heads, roles.head_dim)
+        if roles.attn_q_norm is not None:
+            q = ops.head_norm(q, read(roles.attn_q_norm), model.norm_eps)
+        if roles.attn_k_norm is not None:
+            k = ops.head_norm(k, read(roles.attn_k_norm), model.norm_eps)
+        q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
+        cos, sin = self.stepper.rope(roles.index, int(positions.max()) + 1)
+        q = ops.rope_apply(q, positions, cos, sin, style=model.rope_style)
+        k = ops.rope_apply(k, positions, cos, sin, style=model.rope_style)
+        mixed = np.empty((len(h), roles.heads, roles.head_dim), dtype=np.float32)
+        attention = []
+        for p, span in zip(which, spans):
+            keys, values = k[:, span], v[:, span]
+            if roles.index in self._cache[p]:
+                old = self._cache[p][roles.index]
+                keys = np.concatenate([old[0], keys], axis=1)
+                values = np.concatenate([old[1], values], axis=1)
+            self._cache[p][roles.index] = (keys, values)
+            keys = ops.repeat_kv(keys, model.n_kv_repeat)
+            values = ops.repeat_kv(values, model.n_kv_repeat)
+            match = q[:, span] @ keys.transpose(0, 2, 1) * np.float32(model.attn_scale)
+            match = ops.soft_cap(match, model.attn_cap)
+            queries, seen = match.shape[1:]
+            future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
+            if model.is_windowed(roles.index):
+                future |= np.tri(queries, seen, seen - queries - model.window, dtype=bool)
+            match[:, future] = -np.inf
+            weights = ops.softmax(match)
+            mixed[span] = (weights @ values).transpose(1, 0, 2)
+            if wanted:
+                attention.append(weights)
+        if gate is not None:
+            mixed *= ops.sigmoid(gate)
+        return mixed, attention
+
+    def _linear_heads(self, roles, h: np.ndarray, which: list[int], spans: list[slice],
+                      positions: np.ndarray, wanted: bool):
+        """:meth:`_heads` for a layer with linear attention (:mod:`.linear`)."""
+        read, eps = self.stepper.read, self.model.norm_eps
+        mixed = np.empty((len(h), roles.heads, roles.head_dim), dtype=np.float32)
+        attention = []
+        for p, span in zip(which, spans):
+            old = self._cache[p].get(roles.index)
+            parts = linear.split(read, self._project, roles, eps, h[span],
+                                 None if old is None else old[2])
+            cache = parts.cache if old is None else tuple(
+                np.concatenate(pair, axis=1) for pair in zip(old, parts.cache))
+            self._cache[p][roles.index] = cache
+            keys, values = cache[:2]
+            if wanted or parts.q.shape[1] == 1:
+                weights = linear.weights(parts.q, keys)
+                passed = weights @ values
+                attention.append(weights)
+            else:
+                passed = linear.outputs(parts.q, keys, values)
+            mixed[span] = linear.finish(read, roles, eps, passed.transpose(1, 0, 2), parts.gate)
+        return mixed, attention
 
     def _experts(self, roles, h: np.ndarray, last: np.ndarray | None):
         """An expert layer: the neurons of the rows ``last``, and what every row

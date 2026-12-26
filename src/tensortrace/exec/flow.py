@@ -143,8 +143,7 @@ class FlowTracer:
         if layer > 0 and self._normed is not None:
             src, dst, weight = [], [], []
             for head in _top(busy, self.inputs):
-                rows = self.stepper.read(
-                    roles.attn_q, (slice(int(head) * head_dim, (int(head) + 1) * head_dim),))
+                rows = self.stepper.read(roles.query, (roles.query_rows(int(head)),))
                 # a head reads each channel into head_dim outputs: use their norm
                 strength = np.linalg.norm(rows, axis=0) * np.abs(self._normed)
                 for channel in _top(strength, self.inputs):

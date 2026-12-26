@@ -588,7 +588,7 @@ def show_survey(found, model, group: str = "", layers: list[int] | None = None,
         if group in found.groups:
             tells = found.tells[:, :, found.groups.index(group)]
             order = sorted(((float(tells[layer, head]), layer, head) for layer in chosen
-                            for head in range(tells.shape[1])), reverse=True)
+                            for head in found.heads_of(layer)), reverse=True)
             out["heads"] = [{"part": part_name("head", layer, head), "apart": round(value, 3)}
                             for value, layer, head in order[:top] if value > found.tells_bar]
         return out
@@ -596,7 +596,7 @@ def show_survey(found, model, group: str = "", layers: list[int] | None = None,
     habits: dict[str, list] = {look: [] for look in LOOKS if look != "first"}
     resting = 0
     for layer in chosen:
-        for head in range(found.looks.shape[1]):
+        for head in found.heads_of(layer):
             look = found.main_look(layer, head)
             resting += look == "first"
             if look in habits:
@@ -630,7 +630,7 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
     from tensortrace.edits.recipe import parse_part, part_name
     from tensortrace.exec import Recording
     from tensortrace.exec.experts import find_block
-    from tensortrace.exec.ops import as_added
+    from tensortrace.exec.ops import as_added, attention_shares
 
     stepper = session.stepper(table, chat)
     model = stepper.model
@@ -677,12 +677,12 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
                                   if found.tells[layer, index, g] > found.tells_bar}
             if run is not None:
                 here = passes[-1][layer]
-                share = here.attention[index]
+                share = attention_shares(here.attention[index])
                 row["in_prompt"] = {
                     "at": len(texts) - 1, "attends_to": [
                         {"at": t, "text": texts[t], "share": round(float(share[t]), 3)}
                         for t in np.argsort(-share)[:5].tolist() if share[t] >= 0.01]}
-                size = model.head_dim
+                size = roles.head_dim
                 columns = stepper.read(roles.attn_o)[:, index * size:(index + 1) * size]
                 written = as_added(stepper.read, roles.attn_post_norm, columns @ here.mixed[index])
                 row["in_prompt"] |= _pushes(session, stepper, written, top)

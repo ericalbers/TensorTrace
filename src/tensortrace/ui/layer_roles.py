@@ -202,7 +202,7 @@ class LayerRoles:
     def _layer_text(self) -> str:
         found, layer = self.found, self.layer
         guess = found.chance
-        looks = [found.main_look(layer, h) for h in range(found.looks.shape[1])]
+        looks = [found.main_look(layer, h) for h in found.heads_of(layer)]
         habits = [f"{looks.count(key)} {LOOK_STYLE[key][1]}"
                   for key in LOOK_STYLE if key in looks]
         return (
@@ -290,7 +290,7 @@ class LayerRoles:
                 painter.fillRect(QRectF(x, middle, bar * share, thick), SHOWN)
             if layer < 0:
                 continue
-            for head in range(heads):
+            for head in found.heads_of(layer):
                 box = QRectF(left + head * cell + 1, y + 1, max(cell - 2, 1), max(pitch - 2, 1))
                 self._heads[layer, head] = box
                 if wanted:

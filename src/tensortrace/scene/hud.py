@@ -53,6 +53,7 @@ _OP_COLORS = {
     OpType.ATTN_QKV_PROJ: (0.50, 0.78, 0.95),
     OpType.ATTN_SCORES: (0.50, 0.78, 0.95),
     OpType.ATTN_SOFTMAX: (0.50, 0.78, 0.95),
+    OpType.ATTN_LINEAR: (0.50, 0.78, 0.95),
     OpType.ATTN_VALUE_AGG: (0.50, 0.78, 0.95),
     OpType.ATTN_OUT_PROJ: (0.50, 0.78, 0.95),
     OpType.FFN_GATE: (0.95, 0.78, 0.45),

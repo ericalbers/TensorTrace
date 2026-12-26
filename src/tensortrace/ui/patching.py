@@ -222,6 +222,8 @@ class PatchingTab:
         high, wide = box.height() / rows, box.width() / columns
         for row in range(rows):
             for column in range(columns):
+                if np.isnan(values[row, column]):        # this layer has fewer heads
+                    continue
                 painter.fillRect(QRectF(box.left() + column * wide + 0.5,
                                         box.bottom() - (row + 1) * high + 0.5,
                                         max(wide - 1, 1), max(high - 1, 1)),
@@ -237,7 +239,11 @@ class PatchingTab:
             if box.contains(at):
                 row = int((box.bottom() - at.y()) / box.height() * shape[0])
                 column = int((at.x() - box.left()) / box.width() * shape[1])
-                return kind, min(row, shape[0] - 1), min(column, shape[1] - 1)
+                row, column = min(row, shape[0] - 1), min(column, shape[1] - 1)
+                heads = self.found.heads
+                missing = (kind == "head" and column < heads.shape[1]
+                           and np.isnan(heads[row, column]))
+                return None if missing else (kind, row, column)
         return None
 
     def describe(self, at: QPointF) -> str:

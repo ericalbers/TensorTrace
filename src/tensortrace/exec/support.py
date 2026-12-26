@@ -22,6 +22,7 @@ FAMILIES = {
     "llama": "Llama / Mistral",
     "qwen2": "Qwen2",
     "qwen3": "Qwen3",
+    "qwen35": "Qwen3.5",
     "gemma": "Gemma",
     "gemma2": "Gemma 2",
     "gemma3": "Gemma 3",
@@ -59,6 +60,11 @@ def check(model: "ModelDesc", gguf: "GGUFFile") -> None:
         raise ValueError(problem)
     if model.is_moe:
         _check_experts(model, gguf)
+    if model.architecture == "qwen35":
+        lost = [lr.index for lr in model.layers if not lr.is_complete_dense]
+        if lost:
+            raise ValueError(f"cannot execute qwen35: layer {lost[0]} lacks tensors, or packs them "
+                             "in a way that is not supported yet")
     if model.head_dim <= 0:
         raise ValueError(f"cannot execute {model.architecture}: the file does not say how large "
                          "an attention head is")

@@ -152,7 +152,7 @@ update = shell.renderer.update
 shell.renderer.update = lambda: (draws.append(shell.step_count), update())
 
 def wait(done, what):
-    end = time.monotonic() + 10
+    end = time.monotonic() + 40      # tiny steps take turns with the window: often 7 s
     while not done():
         assert time.monotonic() < end, what
         QTest.qWait(5)
@@ -399,7 +399,7 @@ app = QApplication([])
 shell = TensorTraceShell(sys.argv[1], prompt="a", tokenizer_choice="char")
 shell.show()
 def wait(done, what):
-    end = time.monotonic() + 10
+    end = time.monotonic() + 40      # tiny steps take turns with the window: often 7 s
     while not done():
         assert time.monotonic() < end, what
         QTest.qWait(5)

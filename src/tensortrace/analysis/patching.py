@@ -150,7 +150,7 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
             runner.reset(len(numbers))
             runner.lengths = [same] * len(numbers)
             if same:
-                runner._cache = [{n: (k[:, :same], v[:, :same]) for n, (k, v) in b.cache.items()
+                runner._cache = [{n: tuple(a[:, :same] for a in arrays) for n, arrays in b.cache.items()
                                   if n >= first} for _ in numbers]
             runner.change = prepare(x, numbers)
             x = runner.through(x.reshape(-1, x.shape[-1]), list(range(len(numbers))),
@@ -170,7 +170,7 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
         stream[depth] = effects(rerun(depth, len(pairs), one_token))
 
     # every head, and all neurons of a layer together, at all these tokens
-    heads = np.zeros((model.n_layers, model.n_heads))
+    heads = np.full((model.n_layers, model.most_heads), np.nan)     # where there is none
     mlps = np.zeros(model.n_layers)
     finals: dict[tuple[str, int, int], np.ndarray] = {}
 
@@ -190,11 +190,12 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
         return prepare
     for layer in range(model.n_layers):
         progress(f"heads of layer {layer}")
-        ends_here = rerun(layer, model.n_heads + 1, swap(
-            layer, lambda n: ("head", n) if n < model.n_heads else ("ffn", slice(None))))
+        many = model.layers[layer].heads
+        ends_here = rerun(layer, many + 1, swap(
+            layer, lambda n, many=many: ("head", n) if n < many else ("ffn", slice(None))))
         found = effects(ends_here)
-        heads[layer], mlps[layer] = found[:-1], found[-1]
-        finals |= {("head", layer, h): ends_here[h] for h in range(model.n_heads)}
+        heads[layer, :many], mlps[layer] = found[:-1], found[-1]
+        finals |= {("head", layer, h): ends_here[h] for h in range(many)}
 
     # single neurons, where a layer's neurons matter most
     found_neurons = {}
@@ -212,7 +213,7 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
             finals["ffn", layer, index] = final
 
     every = {("head", n, h): float(heads[n, h]) for n in range(model.n_layers)
-             for h in range(model.n_heads)} | found_neurons
+             for h in range(model.layers[n].heads)} | found_neurons
     best = sorted(every, key=lambda key: -abs(every[key]))[:count]
     chances = _chances(runner.next_scores(np.stack([finals[key] for key in best])), wanted)
     decode = tokenizer.decode

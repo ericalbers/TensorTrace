@@ -31,7 +31,12 @@ class OpType(Enum):
     LAYERNORM = auto()
     ROUTER = auto()
     LOGITS = auto()
+    ATTN_LINEAR = auto()      # the weights that linear attention amounts to (Qwen3.5)
     POST_NORM = auto()        # what attention or the FFN adds, normalized first (Gemma 2, 3)
+
+
+#: The events whose ``attention_weights`` are what each head takes of each token.
+ATTENDED = (OpType.ATTN_SOFTMAX, OpType.ATTN_LINEAR)
 
 
 @dataclass(frozen=True)

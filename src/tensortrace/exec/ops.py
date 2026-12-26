@@ -36,6 +36,10 @@ def rms_norm(x: Float32Array, weight: Float32Array, eps: float,
     return (x / np.sqrt(ms + eps, dtype=np.float32)) * weight
 
 
+def sigmoid(x: NDArray[np.float32]) -> Float32Array:
+    return (1.0 / (1.0 + np.exp(-np.clip(x, -80.0, 80.0)))).astype(np.float32)
+
+
 def silu(x: NDArray[np.float32]) -> Float32Array:
     """SwiGLU activation: ``x * sigmoid(x)``."""
     x = np.asarray(x, dtype=np.float32)
@@ -130,25 +134,27 @@ def rope_apply(
 ) -> Float32Array:
     """Rotate the last axis of ``x`` with precomputed RoPE tables.
 
-    ``x`` must have an even-sized last dimension of ``2 * cos.shape[-1]``.
+    The last dimension of ``x`` is ``2 * cos.shape[-1]``, or more in models that
+    rotate only the first part of a head (Qwen3.5).
     ``style`` selects the pairing layout: ``"interleaved"`` rotates adjacent
     element pairs (Llama), ``"neox"`` rotates the split halves (Qwen2/Qwen3).
     """
     x = np.asarray(x, dtype=np.float32)
     half = cos.shape[-1]
-    if x.shape[-1] != 2 * half:
+    if x.shape[-1] < 2 * half:
         raise ValueError(f"rope expects last dim {2 * half}, got {x.shape[-1]}")
     c = cos[position]
     s = sin[position]
     out = x.copy()
     if style == "neox":
         x0 = x[..., :half]
-        x1 = x[..., half:]
+        x1 = x[..., half:2 * half]
         out[..., :half] = x0 * c - x1 * s
-        out[..., half:] = x0 * s + x1 * c
+        out[..., half:2 * half] = x0 * s + x1 * c
         return out
-    out[..., 0::2] = x[..., 0::2] * c - x[..., 1::2] * s
-    out[..., 1::2] = x[..., 0::2] * s + x[..., 1::2] * c
+    end = 2 * half
+    out[..., 0:end:2] = x[..., 0:end:2] * c - x[..., 1:end:2] * s
+    out[..., 1:end:2] = x[..., 0:end:2] * s + x[..., 1:end:2] * c
     return out
 
 
@@ -164,6 +170,16 @@ def attention_scores(
     """
     scores = np.einsum("hd,hpd->hp", queries, keys)
     return (scores * np.float32(scale)).astype(np.float32)
+
+
+def attention_shares(weights: Float32Array) -> Float32Array:
+    """Each token's share of what a head takes in, from 0 to 1.
+
+    Ordinary attention weights are that already. Those of linear layers can be
+    negative and do not add up to 1.
+    """
+    size = np.abs(weights)
+    return size / np.maximum(size.sum(axis=-1, keepdims=True), 1e-12)
 
 
 def repeat_kv(x: NDArray[np.float32], n_repeat: int) -> NDArray[np.float32]:

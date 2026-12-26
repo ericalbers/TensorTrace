@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from . import experts
+from . import experts, linear, ops
 from .flow import _top
 from .ops import activation_slope, as_added
 from .trace import LayerPass
@@ -169,7 +169,6 @@ class Explainer:
         The point is the input of layer ``below``, or (``with_attention``) its
         stream between attention and feed-forward.
         """
-        size = self.model.head_dim
         found = [Part("embedding", -1, 0, token, float(toward @ layers[0].before))]
         total = found[0].amount
         for layer in range(below + with_attention):
@@ -177,7 +176,7 @@ class Explainer:
                 return None, 0.0
             run, roles = layers[layer], self.model.layers[layer]
             by_head = ((self._onto(toward, layer, "head", run) @ self.stepper.read(roles.attn_o)
-                        ).reshape(-1, size) * run.mixed).sum(axis=1)
+                        ).reshape(run.mixed.shape) * run.mixed).sum(axis=1)
             total += float(by_head.sum())
             found += [Part("head", layer, int(i), token, float(by_head[i]))
                       for i in range(len(by_head))]
@@ -206,19 +205,31 @@ class Explainer:
     def _behind_head(self, part: Part, toward: np.ndarray, passes
                      ) -> tuple[int, np.ndarray]:
         """The token a head copied from, and the direction it read there."""
-        size, roles = self.model.head_dim, self.model.layers[part.layer]
+        roles = self.model.layers[part.layer]
+        size = roles.head_dim
         columns = slice(part.index * size, (part.index + 1) * size)
         output = (self._onto(toward, part.layer, "head", passes[part.token][part.layer])
                   @ self.stepper.read(roles.attn_o, (slice(None), columns)))
-        group = part.index // self.model.n_kv_repeat   # heads may share values
-        values = output @ self.stepper.read(
-            roles.attn_v, (slice(group * size, (group + 1) * size),))
         share = passes[part.token][part.layer].attention[part.index]
-        amounts = [float(share[t] * (values @ passes[t][part.layer].attn_in))
-                   for t in range(len(share))]
-        source = int(np.argmax(amounts))
+        seen = np.stack([passes[t][part.layer].attn_in for t in range(len(share))])
+        read = self.stepper.read
+
+        def project(name, x):
+            bias = self.stepper._bias(name)
+            return x @ read(name).T + (0 if bias is None else bias)
+        if roles.is_linear:
+            back = linear.origins(read, project, roles, self.model.norm_eps, part.index,
+                                  output, share, seen)
+        else:
+            if roles.gated:
+                rows = roles.query_rows(part.index)
+                gate = read(roles.attn_q, (slice(rows.stop, rows.stop + size),)) @ seen[-1]
+                output = output * ops.sigmoid(gate)
+            values = output @ read(roles.attn_v, (roles.value_rows(part.index),))
+            back = share[:, None] * values
+        source = int(np.argmax((back * seen).sum(axis=1)))
         scale = self._scale(roles.attn_norm, passes[source][part.layer].before)
-        return source, share[source] * values * scale
+        return source, back[source] * scale
 
     def _behind_neuron(self, part: Part, toward: np.ndarray, run: LayerPass) -> np.ndarray:
         """The direction in the stream that raises a neuron's contribution."""
