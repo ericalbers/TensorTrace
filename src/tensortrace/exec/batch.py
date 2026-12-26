@@ -157,7 +157,8 @@ class BatchRunner:
         model = self.model
         for p, ids in zip(which, new):
             if self.lengths[p] + len(ids) > model.context_length:
-                raise ValueError("a prompt is longer than the model's context")
+                raise ValueError("a prompt is longer than the model's context "
+                                 f"({model.context_length} tokens)")
         x = self.embed([i for ids in new for i in ids])
         counts = [len(ids) for ids in new]
         if model.ngram is not None:
@@ -288,6 +289,7 @@ class BatchRunner:
         q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
         cos, sin = self.stepper.rope(roles.index, int(positions.max()) + 1)
         q = ops.rope_apply(q, positions, cos, sin, style=model.rope_style)
+        q = q * model.sharpness(positions)[..., None]
         k = ops.rope_apply(k, positions, cos, sin, style=model.rope_style)
         mixed = np.empty((len(h), roles.heads, roles.head_dim), dtype=np.float32)
         attention = []

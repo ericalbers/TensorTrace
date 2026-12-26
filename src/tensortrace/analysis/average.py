@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 _TOKENS, _OUTPUT = "token_embd.weight", "output.weight"
 _LAYOUT = ("architecture", "n_layers", "n_heads", "n_kv_heads", "head_dim", "hidden_dim",
            "intermediate_dim", "rope_theta", "norm_eps", "ffn_gated", "activation",
-           "rope_style", "rope_stretch", "embed_scale", "attn_scale", "attn_cap", "final_cap",
+           "rope_style", "rope_stretch", "rope_dim", "rope_size", "yarn", "sharpen", "embed_scale", "attn_scale", "attn_cap", "final_cap",
            "residual_scale", "logit_scale", "window", "windowed", "window_rope")
 _DIFFERENT_TOKENS = 0.01        # of the vocabulary may differ; those rows stay the first's
 #: Below this likeness two models are not relatives.
@@ -140,7 +140,7 @@ class Average:
     def read(self, name: str, index=None) -> np.ndarray:
         at, shape, _ = normalize_index(index, self.tensor_infos[name].shape)
         mine = self.first.tensor(name).dequantize(index)
-        if name == "rope_freqs.weight":
+        if name.startswith("rope_"):
             return mine
         there = self._others[0].read(name, at)
         start = mine.reshape(there.shape) if len(self._others) == 1 \
@@ -155,7 +155,7 @@ class Average:
         return change
 
     def changed(self) -> list[str]:
-        return [n for n in self.tensor_infos if n != "rope_freqs.weight"] if self.share else []
+        return [n for n in self.tensor_infos if not n.startswith("rope_")] if self.share else []
 
     def likeness(self) -> list[float]:
         """How alike the matrices of each other model and the first are: the

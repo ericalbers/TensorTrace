@@ -59,7 +59,11 @@ tensortrace/
 │   ├── tensors.py          # Tensor: decode a slice
 │   └── export.py           # write an edited model to a new file
 ├── exec/
-│   ├── model.py            # ModelDesc: which tensor plays which role
+│   ├── model.py            # ModelDesc: a model's sizes, settings and layers
+│   ├── roles.py            # which tensor plays which role
+│   ├── arch/               # what sets each family of models apart, one module each
+│   ├── rotation.py         # how a file stretches positions for long texts
+│   ├── describe.py         # a model as text
 │   ├── stepper.py          # ExecutionStepper
 │   ├── ops.py              # the math
 │   ├── events.py           # StepEvent, OpType, ExecPoint

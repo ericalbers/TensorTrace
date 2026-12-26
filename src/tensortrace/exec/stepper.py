@@ -124,7 +124,8 @@ class ExecutionStepper:
                               else (model.rope_theta, model.rope_stretch))
             size = max(256, n_positions, 2 * len(table[0]) if table else 0)
             factors = self.read(model.rope_freqs) if model.rope_freqs else None
-            table = ops.rope_table(theta, model.rope_dim, size, stretch, factors)
+            table = ops.rope_table(theta, model.rope_dim, size, stretch, factors, model.yarn,
+                                   model.rope_size)
             self._rope_tables[own] = table
         return table
 
@@ -512,6 +513,8 @@ class ExecutionStepper:
 
     def _forward_token(self, token_id: int, position: int, token_idx: int) -> Iterator[StepEvent]:
         model = self.model
+        if self._kv_len >= self._kv_capacity:
+            raise ValueError(f"the text is longer than the {self._kv_capacity} tokens that fit")
         self.token_ids.append(token_id)
 
         x = self.embed(token_id)
@@ -648,6 +651,7 @@ class ExecutionStepper:
         # and Gemma families use the split-half (neox) layout.
         cos, sin = self.rope(lr.index, position + 1)
         q = ops.rope_apply(q, position, cos, sin, style=model.rope_style)
+        q = q * model.sharpness(position)
         k = ops.rope_apply(k, position, cos, sin, style=model.rope_style)
         v = v.reshape(lr.kv_heads, lr.head_dim)
 

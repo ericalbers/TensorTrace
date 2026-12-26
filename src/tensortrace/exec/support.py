@@ -33,6 +33,8 @@ FAMILIES = {
     "gemma2": "Gemma 2",
     "gemma3": "Gemma 3",
     "granite": "Granite",
+    "phi3": "Phi-3 / Phi-4",
+    "mistral3": "Ministral 3",
     "qwen2moe": "Qwen2 MoE",
     "qwen3moe": "Qwen3 MoE",
     "olmoe": "OLMoE",

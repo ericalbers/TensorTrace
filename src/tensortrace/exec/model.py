@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import arch as arch_rules
+from . import rotation
 from .arch import lookup
 from .roles import (
     LAYER_GLOBAL, LayerRoles, Role, assign, expert_blocks, resolve_tensor_name,
@@ -50,6 +51,9 @@ class ModelDesc:
     rope_style: str = "interleaved"     # or "neox"
     rope_stretch: float = 1.0           # positions are divided by this
     rope_freqs: str | None = None       # tensor of frequency divisors
+    yarn: tuple[int, float, float] | None = None        # see ops.rope_table
+    rope_size: float = 1.0              # what is rotated also gets longer by this
+    sharpen: tuple[float, int] | None = None    # (how much, every so many tokens): Ministral 3
     rope_dim: int = 0                   # how much of a head is rotated; 0: all of it
     embed_scale: float = 1.0
     residual_scale: float = 1.0         # of what attention and the FFN add (Granite)
@@ -114,6 +118,13 @@ class ModelDesc:
 
     def is_windowed(self, layer: int) -> bool:
         return self.window > 0 and layer < len(self.windowed) and self.windowed[layer]
+
+    def sharpness(self, position) -> np.ndarray:
+        """What the queries of tokens are multiplied by, so far into a text."""
+        if self.sharpen is None:
+            return np.ones(np.shape(position), np.float32)
+        much, every = self.sharpen
+        return (np.log(np.floor(np.asarray(position) / every) + 1) * much + 1).astype(np.float32)
 
     @cached_property
     def joined(self) -> dict[str, tuple[LayerRoles, str]]:
@@ -237,16 +248,19 @@ class ModelDesc:
             globals_[Role.ROPE_FREQS.name] = "rope_freqs.weight"
         rope_theta = float(lookup(gguf, "rope.freq_base", arch,
                                    1000000.0 if arch.startswith("qwen") or not
-                                   arch.startswith(("llama", "gemma", "granite", "olmoe"))
+                                   arch.startswith(("llama", "gemma", "granite", "olmoe", "phi",
+                                                         "mistral"))
                                    else 10000.0))
-        stretch = 1.0
-        if lookup(gguf, "rope.scaling.type", arch) in (None, "linear"):
-            stretch = float(lookup(gguf, "rope.scaling.factor", arch, 0)
-                            or lookup(gguf, "rope.scale_linear", arch, 0) or 1.0)
+        context = int(lookup(gguf, "context_length", arch, 2048))
+        stretch, stretching = rotation.stretching(gguf, arch, context)
         special = arch_rules.rules(arch_rules.Draft(
             gguf, arch, layers, roles, unrecognized, hidden_dim, n_heads, head_dim,
             rope_theta, stretch))
         output_norm = special.pop("output_norm", output_norm)
+        special = stretching | special
+        special["faults"] = stretching.get("faults", []) + special.get("faults", [])
+        context = special.pop("context_length", context)
+        rope_freqs = special.pop("rope_freqs", globals_.get(Role.ROPE_FREQS.name))
         skipped = sorted(n for n in names if ahead and (m := re.match(r"blk\.(\d+)\.", n))
                          and int(m.group(1)) >= n_layers)
 
@@ -259,11 +273,11 @@ class ModelDesc:
             hidden_dim=hidden_dim,
             intermediate_dim=intermediate,
             vocab_size=vocab_size,
-            context_length=int(lookup(gguf, "context_length", arch, 2048)),
+            context_length=context,
             rope_theta=rope_theta,
-            rope_style="neox" if arch.startswith(("qwen", "gemma", "olmoe")) else "interleaved",
+            rope_style="neox" if arch.startswith(("qwen", "gemma", "olmoe", "phi")) else "interleaved",
             rope_stretch=stretch,
-            rope_freqs=globals_.get(Role.ROPE_FREQS.name),
+            rope_freqs=rope_freqs,
             norm_eps=float(lookup(gguf, "attention.layer_norm_rms_epsilon", arch, 1e-5)),
             ffn_gated=ffn_gated,
             n_experts=n_experts,

@@ -237,7 +237,7 @@ and the [Python API](MANUAL.md#8-python-api).
 
 ## 5. Supported Models and Formats
 
-**Llama-family**, **Qwen2 / Qwen3 / Qwen3.5**, **Gemma 1, 2 and 3** (text) and **Granite 3** models can be run,
+**Llama-family**, **Qwen2 / Qwen3 / Qwen3.5**, **Gemma 1, 2 and 3** (text), **Phi-3 and Phi-4**, **Mistral** up to **Ministral 3** and **Granite 3** models can be run,
 and the **mixture-of-experts** models Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, Qwen 4 MoE, OLMoE and Granite MoE. Results are checked
 against `llama.cpp` with `tensortrace parity`; most testing has been on Qwen3-0.6B. Gemma was checked
 on Gemma 2 2B and Gemma 3 270M and 1B; the larger sizes only through tiny models with their settings.

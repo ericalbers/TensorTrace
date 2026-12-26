@@ -6,13 +6,14 @@ A new family gets a module with a ``rules`` function, an entry here, and one in
 
 from __future__ import annotations
 
-from . import gemma, granite, qwen35, qwen4
+from . import gemma, granite, mistral3, phi3, qwen35, qwen4
 from .draft import Draft, lookup
 
 #: Families without an entry need no rules of their own.
 RULES = {
     "gemma": gemma.rules, "gemma2": gemma.rules, "gemma3": gemma.rules,
     "granite": granite.rules, "granitemoe": granite.rules,
+    "mistral3": mistral3.rules, "phi3": phi3.rules,
     "qwen35": qwen35.rules, "qwen35moe": qwen35.rules, "qwen4exp": qwen4.rules,
 }
 

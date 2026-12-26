@@ -128,7 +128,8 @@ PyTorch and safetensors files have to be converted to GGUF first, with llama.cpp
 `convert_hf_to_gguf.py`; for most models somebody has already published a GGUF version. A model split
 into parts (`...-00001-of-00002.gguf`) opens as one model: keep all parts in one folder and open any of them.
 
-Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3, Qwen3.5, Gemma 1, 2 or 3 or Granite 3 model works,
+Any llama.cpp-converted GGUF of a Llama-family, Mistral, Ministral 3, Phi-3, Phi-4, Qwen2, Qwen3, Qwen3.5,
+Gemma 1, 2 or 3 or Granite 3 model works,
 and so do the mixture-of-experts models named below. Use
 quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 

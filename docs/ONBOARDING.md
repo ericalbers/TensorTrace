@@ -103,7 +103,8 @@ inside the function, to avoid a circular import.
 | To find... | Look in |
 |---|---|
 | the model's math | `exec/stepper.py` (order of operations), `exec/ops.py` (the formulas) |
-| how tensor names become roles | `exec/model.py` |
+| how tensor names become roles | `exec/roles.py` |
+| what is special about a model family | `exec/arch/`, one module each |
 | how quantized blocks are decoded | `gguf/dequant.py`, `gguf/tensors.py` |
 | keeping decoded weights between tokens | `exec/weights.py` |
 | recordings and the `.ttrec` format | `exec/recording.py` |
@@ -1039,7 +1040,10 @@ Source: [14-data-patches-children.mmd](diagrams/14-data-patches-children.mmd)
 **Support another quantization format.** Add a decoder to `gguf/dequant.py` and to its tables.
 `tests/test_dequant.py` compares it with llama.cpp and gguf-py; `tensortrace dequant MODEL` checks a real file.
 
-**Support another architecture.** Teach `exec/model.py` its tensor names, then handle any
+**Support another architecture.** Add a module to `exec/arch/` that returns the settings in which
+the family differs, and enter it in `RULES` there and in `FAMILIES` in `exec/support.py`. New tensor
+names go in `exec/roles.py`. Matrices that a file stacks in one tensor are taken apart in
+`gguf/reader.py`, so that nothing else needs to know. Handle any
 differences in the math in both `exec/stepper.py` and `exec/batch.py`. Run `tensortrace parity`.
 If part of a model is not implemented, refuse to run it, as is done for DeepSeek; a wrong
 answer looks just like a right one here.

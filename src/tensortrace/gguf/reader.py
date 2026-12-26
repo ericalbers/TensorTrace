@@ -177,30 +177,40 @@ class GGUFFile:
             name: value for name, value in self.fields.items() if not name.startswith("GGUF.")
         }
         #: Stored matrices that are shown as the two they consist of, by name.
-        self.stacked: dict[str, tuple[str, str]] = {}
+        self.stacked: dict[str, tuple[str, ...]] = {}
         self._unstack()
 
     def _unstack(self) -> None:
-        """Show matrices that Qwen 4 files store on top of each other one by one.
+        """Show matrices that a file stores on top of each other one by one.
 
-        llama.cpp does this for speed. Rows are stored one after another, so each
+        Phi and Qwen 4 files do this for speed. Rows are stored one after another, so each
         matrix is a plain stretch of the file, and everything else can use the
         names that it has in files that keep them apart.
         """
         arch = self.architecture
         streams = int(self.get(f"{arch}.hyper_connection.count", 0))
         heads = int(self.get(f"{arch}.ssm.time_step_rank", 0))
-        lower = {"attn_qkv_gate": ("attn_qkv", "attn_gate",
-                                   heads * int(self.get(f"{arch}.ssm.state_size", 0))),
-                 "ssm_beta_alpha": ("ssm_beta", "ssm_alpha", heads),
-                 "hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject", streams),
-                 "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject", streams)}
+        #: the parts from top to bottom, with their rows; None: all that is left
+        parts_in: dict[str, list[tuple[str, int | None]]] = {
+            "attn_qkv_gate": [("attn_qkv", None),
+                              ("attn_gate", heads * int(self.get(f"{arch}.ssm.state_size", 0)))],
+            "ssm_beta_alpha": [("ssm_beta", None), ("ssm_alpha", heads)],
+            "hc_attn_down_inject": [("hc_attn_down", None), ("hc_attn_inject", streams)],
+            "hc_ffn_down_inject": [("hc_ffn_down", None), ("hc_ffn_inject", streams)]}
+        if arch == "phi3":
+            all_heads = int(self.get(f"{arch}.attention.head_count", 0))
+            size = int(self.get(f"{arch}.attention.key_length", 0)
+                       or int(self.get(f"{arch}.embedding_length", 0)) // max(1, all_heads))
+            shared = size * int(self.get(f"{arch}.attention.head_count_kv", all_heads))
+            inner = int(self.get(f"{arch}.feed_forward_length", 0))
+            parts_in |= {"attn_qkv": [("attn_q", None), ("attn_k", shared), ("attn_v", shared)],
+                         "ffn_up": [("ffn_gate", None), ("ffn_up", inner)]}
         found: dict[str, TensorInfo] = {}
         for name, info in self.tensor_infos.items():
             layer, _, kind = name.removesuffix(".weight").rpartition(".")
-            first, second, rows = lower.get(kind, ("", "", 0))
-            total = info.shape[0]
-            if not name.startswith("blk.") or not 0 < rows < total:
+            parts, total = parts_in.get(kind, []), info.shape[0]
+            rest = total - sum(rows or 0 for _, rows in parts)
+            if not name.startswith("blk.") or not parts or rest <= 0 or 0 in dict(parts).values():
                 found[name] = info
                 continue
             each, wide = info.n_bytes // total, info.n_elements // total
@@ -208,13 +218,16 @@ class GGUFFile:
             if info.n_bytes % total or wide % size or each != wide // size * stored:
                 raise ValueError(f"cannot take {name} apart: its rows are not stored one "
                                  "after another")
-            names = (f"{layer}.{first}.weight", f"{layer}.{second}.weight")
-            for part, start, count in ((names[0], 0, total - rows), (names[1], total - rows, rows)):
-                found[part] = replace(
-                    info, name=part, shape=(count, *info.shape[1:]),
+            start = 0
+            for part, rows in parts:
+                count = rest if rows is None else rows
+                full = f"{layer}.{part}.weight"
+                found[full] = replace(
+                    info, name=full, shape=(count, *info.shape[1:]),
                     n_elements=info.n_elements // total * count, n_bytes=each * count,
                     data_offset=info.data_offset + start * each)
-            self.stacked[name] = names
+                start += count
+            self.stacked[name] = tuple(f"{layer}.{part}.weight" for part, _ in parts)
         self.tensor_infos = found
 
     # ------------------------------------------------------------------ info

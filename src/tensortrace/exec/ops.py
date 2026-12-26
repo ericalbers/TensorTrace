@@ -13,6 +13,8 @@ dependencies on files, tensors, or the stepper. ggml parity notes:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -111,7 +113,8 @@ def softmax(x: NDArray[np.float32], axis: int = -1) -> Float32Array:
 
 
 def rope_table(theta: float, head_dim: int, n_positions: int, stretch: float = 1.0,
-               factors: Float32Array | None = None) -> tuple[Float32Array, Float32Array]:
+               factors: Float32Array | None = None, yarn: tuple[int, float, float] | None = None,
+               size: float = 1.0) -> tuple[Float32Array, Float32Array]:
     """Precompute RoPE cos/sin tables.
 
     Returns ``(cos, sin)``, each of shape ``(n_positions, head_dim // 2)``.
@@ -119,13 +122,24 @@ def rope_table(theta: float, head_dim: int, n_positions: int, stretch: float = 1
     ``[0, head_dim // 2)`` — the ggml/llama.cpp layout (shared by both the
     interleaved and neox pairing styles). ``stretch`` divides the positions
     (linear context scaling), ``factors`` each frequency (Llama 3.1 and later).
+    With ``yarn`` (the original context, and the most and fewest turns in it), only
+    slow rotations are stretched. ``size`` makes what is rotated longer.
     """
     freqs = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float32) / head_dim))
     if factors is not None:
         freqs = freqs / np.asarray(factors, dtype=np.float32)
+    if yarn is not None:
+        original, fast, slow = yarn
+
+        def pair(turns: float) -> float:        # the one that turns this often
+            return (head_dim * math.log(original / (turns * 2 * math.pi)) / (2 * math.log(theta)))
+        low, high = max(0, math.floor(pair(fast))), min(head_dim - 1, math.ceil(pair(slow)))
+        kept = 1 - np.clip((np.arange(len(freqs)) - low) / max(0.001, high - low), 0, 1)
+        freqs, stretch = (freqs * (kept + (1 - kept) / stretch)).astype(np.float32), 1.0
     positions = np.arange(n_positions, dtype=np.float32) / np.float32(stretch)
     angles = positions[:, None] * freqs[None, :]  # (n_positions, head_dim // 2)
-    return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
+    return ((np.cos(angles) * size).astype(np.float32),
+            (np.sin(angles) * size).astype(np.float32))
 
 
 def rope_apply(
