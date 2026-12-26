@@ -32,7 +32,7 @@ tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is"
 | Read | For |
 |---|---|
 | [docs/overview/index.html](docs/overview/index.html) | what TensorTrace can do, on one page to show to others (open it in a browser) |
-| [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 14 slides with speaker notes |
+| [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 16 slides with speaker notes |
 | [docs/TensorTrace-user-guide.pptx](docs/TensorTrace-user-guide.pptx) | learning the window: every tab and feature on a slide, with captures and steps |
 | [MANUAL.md](MANUAL.md) | installing and using TensorTrace: the window, every command, the Python API |
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | working on the code: a guided tour with diagrams. **New engineers start here** |

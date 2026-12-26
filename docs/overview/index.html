@@ -61,12 +61,14 @@ header .in{padding-block:20px 0;gap:4px 24px;grid-template-columns:1fr 1fr}figur
 <li>Record runs and replay them</li></ul></div>
 <div><h3>Find out why</h3><ul>
 <li>Trace a predicted word back to the parts that produced it</li>
+<li>Follow the concepts that lead from your words to the answer</li>
 <li>See the likeliest next word after every layer</li>
 <li>See which earlier words each attention head reads</li>
 <li>Map how the model groups words by meaning</li></ul></div>
 <div><h3>Change it</h3><ul>
 <li>Silence, scale or set any neuron, head or weight, and undo it</li>
 <li>Remove a behavior found by comparing two sets of prompts</li>
+<li>Weaken, strengthen or switch off a single concept, such as “city”</li>
 <li>Test the change against what should stay the same</li>
 <li>Save a new model file; the original is never touched</li></ul></div>
 <div><h3>Compare and combine</h3><ul>
@@ -85,7 +87,7 @@ header .in{padding-block:20px 0;gap:4px 24px;grid-template-columns:1fr 1fr}figur
 <section class="end"><div class="in">
 <div><h3>Who it is for</h3><p>Researchers studying how models work, teachers showing it, and engineers tracking down or correcting a behavior. AI agents can use it too: they can study, patch and score a model through commands or an MCP server.</p></div>
 <div><h3>What it needs</h3><p>Linux, Python 3.12 and about 4 GB of free memory for a small model. No special graphics card is needed, and models run on your own computer. It opens GGUF files of the Llama, Qwen (2 and 3) and Gemma (1 to 3) families.</p></div>
-<div><h3>What to know</h3><p>It is built for seeing, not for speed, and has mostly been tested on small models. Blended models run only inside TensorTrace. Mixture-of-experts models are only partly supported.</p></div>
+<div><h3>What to know</h3><p>It is built for seeing, not for speed, and has mostly been tested on small models. Blended models run only inside TensorTrace. Mixture-of-experts models are only partly supported. Concepts need a published concept set for the model, and have only been tested with Qwen3-0.6B.</p></div>
 </div></section>
 <script>
 {
