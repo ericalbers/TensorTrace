@@ -423,7 +423,9 @@ def cmd_parity(args: argparse.Namespace) -> int:
     """Compare our per-token logits against llama.cpp's f32 evaluation."""
     import time
 
-    from tensortrace.exec import ExecutionStepper, LlamaCppTokenizer, OpType, WeightCache
+    from tensortrace.exec import (
+        ExecutionStepper, LlamaCppTokenizer, ModelDesc, OpType, WeightCache,
+    )
     from tensortrace.exec.tokenizer import load_llama
 
     prompts = args.prompt or [
@@ -434,9 +436,12 @@ def cmd_parity(args: argparse.Namespace) -> int:
         "The capital of France",
     ]
 
-    print(f"loading llama.cpp oracle (n_ctx={args.n_ctx})...")
+    with GGUFFile(args.model) as gguf:
+        # some models (Phi) follow other rules in llama.cpp when it makes room for longer texts
+        n_ctx = min(args.n_ctx, ModelDesc.from_gguf(gguf).context_length)
+    print(f"loading llama.cpp oracle (n_ctx={n_ctx})...")
     t0 = time.time()
-    oracle = load_llama(args.model, n_ctx=args.n_ctx, logits_all=True)
+    oracle = load_llama(args.model, n_ctx=n_ctx, logits_all=True)
     print(f"oracle loaded in {time.time() - t0:.1f}s")
 
     tokenizer = LlamaCppTokenizer(args.model)

@@ -47,8 +47,9 @@ def write(path, arch: str, *, layers: int = 4, window: int = 0, freqs: bool = Fa
     w.add_feed_forward_length(INNER)
     w.add_head_count(HEADS)
     w.add_head_count_kv(KV_HEADS)
-    w.add_key_length(head)
-    w.add_value_length(head)
+    if arch != "phi3":      # its files leave the size of a head to be worked out
+        w.add_key_length(head)
+        w.add_value_length(head)
     w.add_rope_dimension_count(rotated or head)
     w.add_rope_freq_base(500000.0)
     w.add_layer_norm_rms_eps(1e-6)

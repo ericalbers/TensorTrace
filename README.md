@@ -242,6 +242,7 @@ and the **mixture-of-experts** models Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE
 against `llama.cpp` with `tensortrace parity`; most testing has been on Qwen3-0.6B. Gemma was checked
 on Gemma 2 2B and Gemma 3 270M and 1B; the larger sizes only through tiny models with their settings.
 Qwen3.5, most of whose layers have linear attention, was checked on the 0.8B and 35B-A3B models.
+Phi was checked on Phi-4-mini and Phi-3.5-mini, and Mistral on Ministral 3 3B.
 Models split into several files open as one. Gemma 3n, Gemma 4 and the Gemma embedding models are refused, and pictures are not read.
 Of the mixture-of-experts models, Granite 3.1 1B A400M, OLMoE 1B-7B, Qwen3.5-35B-A3B and Qwen4-35B-A3B were checked on the released
 files; the others only through tiny random models.

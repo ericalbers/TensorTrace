@@ -133,6 +133,16 @@ Gemma 1, 2 or 3 or Granite 3 model works,
 and so do the mixture-of-experts models named below. Use
 quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 
+**Phi and Mistral:**
+
+- Phi-4-mini and Phi-3.5-mini stop at 4,096 tokens. Longer texts need the second set of position
+  factors in the file, which TensorTrace does not use.
+- `parity` can report FAIL on a compressed Phi file because of the first token alone (section 5.6).
+- With `--chat`, Ministral 3's template adds a long system prompt, so even a short question is about
+  540 tokens and takes minutes. Without `--chat` it runs at the usual speed.
+- Older Mistral models use the Llama design. Phi-2, Phi MoE and Mistral's newest large
+  mixture-of-experts models are refused.
+
 **Gemma** differs in ways you will notice while stepping:
 
 - Gemma 2 and 3 have two more operations per layer, `POST_NORM`: what attention and the feed-forward
@@ -448,7 +458,14 @@ Qwen3-0.6B, the largest differences were:
 | IQ2_XXS | 8.1 | 0.05 |
 | IQ1_S | 14.9 | 0.2 |
 
-So `parity` can report FAIL on Q2_K, IQ2_XXS and IQ1 files although the decoding is exact, and on
+Phi models show it at the first token even in Q4_K_M. With two short prompts, the largest differences were:
+
+| File | First token | Later tokens | Every token, with the same weights expanded to F16 |
+|---|---|---|---|
+| Phi-4-mini Q4_K_M | 5.8 | 1.4 | 0.03 |
+| Phi-3.5-mini Q4_K_M | 21.8 | 3.0 | 0.04 |
+
+So `parity` can report FAIL on Phi, Q2_K, IQ2_XXS and IQ1 files although the decoding is exact, and on
 IQ1 files llama.cpp's likeliest token can differ from TensorTrace's. To check such a file, expand it
 with llama.cpp's `llama-quantize --allow-requantize IN.gguf OUT.gguf F32` and compare with that.
 

@@ -208,10 +208,13 @@ class ModelDesc:
                          or 0)
         n_heads = int(lookup(gguf, "attention.head_count", arch, 0) or 0)
         n_kv_heads = int(lookup(gguf, "attention.head_count_kv", arch, n_heads))
-        # Qwen3-style architectures decouple head_dim from hidden/n_heads (e.g.
-        # 1024 hidden, 16 heads, head_dim 128): read it from metadata first,
-        # falling back to hidden // n_heads only for older layouts.
+        # A head's size need not be hidden // n_heads (Qwen3-0.6B: 1024 hidden,
+        # 16 heads of 128). Files that don't state it show it in the query
+        # weights. The rotated size comes last: Phi rotates only part of a head.
+        queries = next((lr.attn_q for lr in layers if lr.attn_q), None)
         head_dim = int(lookup(gguf, "attention.key_length", arch, 0)
+                       or (gguf.tensor_infos[queries].shape[0] // n_heads
+                           if n_heads and queries else 0)
                        or lookup(gguf, "rope.dimension_count", arch, 0)
                        or (hidden_dim // n_heads if n_heads else 0))
         if n_heads == 0 and head_dim and layers and layers[0].attn_q:
