@@ -29,11 +29,47 @@ if TYPE_CHECKING:
     from .model import ModelDesc
 
 FORMAT = "tensortrace-recording"
-VERSION = 1
+VERSION = 2         # 2 has values stored without their zeros
 #: Predictions kept per token, with their text.
 TOP = 10
 #: What rebuilding a scene needs from tokens long past (tokens, arcs, fading).
 _LASTING = (OpType.EMBED_LOOKUP, *ATTENDED, OpType.LOGITS)
+
+
+#: Rows from this size on are kept without their zeros, if those are most of them.
+_LARGE = 1 << 14
+
+
+class SparseEvent(StepEvent):
+    """An event that holds only the values that are not zero.
+
+    Of the neurons of a large mixture-of-experts layer nearly all are zero,
+    those of the experts that did not run. ``values`` puts the row together.
+    """
+
+    def __init__(self, ev: StepEvent, at: np.ndarray, kept: np.ndarray, size: int) -> None:
+        self.at, self.kept, self.size = at, kept, size
+        super().__init__(ev.point, ev.tensor, None, ev.attention_weights, ev.router_logits,
+                         ev.selected_experts, ev.flow)
+
+    @property
+    def values(self) -> np.ndarray:
+        out = np.zeros(self.size, dtype=np.float32)
+        out[self.at] = self.kept
+        return out
+
+    @values.setter
+    def values(self, _none) -> None:
+        """Set by StepEvent's own constructor."""
+
+
+def compact(ev: StepEvent) -> StepEvent:
+    """The event itself, or one that takes less memory."""
+    values = ev.values
+    if isinstance(ev, SparseEvent) or values is None or values.ndim != 1 or values.size < _LARGE:
+        return ev
+    at = np.flatnonzero(values).astype(np.int32)
+    return SparseEvent(ev, at, values[at], values.size) if 4 * at.size < values.size else ev
 
 
 def model_info(gguf: "GGUFFile", model: "ModelDesc") -> dict:
@@ -111,9 +147,10 @@ class Recording:
             if position == len(self.tokens):   # a generated token: the last top choice
                 token_id, text, _ = self.top[position - 1][0]
                 self.tokens.append((token_id, text))
+        ev = compact(ev)
         self.events.append(ev)
-        self.n_bytes += sum(a.nbytes for a in (ev.values, ev.attention_weights)
-                            if a is not None)
+        held = (ev.at, ev.kept) if isinstance(ev, SparseEvent) else (ev.values,)
+        self.n_bytes += sum(a.nbytes for a in (*held, ev.attention_weights) if a is not None)
         if ev.point.op == OpType.LOGITS:
             self.top[position] = [
                 (i, self._decode([i]) if self._decode else str(i), p)
@@ -215,7 +252,8 @@ class Recording:
         events = [{
             "at": [ev.point.layer, ev.point.op.name, ev.point.token_pos],
             "tensor": ev.tensor,
-            "values": put(ev.values, "f"),
+            **({"nonzero": [ev.size, put(ev.at, "i"), put(ev.kept, "f")], "values": None}
+               if isinstance(ev, SparseEvent) else {"values": put(ev.values, "f")}),
             "attention": put(ev.attention_weights, "f"),
             "router": put(ev.router_logits, "f"),
             "experts": list(ev.selected_experts),
@@ -224,7 +262,9 @@ class Recording:
                      for e in ev.flow],
         } for ev in self.events]
         about = {
-            "format": FORMAT, "version": VERSION, "model": self.model,
+            "format": FORMAT, "model": self.model,
+            # any version can read a recording that needs nothing new
+            "version": VERSION if any("nonzero" in e for e in events) else 1,
             "prompt": self.prompt, "tokens": self.tokens, "n_prompt": self.n_prompt,
             "created": self.created, "edits": self.edits,
             "top": {str(k): v for k, v in self.top.items()},
@@ -272,7 +312,7 @@ class Recording:
             layer, op, position = item["at"]
             if position == len(self.starts):
                 self.starts.append(len(self.events))
-            self.events.append(StepEvent(
+            ev = StepEvent(
                 ExecPoint(layer, OpType[op], position), item["tensor"],
                 values=get(item["values"], floats),
                 attention_weights=get(item["attention"], floats),
@@ -281,7 +321,11 @@ class Recording:
                 flow=tuple(FlowEdges(stage, at, src_kind, src_layer, dst_kind,
                                      get(src, ints), get(dst, ints), get(weight, floats))
                            for stage, at, src_kind, src_layer, dst_kind, src, dst, weight
-                           in item["flow"])))
+                           in item["flow"]))
+            if "nonzero" in item:
+                size, at, kept = item["nonzero"]
+                ev = SparseEvent(ev, get(at, ints), get(kept, floats), int(size))
+            self.events.append(ev)
         self.n_bytes = floats.nbytes
         self.top = {int(k): [(i, text, p) for i, text, p in v]
                     for k, v in about["top"].items()}

@@ -181,13 +181,16 @@ class LayerRoles:
         )
 
     @property
-    def is_complete_dense(self) -> bool:
+    def has_attention(self) -> bool:
+        """Whether every tensor that its kind of attention needs is there."""
         attention = ((self.attn_qkv, self.attn_gate, self.ssm_conv, self.ssm_alpha,
                       self.ssm_beta, self.ssm_dt, self.ssm_a, self.ssm_norm)
                      if self.is_linear else (self.attn_q, self.attn_k, self.attn_v))
-        needed = (self.attn_norm, *attention, self.attn_o,
-                  self.ffn_norm, self.ffn_up, self.ffn_down)
-        return all(n is not None for n in needed)
+        return None not in (self.attn_norm, *attention, self.attn_o)
+
+    @property
+    def is_complete_dense(self) -> bool:
+        return self.has_attention and None not in (self.ffn_norm, self.ffn_up, self.ffn_down)
 
     @property
     def is_complete_moe(self) -> bool:
@@ -544,7 +547,7 @@ class ModelDesc:
                    if arch.startswith("gemma") else _granite(gguf, arch)
                    if arch.startswith("granite")
                    else _qwen35(gguf, arch, layers, roles, unrecognized, head_dim)
-                   if arch == "qwen35" else {})
+                   if arch in ("qwen35", "qwen35moe") else {})
 
         return cls(
             architecture=arch,

@@ -23,6 +23,7 @@ FAMILIES = {
     "qwen2": "Qwen2",
     "qwen3": "Qwen3",
     "qwen35": "Qwen3.5",
+    "qwen35moe": "Qwen3.5 MoE",
     "gemma": "Gemma",
     "gemma2": "Gemma 2",
     "gemma3": "Gemma 3",
@@ -35,7 +36,8 @@ FAMILIES = {
 
 #: Those whose expert layers are implemented; others share or weigh their
 #: experts by rules of their own.
-EXPERT_FAMILIES = ("llama", "qwen2moe", "qwen3moe", "olmoe", "granitemoe", "granite")
+EXPERT_FAMILIES = ("llama", "qwen2moe", "qwen3moe", "qwen35moe", "olmoe", "granitemoe",
+                   "granite")
 
 _NOT_LANGUAGE = {"clip": "the image part of a model, not a language model"}
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
@@ -60,10 +62,11 @@ def check(model: "ModelDesc", gguf: "GGUFFile") -> None:
         raise ValueError(problem)
     if model.is_moe:
         _check_experts(model, gguf)
-    if model.architecture == "qwen35":
-        lost = [lr.index for lr in model.layers if not lr.is_complete_dense]
+    if model.architecture in ("qwen35", "qwen35moe"):
+        lost = [lr.index for lr in model.layers if not (lr.has_attention and lr.ffn_norm)
+                or not (lr.is_moe or lr.is_complete_dense)]
         if lost:
-            raise ValueError(f"cannot execute qwen35: layer {lost[0]} lacks tensors, or packs them "
+            raise ValueError(f"cannot execute {model.architecture}: layer {lost[0]} lacks tensors, or packs them "
                              "in a way that is not supported yet")
     if model.head_dim <= 0:
         raise ValueError(f"cannot execute {model.architecture}: the file does not say how large "
@@ -74,7 +77,7 @@ def _check_experts(model: "ModelDesc", gguf: "GGUFFile") -> None:
     if model.architecture not in EXPERT_FAMILIES:
         raise ValueError(
             f"cannot execute {model.architecture}: of the mixture-of-experts models only "
-            "Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE are supported")
+            "Mixtral, Qwen2, Qwen3 and Qwen3.5 MoE, OLMoE and Granite MoE are supported")
     odd = [name for name in gguf.tensor_infos
            if "exp_probs_b" in name or re.search(r"_(sh)?exps?\.bias$", name)]
     incomplete = [lr.index for lr in model.layers if lr.is_moe and not (lr.blocks and lr.router)]

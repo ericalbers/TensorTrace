@@ -98,18 +98,22 @@ class WordActivity:
 
 
 def _run(runner: BatchRunner, words: list[str]):
+    """The words' neurons as float16, which halves what a large model needs, and the
+    neurons' averages, heads and streams."""
     model, layers = runner.model, runner.model.n_layers
-    neurons = np.empty((len(words), layers, model.intermediate_dim), dtype=np.float32)
+    neurons = np.empty((len(words), layers, model.intermediate_dim), dtype=np.float16)
+    average = np.empty(neurons.shape[1:], dtype=np.float32)
     heads = np.empty((len(words), layers, model.most_heads, model.largest_head), dtype=np.float32)
     streams = np.empty((len(words), layers, model.hidden_dim), dtype=np.float32)
 
     def keep(layer, n, h, s):
         attention, feed_forward = runner.gains
-        neurons[:, layer], streams[:, layer] = n * feed_forward, s
+        n = n * feed_forward
+        neurons[:, layer], average[layer], streams[:, layer] = n, n.mean(axis=0), s
         heads[:, layer] = model.pad_heads(h * np.asarray(attention).reshape(-1, 1, 1))
     encode = runner.stepper.tokenizer.encode
     runner.begin([encode(f"{SENTENCE} {w}") for w in words], keep, scores=False)
-    return neurons, heads, streams
+    return neurons, average, heads, streams
 
 
 def word_activity(gguf: "GGUFFile", tokenizer, word: str,
@@ -127,11 +131,12 @@ def word_activity(gguf: "GGUFFile", tokenizer, word: str,
     if usual is None:
         progress("reading the starter words, to compare with")
         words = [w for w, _ in parse_words(STARTER_WORDS)]
-        neurons, heads, streams = _run(runner, words)
-        usual = UsualActivity(words, neurons.astype(np.float16), neurons.mean(axis=0),
+        neurons, average, heads, streams = _run(runner, words)
+        usual = UsualActivity(words, neurons, average,
                               heads.mean(axis=0), streams.mean(axis=0))
     progress(f"reading “{word}”")
-    neurons, heads, streams = (values[0] for values in _run(runner, [word]))
+    _, neurons, heads, streams = _run(runner, [word])       # the average of one is exact
+    heads, streams = heads[0], streams[0]
     excess, heads, gap = neurons - usual.average, heads - usual.heads, streams - usual.streams
     length = np.maximum(np.linalg.norm(gap, axis=1, keepdims=True), 1e-9)
     vectors = gap / length

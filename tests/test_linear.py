@@ -30,9 +30,11 @@ from tensortrace.gguf.export import export_model
 from tensortrace.scene.scene_graph import RowKind, SceneGraph
 
 LINEAR_HEADS, SIZE = 6, 8
+EXPERTS, WIDTH = 5, 16           # with the shared one as many neurons as INNER
 
 
-def write(path, layers: int = 4, every: int = 2, key_heads: int = 3, ahead: int = 0) -> None:
+def write(path, layers: int = 4, every: int = 2, key_heads: int = 3, ahead: int = 0,
+          experts: int = 0) -> None:
     """Every ``every``-th layer has ordinary attention, the others linear."""
     rng = np.random.default_rng(3)
 
@@ -42,7 +44,8 @@ def write(path, layers: int = 4, every: int = 2, key_heads: int = 3, ahead: int 
     def near_one(n):
         return (1 + 0.3 * rng.standard_normal(n)).astype(np.float32)
 
-    w = GGUFWriter(path, arch="qwen35")
+    arch = "qwen35moe" if experts else "qwen35"
+    w = GGUFWriter(path, arch=arch)
     w.add_context_length(64)
     w.add_embedding_length(DIM)
     w.add_block_count(layers + ahead)
@@ -52,7 +55,7 @@ def write(path, layers: int = 4, every: int = 2, key_heads: int = 3, ahead: int 
     w.add_key_length(HEAD_DIM)
     w.add_value_length(HEAD_DIM)
     w.add_rope_dimension_count(HEAD_DIM // 2)
-    w.add_array("qwen35.rope.dimension_sections", [2, 1, 1, 0])
+    w.add_array(f"{arch}.rope.dimension_sections", [2, 1, 1, 0])
     w.add_rope_freq_base(10000.0)
     w.add_layer_norm_rms_eps(1e-6)
     w.add_vocab_size(VOCAB)
@@ -60,15 +63,26 @@ def write(path, layers: int = 4, every: int = 2, key_heads: int = 3, ahead: int 
     for key, value in (("ssm.conv_kernel", 4), ("ssm.state_size", SIZE),
                        ("ssm.group_count", key_heads), ("ssm.time_step_rank", LINEAR_HEADS),
                        ("ssm.inner_size", LINEAR_HEADS * SIZE), ("full_attention_interval", every)):
-        w.add_uint32(f"qwen35.{key}", value)
+        w.add_uint32(f"{arch}.{key}", value)
+    if experts:
+        w.add_expert_count(experts)
+        w.add_expert_used_count(2)
+        w.add_expert_feed_forward_length(WIDTH)
+        w.add_expert_shared_feed_forward_length(WIDTH)
     if ahead:
-        w.add_uint32("qwen35.nextn_predict_layers", ahead)
+        w.add_uint32(f"{arch}.nextn_predict_layers", ahead)
     w.add_tensor("token_embd.weight", noise(VOCAB, DIM))
     w.add_tensor("output_norm.weight", near_one(DIM))
     for i in range(layers + ahead):
         tensors = {"attn_norm": near_one(DIM), "post_attention_norm": near_one(DIM),
                    "ffn_gate": noise(INNER, DIM), "ffn_up": noise(INNER, DIM),
                    "ffn_down": noise(DIM, INNER)}
+        if experts:
+            tensors = {k: v for k, v in tensors.items() if "ffn" not in k} | {
+                "ffn_gate_inp": noise(experts, DIM), "ffn_gate_inp_shexp": noise(1, DIM),
+                **{f"ffn_{p}_exps": noise(experts, WIDTH, DIM) for p in ("gate", "up")},
+                **{f"ffn_{p}_shexp": noise(WIDTH, DIM) for p in ("gate", "up")},
+                "ffn_down_exps": noise(experts, DIM, WIDTH), "ffn_down_shexp": noise(DIM, WIDTH)}
         if (i + 1) % every == 0 or i >= layers:
             tensors |= {"attn_q": noise(2 * HEADS * HEAD_DIM, DIM),
                         "attn_k": noise(KV_HEADS * HEAD_DIM, DIM),
@@ -95,14 +109,15 @@ def _scores(stepper) -> np.ndarray:
     return np.array([ev.values for ev in stepper.run("x") if ev.point.op == OpType.LOGITS])
 
 
-@pytest.fixture
-def stepper(tmp_path):
-    write(tmp_path / "tiny.gguf")       # linear, full, linear, full
+@pytest.fixture(params=[0, EXPERTS])
+def stepper(request, tmp_path):
+    write(tmp_path / "tiny.gguf", experts=request.param)       # linear, full, linear, full
     with GGUFFile(tmp_path / "tiny.gguf") as gguf:
         yield ExecutionStepper(gguf, Ids(VOCAB))
 
 
-@pytest.mark.parametrize("case", [dict(), dict(key_heads=6), dict(layers=8, every=4)])
+@pytest.mark.parametrize("case", [dict(), dict(key_heads=6), dict(layers=8, every=4),
+                                  dict(experts=EXPERTS), dict(experts=8, layers=8, every=4)])
 def test_matches_llama_cpp(case, tmp_path) -> None:
     path = tmp_path / "tiny.gguf"
     write(path, **case)
@@ -235,3 +250,25 @@ def test_the_scene_shows_each_layers_heads(stepper) -> None:
 def test_averaging_is_refused(stepper) -> None:
     with pytest.raises(ValueError, match="linear attention.*cannot be averaged"):
         Average(stepper.gguf, stepper.gguf)
+
+
+def test_rows_of_mostly_zeros_are_recorded_small(tmp_path, monkeypatch) -> None:
+    """Large expert layers would otherwise fill the memory within a few tokens."""
+    from tensortrace.exec import recording as module
+
+    write(tmp_path / "tiny.gguf", experts=30)           # 2 of them and the shared one run
+    with GGUFFile(tmp_path / "tiny.gguf") as gguf:
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        whole = Recording.of_run(stepper, "x")
+        monkeypatch.setattr(module, "_LARGE", 100)
+        small = Recording.of_run(stepper, "x")
+    packed = {ev.point.op for ev in small.events if isinstance(ev, module.SparseEvent)}
+    assert packed == {OpType.FFN_GATE, OpType.FFN_UP, OpType.ACTIVATION}
+    assert small.n_bytes < 0.6 * whole.n_bytes
+    small.save(tmp_path / "run.ttrec")
+    again = Recording.load(tmp_path / "run.ttrec")
+    for one, two, three in zip(whole.events, small.events, again.events, strict=True):
+        assert one.point == two.point == three.point
+        if one.values is not None:
+            np.testing.assert_array_equal(one.values, two.values)
+            np.testing.assert_array_equal(one.values, three.values)
