@@ -223,7 +223,7 @@ class SteeringTab:
             return
         layer = self.layer.value()
         self.end()
-        self.shell._go_live()       # edits act on the run, not on its recording
+        self.shell.playback.go_live()       # edits act on the run, not on its recording
         self.edit = steering_edit(layer, np.asarray(self.found.gap(layer)), self.strength)
         self.shell.ledger.commit(self.edit)
         self.shell._note_edit(self.edit.label)

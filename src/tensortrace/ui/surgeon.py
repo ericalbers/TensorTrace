@@ -543,14 +543,14 @@ class SurgeonDesk:
         def done(diff: RecordingDiff) -> None:
             self.panel.map.show_diff(diff)
             self.panel.pages.setCurrentWidget(self.panel.map.canvas)
-            self.shell.show_comparison(diff)
+            self.shell.playback.show_comparison(diff)
             self.say("both runs are on the recordings list; the other tabs now compare them")
         self._job("running the first pair", work, done)
 
     def _open_cell(self, position: int, layer: int) -> None:
         diff = self.panel.map.diff
-        if self.shell.diff is not diff:
-            self.shell.show_comparison(diff)
+        if self.shell.playback.diff is not diff:
+            self.shell.playback.show_comparison(diff)
         self.shell._visit(position, None, layer, 0)
 
     def _open_part(self, row: int) -> None:

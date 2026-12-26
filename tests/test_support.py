@@ -106,7 +106,7 @@ def test_the_window_offers_the_models_beside_its_own(llama_model_path, tmp_path,
         assert not combo.model().item(bert).isEnabled()
         combo.activated.emit(combo.findData(str(broken)))
         assert told and shell.next_model is None and combo.currentData() == str(mine)
-        shell.live = object()
+        shell.playback.live = object()
         monkeypatch.setattr(QMessageBox, "question",
                             lambda *a: QMessageBox.StandardButton.No)
         combo.activated.emit(combo.findData(str(other)))
@@ -116,7 +116,7 @@ def test_the_window_offers_the_models_beside_its_own(llama_model_path, tmp_path,
         combo.activated.emit(combo.findData(str(other)))
         assert shell.next_model == str(other)
     finally:
-        shell.live = None
+        shell.playback.live = None
         shell.close()
 
 

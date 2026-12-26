@@ -134,7 +134,10 @@ tensortrace/
 │   ├── probe.py, ablation.py        # the probe and ablate commands
 │   └── intervention_log.py
 ├── ui/
-│   ├── shell.py            # main window and ExecutionController
+│   ├── shell.py            # main window: layout, stepping, camera, selection
+│   ├── controller.py       # ExecutionController: runs the model on the worker thread
+│   ├── playback.py         # recordings: timeline, replay, save, open, compare
+│   ├── edit_tools.py       # breakpoints, edit chains, rules, Replay & diff
 │   ├── views.py            # Vectors, Words by layer, Attention
 │   ├── garbage.py          # garbage collection on the window's thread only
 │   ├── model_picker.py     # the Model drop-down, and asking for a model
@@ -142,7 +145,7 @@ tensortrace/
 │   ├── surgeon_search.py   # the Surgeon's search dialog and job
 │   ├── word_light.py       # lighting up a word in the scene
 │   ├── flow_panels.py      # operation bar and next-token predictions
-│   ├── recordings.py       # timeline, recordings and prediction chain
+│   ├── recordings.py       # widgets: timeline, recordings and prediction chain
 │   ├── inspector.py        # the Inspector and edit bar
 │   └── token_strip.py, scope_selector.py, ledger_view.py (empty)
 └── util/finite.py          # NaN and divergence checks

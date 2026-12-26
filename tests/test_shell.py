@@ -18,7 +18,8 @@ pytest.importorskip("PySide6")
 from tensortrace.edits import EditOp
 from tensortrace.exec import CharTokenizer, OpType
 from tensortrace.gguf import GGUFFile
-from tensortrace.ui.shell import ExecutionController, TensorTraceShell
+from tensortrace.ui.controller import ExecutionController
+from tensortrace.ui.shell import TensorTraceShell
 
 VOCAB = 64
 
@@ -73,9 +74,9 @@ def test_shell_constructs_offscreen(llama_model_path: Path) -> None:
         assert shell.desc.n_layers == 2
         assert shell.over_button.text() == "Step Over (F10)"
         assert shell.inspector is not None
-        assert shell.bp_list.count() == 0
+        assert shell.edit_tools.bp_list.count() == 0
         # the rule row's combo box exists (the QComboBox import bug)
-        assert shell.rule_op.count() == len(EditOp) - 1   # all but Mask
+        assert shell.edit_tools.rule_op.count() == len(EditOp) - 1   # all but Mask
     finally:
         shell.close()
 
@@ -293,7 +294,7 @@ assert not shell.renderer.drawn_arcs and shell.inspector.current_arc is None
 shell.arcs_action.trigger()
 assert shell.renderer.drawn_arcs
 shell.view_actions["overview"].trigger()
-shell._seek_to(0, 0)
+shell.playback.seek_to(0, 0)
 
 # a chip runs forward to its token; an earlier one shows that token again
 click(shell.tokens._chips[3]); settle()
@@ -301,9 +302,9 @@ assert shell.tokens.current == 3
 steps = shell.step_count
 click(shell.tokens._chips[0]); settle()
 assert shell.step_count == steps
-assert shell.tokens.current == 0 and not shell._at_live_end   # back in time
+assert shell.tokens.current == 0 and not shell.playback.at_live_end   # back in time
 click(shell.tokens._chips[3]); settle()
-assert shell.tokens.current == 3 and shell._at_live_end
+assert shell.tokens.current == 3 and shell.playback.at_live_end
 
 # play draws every step, and pause really pauses
 shell.speed_slider.setValue(30)
@@ -427,7 +428,7 @@ def run(prompt):
     click(shell.start_button); settle()
     click(shell.continue_button)
     wait(lambda: shell._finished, "run did not finish"); settle()
-    return shell.live
+    return shell.playback.live
 
 # a run is recorded as it happens
 shell.generate_spin.setValue(0)
@@ -437,28 +438,28 @@ click(shell.token_button); settle()
 for _ in range(5):
     click(shell.over_button); settle()
 live = look()
-assert shell._at_live_end and len(shell.live) == shell.step_count
+assert shell.playback.at_live_end and len(shell.playback.live) == shell.step_count
 
 # scrubbing back and forth restores exactly the same scene; stepping goes on
-shell.timeline.slider.setValue(3); QTest.qWait(60)
-assert shell._cursor == 3 and shell.last_point == shell.live.events[3].point
+shell.playback.timeline.slider.setValue(3); QTest.qWait(60)
+assert shell.playback.cursor == 3 and shell.last_point == shell.playback.live.events[3].point
 assert not same(look(), live)
-shell._go_live()
+shell.playback.go_live()
 assert same(look(), live)
-shell.timeline.slider.setValue(3); QTest.qWait(60)
+shell.playback.timeline.slider.setValue(3); QTest.qWait(60)
 steps = shell.step_count
 click(shell.over_button); settle()
-assert shell.step_count == steps + 1 and shell._at_live_end
+assert shell.step_count == steps + 1 and shell.playback.at_live_end
 
 # replay by token goes through all of them without running anything
 first = run("abc")
 steps = shell.step_count
-shell.timeline.unit_combo.setCurrentIndex(0)
+shell.playback.timeline.unit_combo.setCurrentIndex(0)
 shell.speed_slider.setValue(30)
-click(shell.timeline.replay_button)
-assert shell._replaying and shell._cursor == 0
-wait(lambda: not shell._replaying, "replay did not end")
-assert shell._cursor == len(first) - 1 and shell.step_count == steps
+click(shell.playback.timeline.replay_button)
+assert shell.playback.replaying and shell.playback.cursor == 0
+wait(lambda: not shell.playback.replaying, "replay did not end")
+assert shell.playback.cursor == len(first) - 1 and shell.step_count == steps
 
 # color and camera follow the changes between tokens
 shell.color_combo.setCurrentIndex(shell.color_combo.findData("previous"))
@@ -477,16 +478,16 @@ assert not shell.graph.diff_mode and shell.renderer._flow_actor is not None
 shell._trace_prediction()
 wait(lambda: 2 in first.explanations, "no explanation")
 # Partway through a token, F4 traces the prediction that is on screen, and shows it.
-here = shell._cursor
-shell._seek_to(1, 0)
-assert shell._cursor < first.end_of(1) and 0 not in first.explanations
+here = shell.playback.cursor
+shell.playback.seek_to(1, 0)
+assert shell.playback.cursor < first.end_of(1) and 0 not in first.explanations
 shell._trace_prediction()
 wait(lambda: 0 in first.explanations, "no explanation midway")
 assert shell.chains.shown is first.explanations[0], shell.chains.title.text()
-shell._seek(here)
+shell.playback.seek(here)
 # The recordings list follows a run's length, not only its start.
-assert f"{len(first.starts)} tokens" in shell.recordings.list.item(
-    shell.recordings.recordings.index(first)).text()
+assert f"{len(first.starts)} tokens" in shell.playback.recordings.list.item(
+    shell.playback.recordings.recordings.index(first)).text()
 assert shell.graph.chain and shell.renderer._chain_actors
 part = next(p for p in first.explanations[2].parts if p.kind == "ffn")
 shell._visit(2, "ffn", part.layer, part.index)
@@ -496,20 +497,20 @@ shell._save_chain_log(sys.argv[2] + "/chain.txt")
 assert "after token 3" in open(sys.argv[2] + "/chain.txt").read()
 
 # save, open, compare with a second run
-shell._save_recording(sys.argv[2] + "/one.ttrec")
+shell.playback.save(sys.argv[2] + "/one.ttrec")
 second = run("axc")
-shell._open_recording(sys.argv[2] + "/one.ttrec")
-opened = shell.shown
-assert opened is not second and shell._cursor == 0 and not shell._at_live_end
+shell.playback.open(sys.argv[2] + "/one.ttrec")
+opened = shell.playback.shown
+assert opened is not second and shell.playback.cursor == 0 and not shell.playback.at_live_end
 assert 2 in opened.explanations
-shell._show_recording(second); shell._seek(len(second) - 1)
-shell.recordings.list.setCurrentRow(shell.recordings.recordings.index(opened))
-click(shell.recordings.compare_button)
-assert shell.diff.a is opened and shell.graph.showing_changes
-texts = [shell.recordings.diff_list.item(i).text()
-         for i in range(shell.recordings.diff_list.count())]
+shell.playback.show(second); shell.playback.seek(len(second) - 1)
+shell.playback.recordings.list.setCurrentRow(shell.playback.recordings.recordings.index(opened))
+click(shell.playback.recordings.compare_button)
+assert shell.playback.diff.a is opened and shell.graph.showing_changes
+texts = [shell.playback.recordings.diff_list.item(i).text()
+         for i in range(shell.playback.recordings.diff_list.count())]
 assert texts[0].endswith("identical") and " → " in texts[1], texts
-shell._seek(second.end_of(0))                 # the shared first token
+shell.playback.seek(second.end_of(0))                 # the shared first token
 assert not any(d.any() for d in shell.graph.diff_values.values())
 
 # an edit is noted in the recording, and going on after a comparison works
@@ -517,9 +518,9 @@ shell._on_pick(shell.graph.hit_of(RowKind.FFN, 0, 7))
 shell.inspector.op_combo.setCurrentText("Zero")
 click(shell.inspector.apply_button)
 third = run("axc")
-assert third.edits == ["Zero layer 0 neuron 7"] and shell.diff is None
+assert third.edits == ["Zero layer 0 neuron 7"] and shell.playback.diff is None
 assert third.passes(1)[0].neurons[7] == 0.0
-assert len(shell.recordings.recordings) == 5, len(shell.recordings.recordings)
+assert len(shell.playback.recordings.recordings) == 5, len(shell.playback.recordings.recordings)
 print("SHELL-OK", flush=True)
 os._exit(0)
 """
@@ -560,7 +561,7 @@ assert (shell.last_point.token_pos, shell.last_point.layer) == (1, 0)
 assert len(view._lines) == 2 and len(view._lines[1]["points"]) == 2
 view.slider.setValue(1)
 assert shell.last_point.layer == 1
-shell._seek(len(first) - 1)
+shell.playback.seek(len(first) - 1)
 view.mode.setCurrentIndex(1)
 assert sum(l["layers"] is None for l in view._lines) == 3      # word directions
 turn = view._turn
@@ -576,7 +577,7 @@ assert (table.rowCount(), table.columnCount()) == (2, 3) and sorted(first.words)
 assert first.words[2][-1][0][0] == first.top[2][0][1]
 shell.words.table.cellClicked.emit(1, 0)
 assert (shell.last_point.token_pos, shell.last_point.layer) == (0, 0)
-shell._seek(len(first) - 1)
+shell.playback.seek(len(first) - 1)
 
 # attention: all heads, then one
 tab("Attention")
@@ -675,7 +676,7 @@ usual = light.found.usual
 light.edit.setText(" cd "); light.edit.returnPressed.emit(); drawn()
 assert light.found.word == "cd" and light.found.usual is usual
 shown = {k: v.copy() for k, v in graph.diff_values.items()}
-shell._seek(3); shell._seek(9); shell._clear_scene()     # it outlives moments and runs
+shell.playback.seek(3); shell.playback.seek(9); shell._clear_scene()     # it outlives moments and runs
 assert graph.word_shown and all(np.array_equal(v, shown[k])
                                 for k, v in graph.diff_values.items())
 light.clear_action.trigger()
@@ -695,20 +696,20 @@ click(panel.study_button); assert "at least one" in panel.message.text()
 panel.prompts["A"].setPlainText("abc\\ndea\\nbca")
 panel.prompts["B"].setPlainText("xyz\\nzyw\\nwxx")
 click(panel.study_button); assert shell.job_running
-click(shell.start_button); assert shell.live is first           # refused while busy
+click(shell.start_button); assert shell.playback.live is first           # refused while busy
 wait(lambda: panel.writers.rowCount(), "no writers"); job()
 panel.chart.canvas.grab()
 panel.chart.clicked(QPointF(panel.chart.canvas.width() - 10, 50)); job()
 assert panel.layer.value() == 1 and panel.writers.rowCount()
 click(panel.map_button); job()
-assert shell.diff is panel.map.diff and panel.map.values.shape == (2, 3)
+assert shell.playback.diff is panel.map.diff and panel.map.values.shape == (2, 3)
 panel.map.canvas.grab()
 tab("Vectors"); shell.vectors.mode.setCurrentIndex(0)
 assert any(l["a_side"] for l in shell.vectors._lines)
 shell.vectors.canvas.grab()
 tab("Tensor Surgeon")
 panel.map.clicked(panel.map._box().center())
-assert shell.tabs.currentIndex() == 0 and shell.diff is not None
+assert shell.tabs.currentIndex() == 0 and shell.playback.diff is not None
 tab("Tensor Surgeon")
 
 # search for the best settings by itself
@@ -744,7 +745,7 @@ assert panel.trials.rowCount() == 6, panel.message.text()
 edited = run("abc")
 assert len(edited.edits) == 2 and edited.edits[0].startswith("Surgery: ")
 assert not np.allclose(edited.logits(2), first.logits(2))
-shell._show_recording(first); shell._seek(len(first) - 1)
+shell.playback.show(first); shell.playback.seek(len(first) - 1)
 shell._trace_prediction()                       # made with other weights
 assert not first.explanations and "same surgeries" in shell._status_text()
 desk.export(sys.argv[2] + "/new.gguf"); job()
@@ -764,21 +765,21 @@ assert len(drawn) > 1, drawn
 
 # replay & diff works on the worker; its button stops it meanwhile
 from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime
-shell._show_recording(first)
+shell.playback.show(first)
 def zero(stream): return EditRecord(stream, (0,), EditOp.SET, 50.0, EditScope.ACTIVATION,
                                     Lifetime.SESSION, "x", shell.last_point)
 shell.ledger.commit(zero("residual"))
-click(shell.replay_diff_button)
+click(shell.edit_tools.replay_diff_button)
 wait(lambda: shell.job_running, "the comparison to start")
-assert "Stop" in shell.replay_diff_button.text()
+assert "Stop" in shell.edit_tools.replay_diff_button.text()
 job()
-assert "Replay" in shell.replay_diff_button.text() and shell.graph.diff_mode, shell._status_text()
-click(shell.replay_diff_button); wait(lambda: shell.job_running, "a second comparison")
+assert "Replay" in shell.edit_tools.replay_diff_button.text() and shell.graph.diff_mode, shell._status_text()
+click(shell.edit_tools.replay_diff_button); wait(lambda: shell.job_running, "a second comparison")
 shell.controller.stop_job.set(); job()
-assert "Replay" in shell.replay_diff_button.text()
+assert "Replay" in shell.edit_tools.replay_diff_button.text()
 shell._undo_edit()
-shell.rule_condition.setText("True"); shell.rule_op.setCurrentText("Scale")
-shell.rule_value.setText("abc"); shell._add_rule()      # was taken as 0
+shell.edit_tools.rule_condition.setText("True"); shell.edit_tools.rule_op.setCurrentText("Scale")
+shell.edit_tools.rule_value.setText("abc"); shell.edit_tools.add_rule()      # was taken as 0
 assert not shell.rule_engine.rules and "enter a value" in shell._status_text()
 
 # another model, compared layer by layer and drawn in one space
@@ -983,6 +984,54 @@ def test_circuit_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
     with GGUFFile(llama_model_path) as gguf:
         make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
     _run_script(_CIRCUIT_SCRIPT, llama_model_path, tmp_path)
+
+
+_EDIT_TOOLS_SCRIPT = _SHELL_SCRIPT.split("# text entry -> chips")[0] + """
+from PySide6.QtWidgets import QPushButton
+from tensortrace.scene import RowKind
+tools = shell.edit_tools
+buttons = {b.text(): b for b in tools.widget.findChildren(QPushButton)}
+clears = [b for b in tools.widget.findChildren(QPushButton) if b.text() == "Clear"]
+
+# a breakpoint stops a long run, until it is cleared
+click(buttons["Add"]); assert "at least one field" in shell._status_text()
+shell.prompt_edit.setText("abc"); shell.generate_spin.setValue(0)
+click(shell.start_button); settle()
+tools.bp_layer.setText("1"); click(buttons["Add"])
+assert tools.bp_list.count() == 1
+click(shell.continue_button); settle()
+assert "stopped at" in shell._status_text() and shell.last_point.layer == 1
+for clear in clears:
+    click(clear)
+assert tools.bp_list.count() == 0
+click(shell.continue_button); settle()
+assert shell._finished
+
+# mark, apply and forget a chain
+click(buttons["Mark selection"]); assert "click a sphere" in shell._status_text()
+shell._on_pick(shell.graph.hit_of(RowKind.FFN, 0, 7))
+shell.inspector.value_edit.setText("0"); click(buttons["Mark selection"])
+assert tools.chain_list.count() == 1 == len(tools.chain.links)
+click(buttons["Apply chain"])
+assert "chain applied: 1" in shell._status_text() and len(shell.ledger) == 1
+for clear in clears:
+    click(clear)
+assert tools.chain_list.count() == 0 and not tools.chain.links and len(shell.ledger) == 1
+
+# both branches are replayed from a job that the window's thread starts
+asked, replay_both = [], tools.replay_both
+tools.replay_both = lambda point: (asked.append(threading.current_thread()), replay_both(point))
+click(tools.replay_diff_button); wait(lambda: asked, "no checkpoint")
+wait(lambda: not shell.job_running, "the comparison did not end")
+assert asked == [threading.main_thread()] and shell.graph.diff_mode, shell._status_text()
+shell.intervention_log = []             # nothing to write on closing
+shell.close(); print("SHELL-OK", flush=True)
+"""
+
+
+def test_edit_tools_end_to_end(llama_model_path: Path) -> None:
+    """Breakpoints, an edit chain and Replay & diff, by their buttons."""
+    _run_script(_EDIT_TOOLS_SCRIPT, llama_model_path)
 
 
 def test_garbage_is_collected_only_by_the_window(llama_model_path: Path) -> None:

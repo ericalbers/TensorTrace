@@ -192,7 +192,7 @@ def test_hud_stats_row_shows_edit_count(llama_model_path: Path) -> None:
 
 def test_shell_controller_applies_shared_patch_table(llama_model_path: Path) -> None:
     pytest.importorskip("PySide6")
-    from tensortrace.ui.shell import ExecutionController
+    from tensortrace.ui.controller import ExecutionController
 
     gguf = GGUFFile(llama_model_path)
     try:
