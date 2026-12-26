@@ -659,6 +659,7 @@ class TensorTraceShell(QObject):
 
         def done(found, error: str) -> None:
             self._trails_job = False
+            self.vectors.say(error)
             if error or found is None:
                 self._status(error or "trails are off")
                 return
@@ -710,7 +711,7 @@ class TensorTraceShell(QObject):
             self.roles.say(f"{self._job_title}: {text}")
         elif self.tabs.currentWidget() is self.common.widget:
             self.common.say(f"{self._job_title}: {text}")
-        for tab in (self.patching, self.steering, self.concepts, self.circuit):
+        for tab in (self.vectors, self.patching, self.steering, self.concepts, self.circuit):
             if self.tabs.currentWidget() is tab.widget:
                 tab.say(f"{self._job_title}: {text}")
 

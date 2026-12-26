@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from tensortrace.gguf import GGUFFile, normalize_index
+from tensortrace.gguf import GGUFFile, dequant, normalize_index
+from tensortrace.gguf.tensors import Tensor
 
 
 def _full_reference(gguf: GGUFFile, name: str) -> np.ndarray:
@@ -103,3 +105,27 @@ def test_slices_match_the_full_tensor(tiny_gguf_path, name, index) -> None:
         full = tensor.dequantize().copy()
         np.testing.assert_array_equal(tensor.dequantize(index).reshape(-1),
                                       full[index].reshape(-1))
+
+
+@pytest.mark.parametrize("qtype", sorted(dequant.SUPPORTED_TYPES), ids=lambda q: q.name)
+def test_parts_of_rows_read_only_their_blocks(qtype, monkeypatch) -> None:
+    """One neuron's column must not cost decoding a stack of experts."""
+    shape, rng = (3, 4, 512), np.random.default_rng(0)
+    values = 1 if qtype in dequant.DIRECT_TYPES else dequant.block_size(qtype)
+    data = rng.integers(0, 60, 3 * 4 * 512 // values * dequant.type_size(qtype), dtype=np.uint8)
+    file = SimpleNamespace(read_tensor_bytes=lambda name: data)
+    tensor = Tensor(file, SimpleNamespace(name="x", shape=shape, qtype=qtype))
+    decode, sizes = dequant.dequantize, []
+    full = decode(data, qtype).reshape(shape)
+    monkeypatch.setattr(dequant, "dequantize",
+                        lambda raw, q: sizes.append(raw.size) or decode(raw, q))
+    for index, kept in [
+        ((1, slice(None), slice(300, 301)), (slice(1, 2), slice(None), slice(300, 301))),
+        ((slice(None), 2, slice(250, 270)), (slice(None), slice(2, 3), slice(250, 270))),
+        ((slice(0, 3, 2), slice(1, 3), slice(0, 512, 5)),) * 2,
+        ((slice(None), slice(None), slice(9, 9)),) * 2,
+    ]:
+        found = tensor.dequantize(index)
+        np.testing.assert_array_equal(found, full[kept])
+        assert found.flags.c_contiguous and found.flags.writeable
+    assert sizes[0] == 4 * dequant.type_size(qtype)         # one block of each of four rows

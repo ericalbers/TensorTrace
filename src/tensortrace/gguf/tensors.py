@@ -154,8 +154,7 @@ class Tensor:
     def dequantize(self, index: Index = None) -> NDArray[np.float32]:
         """Dequantize the tensor (or the requested index into it) to float32.
 
-        Only the blocks intersecting the request are decoded when the request
-        is a contiguous flat range; see :func:`normalize_index`.
+        Only the blocks intersecting the request are decoded.
         """
         slices, out_shape, flat_range = normalize_index(index, self.info.shape)
 
@@ -176,9 +175,23 @@ class Tensor:
                 values = decoded[off : off + (stop - start)]
             return values.reshape(out_shape)
 
-        # Non-contiguous selection: decode the whole tensor, then slice.
-        full = dequant.dequantize(self.read_bytes(), self.info.qtype).reshape(self.info.shape)
-        return np.ascontiguousarray(full[slices].reshape(out_shape))
+        # Pieces of several rows: pick their blocks out, decode those, then trim.
+        *rows, last = slices
+        direct = self.info.qtype in dequant.DIRECT_TYPES
+        bs = 1 if direct else dequant.block_size(self.info.qtype)
+        width = self.info.shape[-1]
+        if 0 in out_shape:
+            return np.empty(out_shape, dtype=np.float32)
+        if last.step == 1 and width % bs == 0:
+            b0, b1 = last.start // bs, (last.stop - 1) // bs + 1
+            last = slice(last.start - b0 * bs, last.stop - b0 * bs)
+        else:
+            b0, b1 = 0, -(-width // bs)
+        blocks = self.read_bytes().reshape(*self.info.shape[:-1], -1,
+                                           dequant.type_size(self.info.qtype))
+        picked = np.ascontiguousarray(blocks[(*rows, slice(b0, b1))])
+        decoded = dequant.dequantize(picked.reshape(-1), self.info.qtype)
+        return np.array(decoded.reshape(*picked.shape[:-2], -1)[..., last], order="C")
 
     def __repr__(self) -> str:
         return (

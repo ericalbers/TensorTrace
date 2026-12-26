@@ -231,6 +231,7 @@ class VectorView(_View):
         self._lines: list[dict] = []     # what is drawn, in fitted coordinates
         self._spots: list[tuple[QPointF, dict, int]] = []
         self.on_part = None              # callable(kind, layer, index): one was clicked
+        self._progress = ""              # of finding the trails
         self.on_trails = None            # callable(): more or fewer are wanted
         self.trails: WeakKeyDictionary = WeakKeyDictionary()    # recording -> {position: trails}
         self._drawn: list[tuple[Trail, np.ndarray]] = []        # with their fitted points
@@ -248,6 +249,11 @@ class VectorView(_View):
                 or m.position in self.trails.get(m.recording, {})):
             return None
         return m.position
+
+    def say(self, text: str) -> None:
+        """Where the picture will be, how far the work on it is."""
+        self._progress = text
+        self.canvas.update()
 
     def _count_changed(self) -> None:
         self.refresh()
@@ -436,7 +442,7 @@ class VectorView(_View):
             return "Set Trails to 1 or more to see what moved the vector"
         if not self.moment.recording.complete(self.moment.position):
             return "Finish this token to see what moved its vector (F8)"
-        return "Not worked out yet; the status line below says more"
+        return self._progress or "Not worked out yet; the status line below says more"
 
     def _paint_trails(self, painter, width: int, height: int, taken: list[QRectF]) -> None:
         """The pushes of the layer on the slider clearly, those of others faintly."""
