@@ -49,6 +49,7 @@ from tensortrace.edits import (
 )
 from tensortrace.edits.surgery import PREFIX
 from tensortrace.analysis import InterventionLog, layer_diff, path
+from tensortrace.analysis.trails import trails
 from tensortrace.exec import read_as_words
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import (
@@ -149,7 +150,7 @@ class TensorTraceShell(QObject):
         self.inspector.on_undo = self._undo_edit
         self.inspector.on_redo = self._redo_edit
         self.inspector.on_revert = self._revert_edits
-        inspector_dock = QDockWidget("Inspector", self._window)
+        inspector_dock = self.inspector_dock = QDockWidget("Inspector", self._window)
         inspector_dock.setWidget(self.inspector.widget)
         inspector_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable |
                                    QDockWidget.DockWidgetFeature.DockWidgetFloatable)
@@ -266,6 +267,9 @@ class TensorTraceShell(QObject):
         self.vectors, self.words = VectorView(), WordsView()
         self.attention = AttentionView()
         self.vectors.words = self._word_directions
+        self.vectors.on_part = self._inspect_part
+        self.vectors.on_trails = self._trails_wanted
+        self._trails_job = False
         self.surgeon = SurgeonDesk(self)
         self.latent = LatentSpace(self)
         self.roles = LayerRoles(self)
@@ -582,6 +586,8 @@ class TensorTraceShell(QObject):
                 view.show_moment(self._moment())
         if self.tabs.currentWidget() is self.words.widget:
             self._work_out_words()
+        if self.tabs.currentWidget() is self.vectors.widget:
+            self._work_out_trails()
 
     def _same_weights(self, recording: Recording) -> bool:
         """Whether the weights in use are those the recording was made with."""
@@ -630,6 +636,38 @@ class TensorTraceShell(QObject):
             recording.words.update(words)
             self._sync_views()
         self.run_job("reading the layers as words", work, done)
+
+    def _work_out_trails(self) -> None:
+        """Find what moved the token in the Vectors tab, when the worker is free."""
+        position = self.vectors.missing
+        if position is None or self._pending or self.job_running:
+            return
+        recording, stepper = self.playback.shown, self.controller.stepper
+        if not self._same_weights(recording):
+            self._status("trails need the weights this was recorded with")
+            return
+
+        def done(found, error: str) -> None:
+            self._trails_job = False
+            if error or found is None:
+                self._status(error or "trails are off")
+                return
+            self.vectors.trails.setdefault(recording, {})[position] = found
+            self._sync_views()
+        self._trails_job = self.run_job(
+            "finding what moved the vector",
+            lambda progress, stop: trails(stepper, recording, position, stop=stop,
+                                          progress=progress), done)
+
+    def _trails_wanted(self) -> None:
+        if self._trails_job and not self.vectors.count.value():
+            self.stop_job()
+        self._sync_views()
+
+    def _inspect_part(self, kind: str, layer: int, index: int) -> None:
+        """Show a head or neuron in the Inspector without leaving the tab."""
+        self._on_pick(self.graph.hit_of(_ROWS[kind], layer, index))
+        self.inspector_dock.raise_()
 
     # --------------------------------------------------------------- jobs
 

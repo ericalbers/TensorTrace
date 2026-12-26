@@ -556,13 +556,32 @@ assert len(view._lines) == 3 and len(view._lines[2]["points"]) == 3
 view.canvas.grab()
 spot, line, i = next(s for s in view._spots if s[1]["position"] == 1 and s[2] == 1)
 assert "token 2" in view.describe(spot) and "similar" in view.describe(spot)
+# trails: what moved the vector, on the path and one layer by itself
+drawn_trails = lambda: view._drawn
+wait(lambda: len(drawn_trails()) == 2 and not shell.job_running, "no trails")
+view.canvas.grab()
+assert len(view._pieces) == 2 * 9                       # 8 parts and the rest, twice
+view.mode.setCurrentText("one layer's step"); view.canvas.grab()
+assert len(view._drawn) == 1 and not view.scale.isEnabled() and "make up" in view.note.text()
+
+a, b, trail, i = max(view._pieces[:-1], key=lambda p: (p[1] - p[0]).manhattanLength())
+middle = (a + b) / 2
+assert "of the layer's step" in view.describe(middle), view.describe(middle)
+QTest.mouseClick(view.canvas, Qt.MouseButton.LeftButton, pos=middle.toPoint())
+kind, layer, index = view._picked
+assert (shell.graph.selected[1], shell.graph.selected[2]) == (layer, index)
+assert shell.tabs.currentWidget() is view.widget and shell.inspector.current_hit is not None
+view.count.setValue(0); view.canvas.grab(); assert not view._pieces and view.missing is None
+view.count.setValue(8); view.mode.setCurrentIndex(0)
+view.canvas.grab()
+spot, line, i = next(s for s in view._spots if s[1]["position"] == 1 and s[2] == 1)
 view._seek(1, 0)
 assert (shell.last_point.token_pos, shell.last_point.layer) == (1, 0)
 assert len(view._lines) == 2 and len(view._lines[1]["points"]) == 2
 view.slider.setValue(1)
 assert shell.last_point.layer == 1
 shell.playback.seek(len(first) - 1)
-view.mode.setCurrentIndex(1)
+view.mode.setCurrentText("vectors at one layer")
 assert sum(l["layers"] is None for l in view._lines) == 3      # word directions
 turn = view._turn
 QTest.mousePress(view.canvas, Qt.MouseButton.LeftButton, pos=view.canvas.rect().center())

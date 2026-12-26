@@ -8,16 +8,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QSlider, QTableWidget,
+    QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QSlider, QSpinBox, QTableWidget,
     QTableWidgetItem, QToolTip, QVBoxLayout, QWidget,
 )
 
 from tensortrace.analysis.latent import path, project, similarity, unit
+from tensortrace.analysis.trails import MOST, Trail
 from tensortrace.exec.ops import attention_shares
 
 from .token_strip import chip_text
@@ -30,6 +32,9 @@ SURFACE = QColor("#191919")
 INK, MUTED, GRID = QColor("#efefef"), QColor("#9c9c9c"), QColor("#4a4a4a")
 #: The shown run, the run it is compared with, and predicted words.
 SHOWN, OTHER, WORD = QColor("#3987e5"), QColor("#d95926"), QColor("#d28e05")
+#: Pushes along a path, by what made them; None is everything not drawn by itself.
+PUSHES = {"head": QColor("#a98be8"), "ffn": WORD, "sequence": QColor("#4fb3a5"),
+          None: QColor("#8a8a8a")}
 _RAMP = [QColor(c) for c in ("#191919", "#0e3d7e", "#1b64be", "#338ced", "#84b9f3", "#cce3fd")]
 
 
@@ -158,6 +163,11 @@ class _View:
             self.on_seek(position, layer)
 
 
+def _short(push) -> str:
+    return {"head": f"head {push.index}", "ffn": f"neuron {push.index}",
+            "sequence": "sequence table"}[push.kind]
+
+
 class VectorView(_View):
     """Hidden states as points and arrows, flattened to three dimensions."""
 
@@ -166,8 +176,10 @@ class VectorView(_View):
         self.words = None      # callable(token ids) -> output directions, or None
         self.mode = QComboBox()
         self.mode.addItem("paths through the layers", "paths")
+        self.mode.addItem("one layer's step", "step")
         self.mode.addItem("vectors at one layer", "arrows")
         self.mode.setToolTip("paths: each token's vector, layer after layer\n"
+                             "one layer's step: what each neuron and head added there\n"
                              "vectors: all tokens at the current layer, with the "
                              "directions of the likeliest next words")
         self.scale = QComboBox()
@@ -179,6 +191,16 @@ class VectorView(_View):
         for combo in (self.mode, self.scale):
             combo.currentIndexChanged.connect(self.refresh)
             self.header.addWidget(combo)
+        self.count = QSpinBox()
+        self.count.setRange(0, MOST)
+        self.count.setValue(8)
+        self.count.setSpecialValueText("off")
+        self.count.setToolTip("how many neurons and heads to draw along the path in each\n"
+                              "layer, strongest first; all others together are one gray piece")
+        self.count.valueChanged.connect(self._count_changed)
+        self.mode.currentIndexChanged.connect(lambda: self.on_trails and self.on_trails())
+        self.header.addWidget(QLabel("Trails:"))
+        self.header.addWidget(self.count)
         self._add_layer_slider()
         self.note = QLabel()
         self.header.addWidget(self.note, 1)
@@ -190,6 +212,37 @@ class VectorView(_View):
         self._reach = 1.0
         self._lines: list[dict] = []     # what is drawn, in fitted coordinates
         self._spots: list[tuple[QPointF, dict, int]] = []
+        self.on_part = None              # callable(kind, layer, index): one was clicked
+        self.on_trails = None            # callable(): more or fewer are wanted
+        self.trails: WeakKeyDictionary = WeakKeyDictionary()    # recording -> {position: trails}
+        self._drawn: list[tuple[Trail, np.ndarray]] = []        # with their fitted points
+        self._pieces: list[tuple[QPointF, QPointF, Trail, int]] = []    # on screen
+        self._picked: tuple | None = None                       # (kind, layer, index)
+
+    # -------------------------------------------------------------- trails
+
+    @property
+    def missing(self) -> int | None:
+        """The token whose trails are wanted but not worked out yet."""
+        m = self.moment
+        if (m is None or not self.count.value() or self.mode.currentData() == "arrows"
+                or not m.recording.complete(m.position)
+                or m.position in self.trails.get(m.recording, {})):
+            return None
+        return m.position
+
+    def _count_changed(self) -> None:
+        self.refresh()
+        if self.on_trails is not None:
+            self.on_trails()
+
+    def _reached(self) -> list[Trail]:
+        """The current token's trails, as far as the timeline has come."""
+        m = self.moment
+        if not self.count.value():
+            return []
+        return [trail for trail in self.trails.get(m.recording, {}).get(m.position, [])
+                if trail.layer <= m.layer]
 
     # ------------------------------------------------------------- content
 
@@ -199,10 +252,37 @@ class VectorView(_View):
         self.refresh()
 
     def refresh(self) -> None:
-        self._lines = []
+        self._lines, self._drawn = [], []
+        step = self.mode.currentData() == "step"
+        self.scale.setEnabled(not step)
+        self.note.clear()
         if self.moment is not None:
-            self._build()
+            if step:
+                self._build_step()
+            else:
+                self._build()
         self.canvas.update()
+
+    def _build_step(self) -> None:
+        """One layer's step by itself, in the directions that show it best."""
+        m = self.moment
+        layer = m.shown_layer
+        trail = next((t for t in self._reached() if t.layer == layer), None)
+        if trail is None:
+            return
+        points = trail.points(self.count.value())
+        key = (id(m.recording), m.position, layer, "step")
+        self._fit = project(points, like=self._fit if key == self._fit_key else None)
+        self._fit_key = key
+        fitted = self._fit(points)
+        self._reach = float(np.abs(fitted).max()) or 1.0
+        self._drawn = [(trail, fitted)]
+        ends = np.stack([trail.start, trail.end])
+        self._lines = [dict(points=fitted[[0, -1]], layers=np.array([layer - 1, layer]),
+                            full=ends, color=SHOWN, label=f"after layer {layer}",
+                            position=m.position, front=True, a_side=False)]
+        self.note.setText(f"the pieces drawn make up {1 - trail.rest(self.count.value()):.0%} "
+                          f"of this step · this picture keeps {self._fit.kept:.0%} of it")
 
     def _build(self) -> None:
         m = self.moment
@@ -239,6 +319,10 @@ class VectorView(_View):
                             like=self._fit if key == self._fit_key else None)
         self._fit_key = key
         self._reach = float(np.abs(self._fit(pool)).max()) or 1.0
+        if not arrows:
+            # each point is what the stream would be with only those pushes added
+            self._drawn = [(trail, self._fit(shape(trail.points(self.count.value()))))
+                           for trail in self._reached()]
         self.note.setText(f"this picture keeps {self._fit.kept:.0%} of the differences · "
                           "drag to turn, wheel to zoom, click to go there")
 
@@ -282,11 +366,11 @@ class VectorView(_View):
         return np.stack([width / 2 + x * size, height / 2 - y * size, z], axis=1)
 
     def paint(self, painter: QPainter, width: int, height: int) -> None:
-        self._spots = []
+        self._spots, self._pieces = [], []
         if not self._lines:
             painter.setPen(MUTED)
             painter.drawText(QRectF(0, 0, width, height), Qt.AlignmentFlag.AlignCenter,
-                             "Run a prompt to see its vectors")
+                             self._empty())
             return
         arrows = self.mode.currentData() == "arrows"
         axes = self._place(np.vstack([np.zeros(3), np.eye(3) * self._reach * 0.25]),
@@ -316,7 +400,42 @@ class VectorView(_View):
             if line["layers"] is not None:
                 self._spots += [(spot, line, i) for i, spot in enumerate(spots)]
             self._label(painter, spots[-1], line["label"], front, taken, width, height)
+        self._paint_trails(painter, width, height, taken)
         self._legend(painter)
+
+    def _empty(self) -> str:
+        if self.moment is None:
+            return "Run a prompt to see its vectors"
+        if not self.count.value():
+            return "Set Trails to 1 or more to see what moved the vector"
+        if not self.moment.recording.complete(self.moment.position):
+            return "Finish this token to see what moved its vector (F8)"
+        return "No trails yet; the status line below says why"
+
+    def _paint_trails(self, painter, width: int, height: int, taken: list[QRectF]) -> None:
+        """The pushes of the layer on the slider clearly, those of others faintly."""
+        alone, shown = self.mode.currentData() == "step", self.moment.shown_layer
+        # the clear one last, and so on top
+        for trail, points in sorted(self._drawn, key=lambda one: one[0].layer == shown):
+            spots = [QPointF(x, y) for x, y, _ in self._place(points, width, height)]
+            clear = trail.layer == shown
+            for i, (a, b) in enumerate(zip(spots, spots[1:])):
+                push = trail.pushes[i] if i < len(spots) - 2 else None
+                color = QColor(PUSHES[push.kind if push else None])
+                picked = push is not None and self._picked == (push.kind, trail.layer, push.index)
+                color.setAlpha(255 if clear or picked else 170)
+                painter.setPen(QPen(INK if picked else color, 4 if picked else 2 if clear else 1,
+                                    Qt.PenStyle.DashLine if push is None else Qt.PenStyle.SolidLine))
+                painter.drawLine(a, b)
+                if clear:
+                    if alone and push is not None:
+                        self._arrow_head(painter, a, b, INK if picked else color)
+                    self._pieces.append((a, b, trail, i))
+                else:
+                    self._pieces.insert(0, (a, b, trail, i))
+                if alone and push is not None:
+                    self._label(painter, (a + b) / 2, f"{_short(push)} {push.share:+.0%}",
+                                True, taken, width, height)
 
     def _arrow_head(self, painter, start, end, color) -> None:
         along = end - start
@@ -352,6 +471,15 @@ class VectorView(_View):
             entries.insert(1, (OTHER, "same token in recording A"))
         if any(line["layers"] is None for line in self._lines):
             entries.append((WORD, "likeliest next words"))
+        if self._drawn:
+            if self.mode.currentData() == "step":
+                entries = [(SHOWN, "the whole step")]
+            kinds = {push.kind for trail, _ in self._drawn
+                     for push in trail.pushes[:self.count.value()]}
+            entries += [(PUSHES[kind], text) for kind, text in (
+                ("ffn", "added by a neuron"), ("head", "added by a head"),
+                ("sequence", "added by the sequence table")) if kind in kinds]
+            entries.append((PUSHES[None], "everything else (dashed)"))
         for i, (color, text) in enumerate(entries):
             painter.fillRect(QRectF(10, 13 + i * 18, 14, 3), color)
             painter.setPen(MUTED)
@@ -364,7 +492,37 @@ class VectorView(_View):
             (s[0] - at).manhattanLength(), not s[1]["front"]))
         return found if found and (found[0] - at).manhattanLength() < 14 else None
 
+    def _piece_at(self, at: QPointF):
+        """The push under the mouse, unless a point of the path is nearer."""
+        best, near = None, 6.0
+        for a, b, trail, i in self._pieces:     # clear ones come last and win ties
+            along, to = b - a, at - a
+            size = QPointF.dotProduct(along, along)
+            share = np.clip(QPointF.dotProduct(to, along) / size, 0, 1) if size else 0.0
+            off = to - along * float(share)
+            away = float(np.hypot(off.x(), off.y()))
+            if away <= near:
+                best, near = (trail, i), away
+        point = self._nearest(at)
+        if best is None or (point is not None and (point[0] - at).manhattanLength() < 5):
+            return None
+        return best
+
+    def _describe_piece(self, trail: Trail, i: int) -> str:
+        count = min(self.count.value(), len(trail.pushes))
+        if i >= count:
+            return (f"everything else in layer {trail.layer}\n"
+                    f"{trail.rest(count):+.0%} of the layer's step, in many small pieces")
+        push = trail.pushes[i]
+        text = (f"layer {trail.layer} {_short(push)}\n{push.share:+.0%} of the layer's step"
+                + (", against it" if push.share < 0 else "")
+                + f"\nlength {np.linalg.norm(push.vector):.1f}")
+        return text + ("" if push.kind == "sequence" else "\nclick to inspect it, F to fly to it")
+
     def describe(self, at: QPointF) -> str:
+        piece = self._piece_at(at)
+        if piece is not None:
+            return self._describe_piece(*piece)
         found = self._nearest(at)
         if found is None:
             return ""
@@ -386,6 +544,18 @@ class VectorView(_View):
         return text
 
     def clicked(self, at: QPointF) -> None:
+        piece = self._piece_at(at)
+        if piece is not None:
+            trail, i = piece
+            push = trail.pushes[i] if i < min(self.count.value(), len(trail.pushes)) else None
+            if push is None or push.kind == "sequence":
+                self._seek(self.moment.position, trail.layer)
+                return
+            self._picked = (push.kind, trail.layer, push.index)
+            self.canvas.update()
+            if self.on_part is not None:
+                self.on_part(*self._picked)
+            return
         found = self._nearest(at)
         if found is not None:
             self._seek(found[1]["position"], int(found[1]["layers"][found[2]]))

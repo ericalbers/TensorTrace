@@ -205,7 +205,7 @@ with Qwen3-0.6B; mixture-of-experts models are not supported.
 | Tab | Shows |
 |---|---|
 | Model | the 3-D scene |
-| Vectors | each token's hidden state as a path through the layers, or as arrows |
+| Vectors | each token's hidden state as a path through the layers, with the neurons and heads that moved it, or as arrows |
 | Words by layer | what the model would predict if it stopped at each layer |
 | Attention | every head's attention map |
 | Latent space | how a list of words is grouped, and how close two words are |

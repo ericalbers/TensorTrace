@@ -785,7 +785,16 @@ do not depend on the run.
   directions of the likeliest next words in yellow. Drag to turn, use the wheel to zoom,
   hover for lengths and the most similar tokens. The header says how much of the
   differences the picture keeps (about 40% for a short prompt), so points that look close
-  may not be; the similarities in the tooltips use the full vectors. *Direction only* is
+  may not be; the similarities in the tooltips use the full vectors.
+  **Trails** show what moved the current token's vector: along the path, each layer's step is
+  split into what its strongest neurons (yellow) and heads (purple) added, joined end to end. A dashed
+  gray piece stands for all the others. The layer on the slider is drawn clearly. *One layer's step*
+  shows that layer by itself, with names and shares, and is the easiest place to click. Hover for a
+  part's share of the step; click to open it in the Inspector, then press **F** to fly to it.
+  *Trails* sets how many parts are drawn in each layer; 0 turns them off.
+  The pieces add up exactly, but a big push need not matter for the answer: switch the part off to
+  find out. Trails appear once a token is finished, and need the weights the run was recorded with. In *direction
+  only*, each point is the direction the vector would have after the pushes so far. *Direction only* is
   the default because the first token's vector is far longer than the others. While
   comparing, recording A is drawn in orange.
 - **Words by layer** — the likeliest next word if the model stopped after each layer
