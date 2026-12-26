@@ -259,9 +259,12 @@ class BatchRunner:
         read, eps = self.stepper.read, self.model.norm_eps
         mixed = np.empty((len(h), roles.heads, roles.head_dim), dtype=np.float32)
         attention = []
+        # all prompts at once: these weights are large, and would be decoded for each
+        whole = {name: self._project(name, h) for name in
+                 (roles.attn_qkv, roles.ssm_beta, roles.ssm_alpha, roles.attn_gate)}
         for p, span in zip(which, spans):
             old = self._cache[p].get(roles.index)
-            parts = linear.split(read, self._project, roles, eps, h[span],
+            parts = linear.split(read, lambda name, _: whole[name][span], roles, eps, h[span],
                                  None if old is None else old[2])
             cache = parts.cache if old is None else tuple(
                 np.concatenate(pair, axis=1) for pair in zip(old, parts.cache))
@@ -324,6 +327,25 @@ class BatchRunner:
         h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
         scores = self._project(model.output or model.token_embd, h, self.stepper.logits_chunk)
         return ops.soft_cap(scores * np.float32(model.logit_scale), model.final_cap)
+
+    def likeliest(self, streams: np.ndarray) -> np.ndarray:
+        """The top token of :meth:`next_scores` for each row, without holding all
+        scores of many rows at once."""
+        model = self.model
+        tensor = model.output or model.token_embd
+        h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
+        bias, chunk = self.stepper._bias(tensor), self.stepper.logits_chunk
+        best = np.full(len(h), -np.inf, dtype=np.float32)
+        token = np.zeros(len(h), dtype=np.int64)
+        for start in range(0, self.stepper.gguf.tensor_infos[tensor].shape[0], chunk):
+            scores = h @ self.stepper.read(tensor, (slice(start, start + chunk),)).T
+            if bias is not None:
+                scores = scores + bias[start:start + chunk]
+            top = np.argmax(scores, axis=1)
+            values = scores[np.arange(len(h)), top]
+            better = values > best
+            best[better], token[better] = values[better], start + top[better]
+        return token
 
     def _project(self, tensor: str, x: np.ndarray, chunk: int = 0) -> np.ndarray:
         rows = self.stepper.gguf.tensor_infos[tensor].shape[0]

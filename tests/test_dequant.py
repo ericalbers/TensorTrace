@@ -71,6 +71,18 @@ def test_matches_llama_cpp_bit_for_bit(qtype: Q, ggml) -> None:
     np.testing.assert_array_equal(mine, theirs)
 
 
+@pytest.mark.parametrize("qtype", BLOCKED_FORMATS)
+def test_large_reads_decoded_in_pieces_are_the_same(qtype: Q) -> None:
+    step = dequant._PIECE // dequant.block_size(qtype)
+    raw = _random_blocks(qtype, 2 * step + 3)       # the last piece is a short one
+    size = dequant.type_size(qtype)
+    with np.errstate(all="ignore"):
+        whole = dequant.dequantize(raw, qtype)
+        parts = [dequant.dequantize(raw[i:i + step * size], qtype)
+                 for i in range(0, raw.size, step * size)]
+    np.testing.assert_array_equal(whole, np.concatenate(parts))
+
+
 def test_q8_k_manual_layout() -> None:
     """Q8_K has no gguf-py oracle: verify against the ggml layout directly."""
     n_blocks = 4

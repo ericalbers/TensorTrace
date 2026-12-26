@@ -45,6 +45,8 @@ The IQ1 to IQ3 formats store numbers of rows in a fixed table ("grid") of
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Mapping
 
@@ -117,7 +119,28 @@ def dequantize(data: UInt8Array, qtype: Q) -> Float32Array:
         data = np.ascontiguousarray(data)
     blocks = data.reshape((-1, ts))
     decoder = _BLOCK_DECODERS[qtype]
-    return np.ascontiguousarray(decoder(blocks).reshape(-1))
+    step = _PIECE // bs
+    if len(blocks) < 2 * step:
+        return np.ascontiguousarray(decoder(blocks).reshape(-1))
+    out = np.empty((len(blocks), bs), dtype=np.float32)
+
+    def decode(start: int) -> None:
+        out[start:start + step] = decoder(blocks[start:start + step])
+
+    list(_workers().map(decode, range(0, len(blocks), step)))
+    return out.reshape(-1)
+
+
+#: Values decoded at a time. Blocks do not depend on each other, so the pieces of
+#: a large read go to several cores; small enough that a piece stays in their caches.
+_PIECE = 1 << 17
+
+
+@lru_cache(maxsize=None)
+def _workers() -> ThreadPoolExecutor:
+    """The threads that decode. More than four gain nothing: Python lets only one
+    run between numpy's own loops."""
+    return ThreadPoolExecutor(min(4, os.cpu_count() or 1), thread_name_prefix="decode")
 
 
 def _fp16_column(blocks: UInt8Array, col: slice) -> Float32Array:

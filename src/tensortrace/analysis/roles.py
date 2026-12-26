@@ -134,21 +134,34 @@ def _apart(values: np.ndarray, member: np.ndarray) -> np.ndarray:
     result ``(..., groups)``. Equal values share their ranks: where an expert
     did not run, all its neurons are zero.
     """
-    order = np.argsort(values, axis=0, kind="stable")
-    ordered = np.take_along_axis(values, order, axis=0)
-    places = np.arange(1, len(values) + 1, dtype=np.float32).reshape(-1, *[1] * (values.ndim - 1))
-    new = np.ones(values.shape, dtype=bool)
-    new[1:] = ordered[1:] != ordered[:-1]
-    first = np.maximum.accumulate(np.where(new, places, 0), axis=0)
-    ends = np.ones(values.shape, dtype=bool)
-    ends[:-1] = new[1:]
-    last = np.minimum.accumulate(np.where(ends, places, np.float32(len(values)))[::-1],
-                                 axis=0)[::-1]
-    ranks = np.empty(values.shape, dtype=np.float32)
-    np.put_along_axis(ranks, order, (first + last) / 2, axis=0)
+    flat = values.reshape(len(values), -1)
     inside = member.sum(axis=0)
-    total = np.tensordot(ranks, member.astype(np.float32), axes=(0, 0))
-    return (total - inside * (inside + 1) / 2) / (inside * (len(values) - inside))
+    pairs = inside * (len(values) - inside)
+    out = np.full((flat.shape[1], member.shape[1]), 0.5, dtype=np.float32)
+    differ = np.flatnonzero((flat != flat[0]).any(axis=0))      # the rest tell nothing apart
+    for start in range(0, len(differ), 4096):                   # what fits in a core's cache
+        some = differ[start:start + 4096]
+        total = _ranks(flat[:, some].T) @ member.astype(np.float32)
+        out[some] = (total - inside * (inside + 1) / 2) / pairs
+    return out.reshape(*values.shape[1:], -1)
+
+
+def _ranks(rows: np.ndarray) -> np.ndarray:
+    """Each value's place in its row, from 1; equal values share the average."""
+    size = rows.shape[1]
+    order = np.argsort(rows, axis=1, kind="stable")
+    ordered = np.take_along_axis(rows, order, axis=1)
+    places = np.arange(1, size + 1, dtype=np.float32)
+    new = np.ones(rows.shape, dtype=bool)
+    new[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
+    first = np.maximum.accumulate(np.where(new, places, np.float32(0)), axis=1)
+    ends = np.ones(rows.shape, dtype=bool)
+    ends[:, :-1] = new[:, 1:]
+    last = np.minimum.accumulate(np.where(ends, places, np.float32(size))[:, ::-1],
+                                 axis=1)[:, ::-1]
+    ranks = np.empty(rows.shape, dtype=np.float32)
+    np.put_along_axis(ranks, order, (first + last) / 2, axis=1)
+    return ranks
 
 
 def _heads_apart(outputs: np.ndarray, labels: np.ndarray, count: int) -> np.ndarray:
@@ -190,12 +203,10 @@ def _looks(runner: BatchRunner, singles: list[int]):
         looks[layer, :many, 3] = attention[-1][:, at, at - n].mean(axis=1)
         looks[layer, :many, 4] = attention[-1][:, at, at - n + 1].mean(axis=1)
     runner.begin(prompts, scores=False, on_pass=keep)
-    final = np.argmax(runner.next_scores(streams[-1]), axis=1)
-    ids = np.concatenate(texts)[rows]
-    embedded = runner.embed(ids)
-    settled = [float((np.argmax(runner.next_scores(s), axis=1) == final).mean())
-               for s in (embedded, *streams[:-1])] + [1.0]
-    return looks, np.array(settled)
+    embedded = runner.embed(np.concatenate(texts)[rows])
+    every = np.concatenate([embedded[None], streams])           # one pass over the vocabulary
+    words = runner.likeliest(every.reshape(-1, model.hidden_dim)).reshape(len(every), -1)
+    return looks, (words == words[-1]).mean(axis=1)
 
 
 def _check_groups(pairs: list[tuple[str, str]], own: list[tuple[str, str]]) -> None:

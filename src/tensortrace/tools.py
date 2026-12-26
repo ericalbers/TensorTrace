@@ -537,15 +537,19 @@ def _silence_each(session, stepper, run, at, wanted, other, parts, rows, table) 
     from tensortrace.edits import PatchTable, scale_parts
     from tensortrace.exec.batch import BatchRunner
 
-    ids = [i for i, _ in run.tokens[:at + 1]]
+    # What a layer reads does not depend on later ones: start at the part's own.
+    passes = [run.passes(t) for t in range(at + 1)]
     for part, row in zip(parts, rows):
         if part.kind == "embedding":
             continue
         without = table.surgeries_only() if table is not None else PatchTable()
         without.add_surgery(scale_parts(
             stepper.model, [(part.kind, part.layer, part.index)], 0.0))
-        scores = BatchRunner(session.gguf, session.tokenizer(), without,
-                             base=session.base).begin([ids])[0]
+        runner = BatchRunner(session.gguf, session.tokenizer(), without, base=session.base)
+        runner.reset(1)
+        streams = np.stack([layers[part.layer].before for layers in passes])
+        streams = runner.through(streams, [0], [len(passes)], first=part.layer)
+        scores = runner.next_scores(streams[-1:])[0]
         row["p_without"] = round(_chance(scores, wanted), 4)
         if other is not None:
             row["against_p_without"] = round(_chance(scores, other), 4)

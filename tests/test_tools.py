@@ -283,12 +283,14 @@ def test_explain(tool, llama_model_path) -> None:
     assert found["p"] == pytest.approx(asked["next"][0]["p"], abs=2e-4)
 
     # what it says about silencing a part is what a patch does
-    row = next(r for r in found["parts"] if "p_without" in r)
-    tool("patch", "new", model, "p.json")
-    tool("patch", "add", "p.json", "--scale", row["part"])
-    after = tool("explain", model, "--prompt", "abcd", "--patch", "p.json", "--token",
-                 found["token"])
-    assert after["p"] == pytest.approx(row["p_without"], abs=2e-4)
+    rows = [r for r in found["parts"] if "p_without" in r]
+    assert len({r["part"].split(".")[0] for r in rows}) > 1     # in more than one layer
+    for row in rows:
+        tool("patch", "new", model, "p.json", "--force")
+        tool("patch", "add", "p.json", "--scale", row["part"])
+        after = tool("explain", model, "--prompt", "abcd", "--patch", "p.json", "--token",
+                     found["token"])
+        assert after["p"] == pytest.approx(row["p_without"], abs=2e-4)
 
     # preferring x to y is the opposite of preferring y to x
     one = tool("explain", model, "--prompt", "abcd", "--token", "x", "--against", "y")

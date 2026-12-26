@@ -145,7 +145,7 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 - Gemma 2 limits its next-token scores softly to 30. The scores in an explanation are from before
   that limit.
 
-**Qwen3.5** (tested with the 0.8B model) has two kinds of layers:
+**Qwen3.5** (tested with the 0.8B and 35B-A3B models) has two kinds of layers:
 
 - Every fourth layer has ordinary attention. The others have **linear attention**: each head keeps a
   running memory instead of looking back. What it takes from the memory is still a sum over earlier
@@ -156,11 +156,10 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
   prediction chain takes that apart, so the token it names is the one the head really drew on.
 - The two kinds have different heads: 16 and 8 in the 0.8B model. `L0.H12` exists, `L3.H12` does not.
 - Stepping shows one operation, `ATTN_LINEAR`, in place of `ATTN_SCORES` and `ATTN_SOFTMAX`.
-- Averaging two models, concepts and circuits do not support Qwen3.5 yet. Pictures are not read, and its
-  mixture-of-experts versions are refused.
+- Averaging two models, concepts and circuits do not support Qwen3.5 yet. Pictures are not read.
 
 **Mixture-of-experts models** split each layer's neurons among experts, and a router picks a few
-experts for every token. Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE run; others, such as
+experts for every token. Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, OLMoE and Granite MoE run; others, such as
 DeepSeek, are refused rather than computed wrongly.
 
 - All experts' neurons form one long row, expert after expert. Granite 3.1 1B has 32 experts of 512
@@ -170,10 +169,13 @@ DeepSeek, are refused rather than computed wrongly.
   own choice are therefore not part of an explanation, but the "without it" numbers of `explain`
   do include them.
 - Commands also take `L22.E19` for a whole expert and `L22.E19.N251` for one of its neurons.
-  An expert that always runs (the shared one in Qwen2 MoE) is numbered last.
+  An expert that always runs (the shared one in Qwen2 MoE and Qwen3.5 MoE) is numbered last.
 - [Common ground](#common-ground-do-two-models-understand-alike), merging, concepts and circuits do not support them yet.
 - They need more time and memory than their size suggests. OLMoE (4.2 GB, 7 billion weights) took 40 seconds
   and 16 GB to explain one prediction, so run one command at a time.
+- Qwen3.5-35B-A3B in Q3_K_S (15.3 GB) runs on a laptop with 32 GB of memory. For a 5-token prompt,
+  `ask` with 6 new tokens took 39 seconds and `explain` 52, with a peak of 19 to 20 GB. That includes
+  the parts of the file that were read, which the system can drop again when memory is short.
 
 ---
 
@@ -1528,6 +1530,7 @@ branch_id)` — the tool's equivalent of a program counter.
   score/softmax events, and the weights of an `ATTN_LINEAR` event (Qwen3.5).
 - MoE models add a `ROUTER` event with `router_logits` and `selected_experts`.
   Their feed-forward events hold the neurons of all experts, zero for those that were not picked.
+  Recordings leave those zeros out.
 
 Per token, a dense layer produces 13 events (2 norms, 5 attention ops,
 1 residual add, 4 FFN ops, 1 residual add) plus the global embed/logits

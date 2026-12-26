@@ -127,6 +127,8 @@ def test_matches_llama_cpp(case, tmp_path) -> None:
         runner, streams = BatchRunner(gguf, Ids(VOCAB)), []
         runner.begin([IDS], on_pass=lambda layer, attention, x: streams.append(x))
         together = runner.next_scores(streams[-1])
+        runner.stepper.logits_chunk = 5         # its best must be found across pieces
+        assert np.array_equal(runner.likeliest(streams[-1]), np.argmax(together, axis=1))
         # in pieces, and with a step back in between
         runner.begin([IDS[:7]])
         runner.trim(0, 5)
