@@ -216,11 +216,13 @@ and the [Python API](MANUAL.md#8-python-api).
 
 ## 5. Supported Models and Formats
 
-**Llama-family**, **Qwen2 / Qwen3** and **Gemma 1, 2 and 3** (text) models can be run, including
-grouped-query attention and Mixtral-style and Qwen3 mixture-of-experts layers. Results are checked
+**Llama-family**, **Qwen2 / Qwen3** and **Gemma 1, 2 and 3** (text) and **Granite 3** models can be run,
+and the **mixture-of-experts** models Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE. Results are checked
 against `llama.cpp` with `tensortrace parity`; most testing has been on Qwen3-0.6B. Gemma was checked
 on Gemma 2 2B and Gemma 3 270M and 1B; the larger sizes only through tiny models with their settings.
 Gemma 3n, Gemma 4 and the Gemma embedding models are refused, and pictures are not read.
+Of the mixture-of-experts models, Granite 3.1 1B A400M and OLMoE 1B-7B were checked on the released
+files; the others only through tiny random models.
 
 `inspect` lists the tensors of any GGUF file whose formats are supported. `describe` lists
 tensors it does not recognize. Layers of other kinds, such as the linear-attention layers of
@@ -259,9 +261,8 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 ## 8. Limitations and Scope
 
 - **Speed.** Not suitable for ordinary text generation.
-- **MoE visualization.** You see which experts were chosen and their combined contribution, not
-  the computation inside each expert.
-- **MoE coverage.** Mixtral-style and Qwen3 MoE gating (softmax, top-k, renormalized) is implemented; Qwen3 MoE is checked against `llama.cpp` on a small random model, not yet on a released one. **Qwen2 MoE is not supported**: it adds a shared expert and does not renormalize, so TensorTrace refuses to run it. The Tensor Surgeon does not support any MoE model.
+- **Mixture-of-experts models** cannot be merged, compared in Common ground, or used with concepts
+  and circuits yet. Kinds with other rules, such as DeepSeek, are refused.
 - **GGUF only.** Safetensors and PyTorch checkpoints are not supported.
 - **Numbers differ slightly from `llama.cpp`** on quantized models, typically by 1–2 per score,
   because `llama.cpp` also rounds activations ([manual, section 5.6](MANUAL.md#56-tensortrace-parity-model)).

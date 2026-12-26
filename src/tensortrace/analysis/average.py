@@ -30,7 +30,7 @@ _TOKENS, _OUTPUT = "token_embd.weight", "output.weight"
 _LAYOUT = ("architecture", "n_layers", "n_heads", "n_kv_heads", "head_dim", "hidden_dim",
            "intermediate_dim", "rope_theta", "norm_eps", "ffn_gated", "activation",
            "rope_style", "rope_stretch", "embed_scale", "attn_scale", "attn_cap", "final_cap",
-           "window", "windowed", "window_rope")
+           "residual_scale", "logit_scale", "window", "windowed", "window_rope")
 _DIFFERENT_TOKENS = 0.01        # of the vocabulary may differ; those rows stay the first's
 #: Below this likeness two models are not relatives.
 UNRELATED = 0.2

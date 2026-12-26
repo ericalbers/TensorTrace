@@ -7,13 +7,13 @@ matrix-vector product reads its weights in row chunks, and every read goes
 through :meth:`ExecutionStepper.read` — the single choke point where
 the patch table substitutes edit overrides after dequantization.
 
-Execution model (Llama, Qwen and Gemma families, dense or MoE-aggregate):
+Execution model (Llama, Qwen, Gemma and Granite families, dense or with experts):
 
     embed -> per layer:
         attn: rms_norm -> q/k/v proj (+bias) -> RoPE -> KV cache ->
               scores -> softmax -> value agg -> out proj (+bias) -> residual
         ffn:  rms_norm -> (dense: gate*up -> silu -> down
-                           | MoE: router -> top-k experts -> aggregate) -> residual
+                           | MoE: router -> the same in the top-k experts) -> residual
     -> output rms_norm -> logits
 
 Gemma 2 and 3 normalize what attention and the FFN produced (POST_NORM) before

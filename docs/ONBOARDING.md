@@ -108,6 +108,7 @@ inside the function, to avoid a circular import.
 | keeping decoded weights between tokens | `exec/weights.py` |
 | recordings and the `.ttrec` format | `exec/recording.py` |
 | why the model predicted something | `exec/explain.py` (chains), `exec/trace.py` (one object) |
+| mixture-of-experts layers | `exec/experts.py` |
 | fast runs of many prompts | `exec/batch.py` |
 | choosing the next token | `exec/sampling.py`, `ExecutionStepper.next_token`, `batch.sample` |
 | the search for the best settings | `analysis/search.py` (the strategy); `tools.search` and `ui/surgeon_search.py` measure |
@@ -190,7 +191,11 @@ Things that surprise people:
 - Gemma 2 and 3 normalize what a layer adds. Code that asks what a head or neuron contributes to
   the stream must go through `ops.as_added` and the norm's gain. `ModelDesc` holds all other
   per-family rules, and `tests/test_family_parity.py` checks each against llama.cpp.
-- Mixture-of-experts layers have a `ROUTER` event first and report all chosen experts together.
+- Mixture-of-experts layers have a `ROUTER` event first. After it, all experts' neurons are one
+  row, already multiplied by their experts' shares and zero for those not picked, so that
+  what a layer writes is one matrix times that row. `exec/experts.py` joins that matrix from the
+  experts' tensors: read `roles.down`, not `roles.ffn_down`, and use `experts.onto` for a product with
+  all of it. `tests/test_moe_parity.py` checks each family, `tests/test_experts.py` the tools.
 
 ## 5. How edits take effect
 
@@ -416,6 +421,7 @@ classDiagram
         ffn_up: str
         ffn_down: str
         router: str
+        blocks: list~Block~
         is_moe: bool
     }
     GGUFFile "1" *-- "*" TensorInfo : tensor_infos
@@ -1021,7 +1027,7 @@ Source: [14-data-patches-children.mmd](diagrams/14-data-patches-children.mmd)
 
 **Support another architecture.** Teach `exec/model.py` its tensor names, then handle any
 differences in the math in both `exec/stepper.py` and `exec/batch.py`. Run `tensortrace parity`.
-If part of a model is not implemented, refuse to run it, as is done for Qwen2 MoE; a wrong
+If part of a model is not implemented, refuse to run it, as is done for DeepSeek; a wrong
 answer looks just like a right one here.
 
 **Add an operation to the event stream.** Add it to `OpType`, yield it from the stepper, and
@@ -1063,8 +1069,8 @@ ruff check .
 
 ## 12. Known gaps
 
-- **Mixture-of-experts models** can be stepped through, but the Tensor Surgeon refuses them, the
-  Layers & heads tab and Common ground too, the Latent space tab shows only their embeddings, and Qwen2 MoE is refused entirely.
+- **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
+  Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.
 

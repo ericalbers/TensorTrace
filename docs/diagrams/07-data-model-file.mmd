@@ -54,6 +54,7 @@ classDiagram
         ffn_up: str
         ffn_down: str
         router: str
+        blocks: list~Block~
         is_moe: bool
     }
     GGUFFile "1" *-- "*" TensorInfo : tensor_infos

@@ -225,5 +225,7 @@ is a small JSON file that belongs to one exact model file; other models are refu
 If the model has moved, `patch add` and `patch export` take its new place with `--model`.
 Commands that write a file refuse to replace one unless you add `--force`.
 
-Mixture-of-experts models are not supported by these commands, except that `explain` works
-without `p_without`.
+In a mixture-of-experts model, `L22.N9979` counts through all experts' neurons, `L22.E19` is a whole
+expert and `L22.E19.N251` one of its neurons. `look` says which expert a neuron is in, and for an
+expert which words the router picks it for. `align`, `merge`, `concepts` and `circuit` refuse these models. They
+use much memory: run one command at a time.

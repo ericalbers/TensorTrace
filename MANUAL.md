@@ -120,7 +120,8 @@ model's small text files. TensorTrace does not use it.
 
 ### 4.2 Any other model
 
-Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3 or Gemma 1, 2 or 3 model works. Use
+Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3, Gemma 1, 2 or 3 or Granite 3 model works,
+and so do the mixture-of-experts models named below. Use
 quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
 
 **Gemma** differs in ways you will notice while stepping:
@@ -133,6 +134,22 @@ quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
   anything earlier is 0 there.
 - Gemma 2 limits its next-token scores softly to 30. The scores in an explanation are from before
   that limit.
+
+**Mixture-of-experts models** split each layer's neurons among experts, and a router picks a few
+experts for every token. Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE run; others, such as
+DeepSeek, are refused rather than computed wrongly.
+
+- All experts' neurons form one long row, expert after expert. Granite 3.1 1B has 32 experts of 512
+  neurons, so `L22.N9979` is neuron 251 of expert 19 in layer 22; the Inspector says which expert
+  a neuron belongs to. The neurons of experts that were not picked are 0.
+- A neuron's value includes its expert's share, which the router decides. Changes to the router's
+  own choice are therefore not part of an explanation, but the "without it" numbers of `explain`
+  do include them.
+- Commands also take `L22.E19` for a whole expert and `L22.E19.N251` for one of its neurons.
+  An expert that always runs (the shared one in Qwen2 MoE) is numbered last.
+- [Common ground](#common-ground-do-two-models-understand-alike), merging, concepts and circuits do not support them yet.
+- They need more time and memory than their size suggests. OLMoE (4.2 GB, 7 billion weights) took 40 seconds
+  and 16 GB to explain one prediction, so run one command at a time.
 
 ---
 
@@ -383,7 +400,7 @@ pass: residual -> neuron, neuron -> residual, head -> residual, and residual ->
 head (what the busiest heads' queries read). Orange adds to its target, blue
 subtracts, and gray marks strong channels carried up from the layer below. They
 cover the six strongest outputs of each step and three inputs for each, not
-every connection. Mixture-of-experts layers show attention lines only.
+every connection.
 
 Options: `--every N` (frame every N events), `--max-tokens N` (default 2), `--max-per-row N`
 (cap channel-row spheres), `--size WxH`, `--tokenizer`, `--out DIR`,
@@ -689,7 +706,7 @@ words, and negative is less alike than that. Opposites such as *wide* and *narro
 usually close, since they are used in the same places.
 
 Weight edits made in the Tensor Surgeon count; press **Show these** after changing them.
-Edits to activations do not. Mixture-of-experts models show embeddings only.
+Edits to activations do not.
 
 #### Lighting up a word in the 3-D scene
 
@@ -715,7 +732,7 @@ meanwhile. **Clear**, or *values* in the Color list, brings the run back.
 The word is read and compared with the average starter word as in the Latent space tab, so
 capitals matter: *Plant* and *plant* differ. The vector is spread over many neurons, and one
 neuron serves many words, so this shows what takes part, not a single "plant neuron". To
-test one, zero it and see what changes. Mixture-of-experts models are not supported here.
+test one, zero it and see what changes.
 
 #### Layers & heads: what does each part do?
 
@@ -745,8 +762,8 @@ How far to trust it:
   words written with one.
 - The groups are the sample list's. A model can hold many concepts that are not on it.
 
-After a Tensor Surgeon edit, press **Measure again**. Mixture-of-experts models are not
-supported here.
+After a Tensor Surgeon edit, press **Measure again**. In a mixture-of-experts model a
+neuron only responds to words for which its expert was picked.
 
 #### Common ground: do two models understand alike?
 
@@ -799,7 +816,7 @@ A masked head shares its attention among the tokens it may still read; with none
 reads nothing. In scripts, `MASK` works on `act.blk.N.attention`, indexed by head and token
 position from 0; slices cover several heads or tokens. It is refused on anything else.
 
-Tokens and the neurons of mixture-of-experts layers cannot be edited. If the
+Tokens cannot be edited. If the
 layer has already run for the current token, the status bar says when the edit
 takes effect. Edit scripts name these targets `act.blk.N.ffn`,
 `act.blk.N.residual` and `act.blk.N.head`. Scripts that name a weight tensor
@@ -944,7 +961,7 @@ The other formats (Q4_K, Q2_K, IQ4_XS, ...) cannot be written, so those tensors 
 grows (397 to 459 MB for Qwen3-0.6B-Q4_K_M).
 
 A direction found on a few prompts can affect other behavior too: test the edited model on
-prompts that you did not use. Mixture-of-experts models are not supported here yet.
+prompts that you did not use.
 
 **Finding the best settings.** The layer that separates the sets best is often not the best one to
 remove, and a full removal often changes too much. After **Compare A and B**, press
@@ -1042,7 +1059,7 @@ come from the same model. Section 5.10 has an example.
 | `sweep MODEL --tests FILE --direction FILE` | score many patches in one go, best first |
 | `search MODEL --tests FILE --direction FILE` | find the best layer, strength and layers to change by itself |
 | `explain MODEL --prompt TEXT` | which heads and neurons produced a prediction, and what silencing each does |
-| `look MODEL L16.H14 L18.N2549` | what single heads and neurons respond to and write |
+| `look MODEL L16.H14 L18.N2549` | what single heads, neurons and experts respond to and write |
 | `survey MODEL` | what each layer, head and neuron mostly does; `--words` tests your own groups |
 | `swap MODEL --source TEXT --target TEXT` | which heads and neurons cause a different answer; section 5.20 |
 | `steer MODEL --direction FILE --prompt TEXT` | what the model writes when pushed toward a behavior; section 5.21 |
@@ -1235,7 +1252,6 @@ token), `--top` how many parts to list, and `--patch` and `--chat` work as in `a
 - **Effects do not add up.** Parts can do the same job twice or make up for each other.
 - **It explains this pair of prompts**, not the model in general. Try a few pairs.
 - **Single neurons** are tried only in the few layers whose neurons matter most.
-- Mixture-of-experts models are not supported.
 
 From Python: `analysis.patching.patch_activity`.
 
@@ -1271,7 +1287,6 @@ in English up to 100%, in a garbled mix at 150%, and in French at 200%.
 - **It is not saved in a model file.** To change the weights, use the
   [Tensor Surgeon](#514-tensor-surgeon) or `patch`.
 - Direction files from older versions lack what steering needs: run `contrast` again.
-- Mixture-of-experts models are not supported.
 
 From Python: `analysis.steering.steer` and `steering_edit`.
 
@@ -1340,8 +1355,8 @@ concept matters, and an unnamed one can: test it.
   worse: look at how much is explained. Compression costs little: Q4_K_M was at most 3 points behind Q8_0.
 - **A test is not saved.** To make a change permanent, turn it into an edit of the weights
   ([section 5.24](#524-editing-by-concept)).
-- Supported are plain per-layer sets in the format of circuit-tracer. Gemma 2 and 3, mixture-of-experts models, and
-  cross-layer sets are not supported.
+- Supported are plain per-layer sets in the format of circuit-tracer. Gemma 2 and 3, Granite,
+  mixture-of-experts models, and cross-layer sets are not supported.
 
 From Python: `analysis.concepts.ConceptSet`, `read_concepts` and `try_turns`.
 
@@ -1481,6 +1496,7 @@ branch_id)` — the tool's equivalent of a program counter.
 - `attention_weights` carries the (heads, positions) attention matrix for
   score/softmax events.
 - MoE models add a `ROUTER` event with `router_logits` and `selected_experts`.
+  Their feed-forward events hold the neurons of all experts, zero for those that were not picked.
 
 Per token, a dense layer produces 13 events (2 norms, 5 attention ops,
 1 residual add, 4 FFN ops, 1 residual add) plus the global embed/logits

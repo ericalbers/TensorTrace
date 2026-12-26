@@ -66,6 +66,7 @@ tensortrace/
 │   ├── checkpoint.py       # state after a finished token
 │   ├── branch.py           # checkpoint + edits + rules, replayable
 │   ├── weights.py          # keeps decoded weights between tokens
+│   ├── experts.py          # mixture-of-experts layers as one wide layer
 │   ├── batch.py            # BatchRunner: many prompts at once
 │   ├── sampling.py         # Sampler: draws the next token
 │   ├── vocabulary.py       # one model's predictions in another's tokens
