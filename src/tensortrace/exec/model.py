@@ -25,9 +25,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import cached_property
 from typing import TYPE_CHECKING, Iterable
 
 import numpy as np
+
+from .experts import SHARED, Block
 
 if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
@@ -58,6 +61,10 @@ class Role(Enum):
     FFN_GATE_EXP = auto()     # per-expert tensors (llama-style)
     FFN_UP_EXP = auto()
     FFN_DOWN_EXP = auto()
+    FFN_GATE_SHEXP = auto()   # an expert that runs for every token (Qwen2 MoE)
+    FFN_UP_SHEXP = auto()
+    FFN_DOWN_SHEXP = auto()
+    SHEXP_GATE = auto()       # decides how much of it is added
     HYBRID = auto()           # recognized-but-deferred (e.g. DeltaNet)
     UNRECOGNIZED = auto()
 
@@ -90,7 +97,33 @@ class LayerRoles:
     expert_gates: dict[int, str] = field(default_factory=dict)
     expert_ups: dict[int, str] = field(default_factory=dict)
     expert_downs: dict[int, str] = field(default_factory=dict)
+    ffn_gate_shexp: str | None = None
+    ffn_up_shexp: str | None = None
+    ffn_down_shexp: str | None = None
+    shared_gate: str | None = None
+    #: Where each expert's neurons are in the layer's row (:mod:`.experts`).
+    blocks: list[Block] = field(default_factory=list)
     hybrid: list[str] = field(default_factory=list)
+
+    # The feed-forward matrices as the analyses see them: the tensors, or in an
+    # expert layer the name under which the stepper joins all experts' weights.
+
+    @property
+    def gate(self) -> str | None:
+        return f"blk.{self.index}.ffn_gate.experts" if self.blocks else self.ffn_gate
+
+    @property
+    def up(self) -> str | None:
+        return f"blk.{self.index}.ffn_up.experts" if self.blocks else self.ffn_up
+
+    @property
+    def down(self) -> str | None:
+        return f"blk.{self.index}.ffn_down.experts" if self.blocks else self.ffn_down
+
+    @property
+    def width(self) -> int:
+        """The neurons of an expert layer; 0 for others."""
+        return sum(block.width for block in self.blocks)
 
     @property
     def is_moe(self) -> bool:
@@ -122,6 +155,10 @@ class LayerRoles:
 # Most-specific patterns first. Each pattern's first group (when present) is
 # the layer index; naming style A = llama.cpp blk.N.*, style B = HF model.layers.N.*.
 _NAME_PATTERNS: list[tuple[Role, re.Pattern[str]]] = [
+    (Role.SHEXP_GATE, re.compile(r"^blk\.(\d+)\.ffn_gate_inp_shexp\.weight$")),
+    (Role.FFN_GATE_SHEXP, re.compile(r"^blk\.(\d+)\.ffn_gate_shexp\.weight$")),
+    (Role.FFN_UP_SHEXP, re.compile(r"^blk\.(\d+)\.ffn_up_shexp\.weight$")),
+    (Role.FFN_DOWN_SHEXP, re.compile(r"^blk\.(\d+)\.ffn_down_shexp\.weight$")),
     (Role.ROUTER, re.compile(r"^blk\.(\d+)\.ffn_gate_inp\.weight$")),
     (Role.ROUTER, re.compile(r"^model\.layers\.(\d+)\.mlp\.gate\.weight$")),
     (Role.FFN_GATE_EXP, re.compile(r"^blk\.(\d+)\.ffn_gate\.(\d+)\.weight$")),
@@ -242,11 +279,15 @@ class ModelDesc:
     ffn_gated: bool
     n_experts: int = 0
     n_experts_used: int = 0
+    experts_normed: bool = True         # the shares of the chosen experts add up to 1
+    experts_scale: float = 1.0          # and are multiplied by this
     activation: str = "silu"            # a key of ops.ACTIVATIONS
     rope_style: str = "interleaved"     # or "neox"
     rope_stretch: float = 1.0           # positions are divided by this
     rope_freqs: str | None = None       # tensor of frequency divisors
     embed_scale: float = 1.0
+    residual_scale: float = 1.0         # of what attention and the FFN add (Granite)
+    logit_scale: float = 1.0            # of the next-token scores (Granite)
     attn_scale: float = 0.0             # of the scores; set from head_dim when 0
     attn_cap: float = 0.0               # soft limit of the attention scores, 0: none
     final_cap: float = 0.0              # soft limit of the next-token scores, 0: none
@@ -269,6 +310,12 @@ class ModelDesc:
 
     def is_windowed(self, layer: int) -> bool:
         return self.window > 0 and layer < len(self.windowed) and self.windowed[layer]
+
+    @cached_property
+    def joined(self) -> dict[str, tuple[LayerRoles, str]]:
+        """The matrices that :func:`.experts.join` puts together, by name."""
+        return {name: (lr, kind) for lr in self.layers if lr.blocks
+                for kind, name in (("gate", lr.gate), ("up", lr.up), ("down", lr.down))}
 
     @property
     def tie_embeddings(self) -> bool:
@@ -371,17 +418,27 @@ class ModelDesc:
                 n_experts = max(layers[0].expert_ups) + 1
         n_experts_used = int(_lookup(gguf, "expert_used_count", arch, 0) or 0)
 
+        for lr in layers:
+            lr.blocks = _blocks(lr, gguf, n_experts)
+        widest = max((lr.width for lr in layers), default=0)
+        if widest:
+            intermediate = max([widest] + [gguf.tensor_infos[lr.ffn_up].shape[0]
+                                           for lr in layers if lr.ffn_up])
+            ffn_gated = True
+
         if "rope_freqs.weight" in roles:
             globals_[Role.ROPE_FREQS.name] = "rope_freqs.weight"
         rope_theta = float(_lookup(gguf, "rope.freq_base", arch,
                                    1000000.0 if arch.startswith("qwen") or not
-                                   arch.startswith(("llama", "gemma")) else 10000.0))
+                                   arch.startswith(("llama", "gemma", "granite", "olmoe"))
+                                   else 10000.0))
         stretch = 1.0
         if _lookup(gguf, "rope.scaling.type", arch) in (None, "linear"):
             stretch = float(_lookup(gguf, "rope.scaling.factor", arch, 0)
                             or _lookup(gguf, "rope.scale_linear", arch, 0) or 1.0)
         special = (_gemma(gguf, arch, n_layers, hidden_dim, n_heads, rope_theta, stretch)
-                   if arch.startswith("gemma") else {})
+                   if arch.startswith("gemma") else _granite(gguf, arch)
+                   if arch.startswith("granite") else {})
 
         return cls(
             architecture=arch,
@@ -394,13 +451,15 @@ class ModelDesc:
             vocab_size=vocab_size,
             context_length=int(_lookup(gguf, "context_length", arch, 2048)),
             rope_theta=rope_theta,
-            rope_style="neox" if arch.startswith(("qwen", "gemma")) else "interleaved",
+            rope_style="neox" if arch.startswith(("qwen", "gemma", "olmoe")) else "interleaved",
             rope_stretch=stretch,
             rope_freqs=globals_.get(Role.ROPE_FREQS.name),
             norm_eps=float(_lookup(gguf, "attention.layer_norm_rms_epsilon", arch, 1e-5)),
             ffn_gated=ffn_gated,
             n_experts=n_experts,
             n_experts_used=n_experts_used,
+            experts_normed=arch not in ("olmoe", "qwen2moe"),
+            experts_scale=float(_lookup(gguf, "expert_weights_scale", arch, 0) or 1.0),
             token_embd=token_embd,
             output=output,
             output_norm=output_norm,
@@ -457,6 +516,8 @@ class ModelDesc:
                     ("gate", lr.ffn_gate), ("up", lr.ffn_up), ("down", lr.ffn_down),
                     ("router", lr.router), ("gate_exps", lr.ffn_gate_exps),
                     ("up_exps", lr.ffn_up_exps), ("down_exps", lr.ffn_down_exps),
+                    ("gate_shexp", lr.ffn_gate_shexp), ("up_shexp", lr.ffn_up_shexp),
+                    ("down_shexp", lr.ffn_down_shexp), ("shared_gate", lr.shared_gate),
                 ) if v is not None
             ))
             if lr.expert_gates:
@@ -468,6 +529,38 @@ class ModelDesc:
         if self.deferred:
             lines.append("deferred:     " + ", ".join(self.deferred))
         return "\n".join(lines)
+
+
+def _blocks(lr: LayerRoles, gguf: "GGUFFile", n_experts: int) -> list[Block]:
+    """The experts of a layer in a row, the shared one last; none if it has no
+    complete set of gated ones."""
+    found: list[Block] = []
+    start = 0
+    if lr.ffn_gate_exps and lr.ffn_up_exps and lr.ffn_down_exps:
+        width = int(gguf.tensor_infos[lr.ffn_up_exps].shape[1])
+        for e in range(n_experts):
+            found.append(Block(lr.ffn_gate_exps, lr.ffn_up_exps, lr.ffn_down_exps,
+                               e, e, start, width))
+            start += width
+    elif lr.expert_ups and set(lr.expert_ups) == set(lr.expert_gates) == set(lr.expert_downs):
+        for e, up in sorted(lr.expert_ups.items()):
+            width = int(gguf.tensor_infos[up].shape[0])
+            found.append(Block(lr.expert_gates[e], up, lr.expert_downs[e], None, e, start, width))
+            start += width
+    if found and lr.ffn_gate_shexp and lr.ffn_up_shexp and lr.ffn_down_shexp:
+        found.append(Block(lr.ffn_gate_shexp, lr.ffn_up_shexp, lr.ffn_down_shexp, None, SHARED,
+                           start, int(gguf.tensor_infos[lr.ffn_up_shexp].shape[0])))
+    return found
+
+
+def _granite(gguf: "GGUFFile", arch: str) -> dict:
+    """Granite multiplies what enters the stream and the final scores by constants."""
+    def value(key: str) -> float:
+        return float(_lookup(gguf, key, arch, 0) or 0)
+    return {"embed_scale": value("embedding_scale") or 1.0,
+            "residual_scale": value("residual_scale") or 1.0,
+            "logit_scale": 1.0 / (value("logit_scale") or 1.0),
+            "attn_scale": value("attention.scale")}
 
 
 def _assign(lr: LayerRoles, role: Role, name: str) -> None:
@@ -505,6 +598,14 @@ def _assign(lr: LayerRoles, role: Role, name: str) -> None:
         lr.ffn_up_exps = name
     elif role == Role.FFN_DOWN_EXPS:
         lr.ffn_down_exps = name
+    elif role == Role.FFN_GATE_SHEXP:
+        lr.ffn_gate_shexp = name
+    elif role == Role.FFN_UP_SHEXP:
+        lr.ffn_up_shexp = name
+    elif role == Role.FFN_DOWN_SHEXP:
+        lr.ffn_down_shexp = name
+    elif role == Role.SHEXP_GATE:
+        lr.shared_gate = name
     elif role == Role.FFN_GATE_EXP:
         lr.expert_gates[int(re.search(r"\.(\d+)\.weight$", name).group(1))] = name
     elif role == Role.FFN_UP_EXP:

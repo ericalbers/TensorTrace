@@ -323,7 +323,8 @@ class SceneGraph:
             ffn_indices = _subsample_indices(self.model.intermediate_dim, self.max_per_row)
             ffn = SphereRow(
                 RowKind.FFN, layer.index,
-                layer.ffn_gate or layer.ffn_up or layer.attn_norm,
+                (layer.blocks[0].gate if layer.blocks
+                 else layer.ffn_gate or layer.ffn_up or layer.attn_norm),
                 self._centers_along_x(len(ffn_indices), -self.row_gap, z),
                 ffn_indices, n_source=self.model.intermediate_dim)
             self.rows[(RowKind.FFN, layer.index)] = ffn

@@ -86,7 +86,10 @@ def test_what_a_head_is_called() -> None:
     assert _roles([0.0] * 5).main_group(0, 0) == ""                 # below the bar
 
 
-def test_mixture_of_experts_is_refused(llama_moe_model_path) -> None:
+def test_mixture_of_experts(llama_moe_model_path) -> None:
     with GGUFFile(llama_moe_model_path) as gguf:
-        with pytest.raises(ValueError, match="mixture-of-experts"):
-            survey(gguf, CharTokenizer(64))
+        found = survey(gguf, CharTokenizer(64))
+        model = ExecutionStepper(gguf, CharTokenizer(64)).model
+    assert found.activity.shape[2] == model.layers[0].width == model.intermediate_dim
+    ran = [np.any(found.activity[:, 0, b.span], axis=1) for b in model.layers[0].blocks]
+    assert (np.sum(ran, axis=0) == model.n_experts_used).all()

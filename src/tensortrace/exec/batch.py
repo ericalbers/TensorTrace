@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from . import ops
+from . import experts, ops
 from .stepper import ExecutionStepper
 from .weights import free_memory
 
@@ -44,6 +44,8 @@ class KeepingStepper(ExecutionStepper):
         self._room = free_memory() // 3
 
     def read(self, tensor: str, index=None) -> np.ndarray:
+        if tensor in self.model.joined:
+            return self.join(tensor, index)     # its parts are kept, not the whole
         key = (tensor, repr(index))
         values = self._kept.get(key)
         if values is None:
@@ -107,8 +109,6 @@ class BatchRunner:
             kind = KeepingStepper if keep_weights else ExecutionStepper
             self.stepper = kind(gguf, tokenizer, patch_table=patch_table, max_kv=1)
         self.model = self.stepper.model
-        if any(roles.is_moe for roles in self.model.layers):
-            raise ValueError("mixture-of-experts models are not supported here yet")
         self.stop = stop
         self.change: Callable[[str, int, np.ndarray], np.ndarray] | None = None
         self.mlp: Callable[[int, np.ndarray, np.ndarray], np.ndarray] | None = None
@@ -180,9 +180,9 @@ class BatchRunner:
             k = project(roles.attn_k, h).reshape(-1, model.n_kv_heads, head_dim)
             v = project(roles.attn_v, h).reshape(-1, model.n_kv_heads, head_dim)
             if roles.attn_q_norm is not None:
-                q = ops.rms_norm(q, read(roles.attn_q_norm), model.norm_eps, axis=-1)
+                q = ops.head_norm(q, read(roles.attn_q_norm), model.norm_eps)
             if roles.attn_k_norm is not None:
-                k = ops.rms_norm(k, read(roles.attn_k_norm), model.norm_eps, axis=-1)
+                k = ops.head_norm(k, read(roles.attn_k_norm), model.norm_eps)
             q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
             cos, sin = self.stepper.rope(roles.index, int(positions.max()) + 1)
             q = ops.rope_apply(q, positions, cos, sin, style=style)
@@ -216,12 +216,16 @@ class BatchRunner:
             x = x + out
 
             h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
-            neurons = project(roles.ffn_up, h)
-            neurons = (activate(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
-                       else activate(neurons))
-            if self.change is not None:
-                neurons = self.change("ffn", roles.index, neurons)
-            written = project(roles.ffn_down, neurons)
+            if roles.blocks:
+                neurons, written = self._experts(roles, h, last if on_layer is not None else None)
+            else:
+                neurons = project(roles.ffn_up, h)
+                neurons = (activate(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
+                           else activate(neurons))
+                if self.change is not None:
+                    neurons = self.change("ffn", roles.index, neurons)
+                written = project(roles.ffn_down, neurons)
+                neurons = neurons[last]
             if self.mlp is not None:
                 written = self.mlp(roles.index, h, written)
             out, ffn_gain = self._normed(roles.ffn_post_norm, written)
@@ -231,24 +235,59 @@ class BatchRunner:
             if on_layer is not None:
                 self.gains = tuple(g if np.ndim(g) == 0 else g[last]
                                    for g in (attn_gain, ffn_gain))
-                on_layer(roles.index, neurons[last], mixed[last], x[last])
+                on_layer(roles.index, neurons, mixed[last], x[last])
             if on_pass is not None:
                 on_pass(roles.index, attention, x)
         return x
 
+    def _experts(self, roles, h: np.ndarray, last: np.ndarray | None):
+        """An expert layer: the neurons of the rows ``last``, and what every row
+        writes. All rows' neurons at once can be large (:mod:`.experts`), so they
+        are only put together for ``change``."""
+        read, model = self.stepper.read, self.model
+        activate = ops.ACTIVATIONS[model.activation]
+        chosen, shares = experts.route(model, self._project(roles.router, h))
+        written = np.zeros_like(h)
+        kept = np.arange(len(h)) if self.change is not None else last
+        neurons = (None if kept is None
+                   else np.zeros((len(kept), roles.width), dtype=np.float32))
+        for block in roles.blocks:
+            rows, share = experts.shares_of(read, model, roles, block, h, chosen, shares)
+            if not len(rows):
+                continue
+            x = h[rows]
+            active = (activate(x @ block.weights(read, "gate").T)
+                      * (x @ block.weights(read, "up").T) * share[:, None])
+            if kept is not None:
+                _, mine, into = np.intersect1d(rows, kept, assume_unique=True,
+                                               return_indices=True)
+                neurons[into, block.span] = active[mine]
+            if self.change is None:
+                written[rows] += active @ block.weights(read, "down").T
+        if self.change is not None:
+            neurons = self.change("ffn", roles.index, neurons)
+            for block in roles.blocks:
+                active = neurons[:, block.span]
+                rows = np.flatnonzero(active.any(axis=1))
+                if len(rows):
+                    written[rows] += active[rows] @ block.weights(read, "down").T
+            neurons = neurons[last] if last is not None else None
+        return neurons, written
+
     def _normed(self, norm: str | None, out: np.ndarray):
         """What reaches the stream of a layer's output, and the gain in that."""
+        scale = np.float32(self.model.residual_scale)
         if norm is None:
-            return out, np.float32(1.0)
-        gain = ops.rms_gain(out, self.model.norm_eps)
+            return out * scale, scale
+        gain = ops.rms_gain(out, self.model.norm_eps) * scale
         return out * gain * self.stepper.read(norm), gain
 
     def next_scores(self, streams: np.ndarray) -> np.ndarray:
         """Next-token scores if the model ended with these streams, one per row."""
         model = self.model
         h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
-        return ops.soft_cap(self._project(model.output or model.token_embd, h,
-                                          self.stepper.logits_chunk), model.final_cap)
+        scores = self._project(model.output or model.token_embd, h, self.stepper.logits_chunk)
+        return ops.soft_cap(scores * np.float32(model.logit_scale), model.final_cap)
 
     def _project(self, tensor: str, x: np.ndarray, chunk: int = 0) -> np.ndarray:
         rows = self.stepper.gguf.tensor_infos[tensor].shape[0]

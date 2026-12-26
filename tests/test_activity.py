@@ -51,11 +51,6 @@ def test_edited_weights_are_used(llama_model_path) -> None:
         assert word_activity(gguf, tokenizer, "ab", table).neurons[0, 3] == 0
 
 
-def test_moe_models_are_refused(llama_moe_model_path) -> None:
-    with GGUFFile(llama_moe_model_path) as gguf, pytest.raises(ValueError, match="mixture"):
-        word_activity(gguf, CharTokenizer(64), "ab")
-
-
 def test_scene_shows_the_strongest_without_a_run(llama_model_path) -> None:
     with GGUFFile(llama_model_path) as gguf:
         graph = SceneGraph(ModelDesc.from_gguf(gguf), max_per_row=4)     # rows are cut short

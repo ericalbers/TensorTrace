@@ -86,6 +86,18 @@ def as_added(read, norm: str | None, vector: Float32Array) -> Float32Array:
     return vector if norm is None else vector * read(norm)
 
 
+def head_norm(x: Float32Array, weight: Float32Array, eps: float) -> Float32Array:
+    """RMS-normalize queries or keys ``(..., heads, head_dim)``.
+
+    Each head by itself, or all of a token's together where ``weight`` has an
+    entry for each of their values.
+    """
+    if weight.size == x.shape[-1]:
+        return rms_norm(x, weight, eps, axis=-1)
+    flat = x.reshape(*x.shape[:-2], -1)
+    return rms_norm(flat, weight, eps, axis=-1).reshape(x.shape)
+
+
 def softmax(x: NDArray[np.float32], axis: int = -1) -> Float32Array:
     """Stabilized float32 softmax."""
     x = np.asarray(x, dtype=np.float32)

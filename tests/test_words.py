@@ -47,9 +47,9 @@ def test_vectors_are_the_steppers_states_less_the_average(llama_model_path) -> N
             word_vectors(gguf, tokenizer, ["q"], stop=lambda: True)
 
 
-def test_moe_models_give_embeddings_only(llama_moe_model_path) -> None:
+def test_moe_models_give_every_layer(llama_moe_model_path) -> None:
     with GGUFFile(llama_moe_model_path) as gguf:
-        assert word_vectors(gguf, CharTokenizer(64), ["ab", "cd"]).n_layers == 0
+        assert word_vectors(gguf, CharTokenizer(64), ["ab", "cd"]).n_layers == 1
 
 
 def _blobs(groups: int = 4, each: int = 12) -> tuple[np.ndarray, np.ndarray]:

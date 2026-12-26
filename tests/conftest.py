@@ -194,7 +194,7 @@ def llama_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @pytest.fixture(scope="session")
 def qwen2_moe_model_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _write_transformer_model(tmp_path_factory.mktemp("gguf") / "qwen2-moe.gguf",
-                                    arch="qwen2", moe="qwen", experts=4, n_layers=1)
+                                    arch="qwen3moe", moe="qwen", experts=4, n_layers=1)
 
 
 @pytest.fixture(scope="session")

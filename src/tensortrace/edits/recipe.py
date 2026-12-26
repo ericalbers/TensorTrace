@@ -37,34 +37,51 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .patch_table import PatchTable
-from .surgery import ChangeBlock, LowRank, Surgery, check_supported, remove_direction, scale_parts
+from .surgery import ChangeBlock, LowRank, Surgery, remove_direction, scale_parts
 
 if TYPE_CHECKING:
     from tensortrace.exec.model import ModelDesc
     from tensortrace.gguf import GGUFFile
 
-_PART = re.compile(r"L(\d+)\.([HN])(\d+)$", re.IGNORECASE)
+_PART = re.compile(r"L(\d+)\.([HNE])(\d+)$", re.IGNORECASE)
+_IN_EXPERT = re.compile(r"(L\d+\.E\d+)\.N(\d+)$", re.IGNORECASE)
 _SAMPLE = 8192              # bytes of every tensor that go into the fingerprint
 HOWS = ("set", "add", "scale")
 
 
 def part_name(kind: str, layer: int, index: int) -> str:
-    """``L16.H14`` for a head, ``L18.N2549`` for a neuron (kind ``ffn``)."""
-    return f"L{layer}.{'H' if kind == 'head' else 'N'}{index}"
+    """``L16.H14`` for a head, ``L18.N2549`` for a neuron (kind ``ffn``) and
+    ``L3.E5`` for an expert."""
+    return f"L{layer}.{ {'head': 'H', 'expert': 'E'}.get(kind, 'N')}{index}"
 
 
 def parse_part(name: str, model: "ModelDesc") -> tuple[str, int, int]:
-    """``(kind, layer, index)``, checked against the model."""
+    """``(kind, layer, index)``, checked against the model.
+
+    ``L3.E5.N12``, neuron 12 of expert 5, gives the neuron's place among all
+    of the layer's neurons, which is how it is named everywhere else.
+    """
+    inside = _IN_EXPERT.match(name.strip())
+    if inside:
+        _, layer, expert = parse_part(inside[1], model)
+        block, neuron = model.layers[layer].blocks[expert], int(inside[2])
+        if neuron >= block.width:
+            raise ValueError(f"{name}: {block.name()} has only neurons 0-{block.width - 1}")
+        return "ffn", layer, block.start + neuron
     found = _PART.match(name.strip())
     if not found:
         raise ValueError(f"{name!r} is not a part: write L16.H14 for a head "
-                         "or L18.N2549 for a neuron")
+                         "or L18.N2549 for a neuron"
+                         + (", L3.E5 for an expert or L3.E5.N12 for one of its neurons"
+                            if model.is_moe else ""))
     layer, index = int(found[1]), int(found[3])
     check_layers([layer], model)
-    kind, count = (("head", model.n_heads) if found[2].upper() == "H"
-                   else ("ffn", model.intermediate_dim))
+    kind, count = {"H": ("head", model.n_heads), "N": ("ffn", model.intermediate_dim),
+                   "E": ("expert", len(model.layers[layer].blocks))}[found[2].upper()]
+    if kind == "expert" and not count:
+        raise ValueError(f"{name}: this model has no experts")
     if index >= count:
-        what = "head" if kind == "head" else "neuron"
+        what = "neuron" if kind == "ffn" else kind
         raise ValueError(f"{name}: {what} {index} does not exist; use 0-{count - 1}")
     return kind, layer, index
 
@@ -174,7 +191,6 @@ class Patch:
     # ----------------------------------------------------------- operations
 
     def add_scale(self, model: "ModelDesc", parts: list[str], factor: float) -> dict:
-        check_supported(model)
         names = [part_name(*parse_part(p, model)) for p in parts]
         if not names:
             raise ValueError("name at least one head or neuron, such as L16.H14")
@@ -185,7 +201,6 @@ class Patch:
                       layers: list[int] | None = None, strength: float = 1.0,
                       embeddings: bool = False, whole: bool = False) -> dict:
         """Take the direction found at ``layer`` out of what ``layers`` write."""
-        check_supported(model)
         if found.fingerprint != self.fingerprint:
             raise ValueError("this direction was found in another model; "
                              "run tensortrace contrast on this one")

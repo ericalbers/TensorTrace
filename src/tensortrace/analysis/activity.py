@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable
 import numpy as np
 
 from tensortrace.exec.batch import BatchRunner
+from tensortrace.exec.experts import onto
 from tensortrace.exec.ops import as_added
 
 from .compare import LayerDiff
@@ -139,7 +140,7 @@ def word_activity(gguf: "GGUFFile", tokenizer, word: str,
     for layer, roles in enumerate(runner.model.layers):
         read = runner.stepper.read
         by_neuron[layer] = excess[layer] * (
-            as_added(read, roles.ffn_post_norm, vectors[layer]) @ read(roles.ffn_down))
+            onto(read, roles, as_added(read, roles.ffn_post_norm, vectors[layer]), excess[layer]))
         by_head[layer] = (heads[layer] * (as_added(read, roles.attn_post_norm, vectors[layer])
                                            @ read(roles.attn_o))
                           .reshape(heads[layer].shape)).sum(axis=1)

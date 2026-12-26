@@ -71,10 +71,10 @@ def test_tracing_does_not_change_results(llama_model_path) -> None:
     gguf.close()
 
 
-def test_moe_layers_trace_attention_only(qwen2_moe_model_path) -> None:
+def test_moe_layers_trace_their_experts(qwen2_moe_model_path) -> None:
     gguf, stepper, events = _trace(qwen2_moe_model_path, "a")
     stages = {edges.stage for ev in events for edges in ev.flow}
-    assert "attend" in stages and not stages & {"ffn_in", "ffn_out"}
+    assert {"attend", "ffn_in", "ffn_out"} <= stages
     gguf.close()
 
 

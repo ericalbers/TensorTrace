@@ -45,7 +45,7 @@ def test_qwen2_moe_resolution(qwen2_moe_model_path: Path) -> None:
     with GGUFFile(qwen2_moe_model_path) as gguf:
         desc = ModelDesc.from_gguf(gguf)
 
-    assert desc.architecture == "qwen2"
+    assert desc.architecture == "qwen3moe"
     assert desc.is_moe
     assert desc.n_experts == 4
     assert desc.n_experts_used == 2

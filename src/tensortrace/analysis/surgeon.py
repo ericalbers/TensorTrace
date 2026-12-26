@@ -19,8 +19,8 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from tensortrace.edits.surgery import check_supported
 from tensortrace.exec.batch import BatchRunner, generate
+from tensortrace.exec.experts import onto
 from tensortrace.exec.ops import as_added
 
 if TYPE_CHECKING:
@@ -155,7 +155,6 @@ def find_writers(found: Study, read, model, layer: int, count: int = 30) -> list
     Shares are exact: together with the embeddings, all writers' shares add up
     to 1. Negative ones work against the difference.
     """
-    check_supported(model)
     direction = found.directions[layer]
     gap = float(direction @ (found.b.streams[:, layer].mean(axis=0)
                              - found.a.streams[:, layer].mean(axis=0)))
@@ -166,8 +165,8 @@ def find_writers(found: Study, read, model, layer: int, count: int = 30) -> list
         roles = model.layers[n]
         reads = (as_added(read, roles.attn_post_norm, direction) @ read(roles.attn_o)).reshape(model.n_heads, model.head_dim)
         heads = [(g.heads[:, n].mean(axis=0) * reads).sum(axis=1) for g in (found.a, found.b)]
-        reads = as_added(read, roles.ffn_post_norm, direction) @ read(roles.ffn_down)
-        neurons = [g.neurons[:, n].mean(axis=0) * reads for g in (found.a, found.b)]
+        means = np.stack([g.neurons[:, n].mean(axis=0) for g in (found.a, found.b)])
+        neurons = means * onto(read, roles, as_added(read, roles.ffn_post_norm, direction), means)
         for kind, (one, two) in (("head", heads), ("ffn", neurons)):
             share = (two - one) / gap
             writers += [Writer(kind, n, int(i), float(one[i]), float(two[i]), float(share[i]))

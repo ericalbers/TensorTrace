@@ -75,11 +75,13 @@ class LayerPass:
     attn_out: np.ndarray | None = None     # what attention and the FFN produced,
     ffn_out: np.ndarray | None = None      # before any post-norm
 
-    def gain(self, roles, kind: str, eps: float) -> float:
-        """What the post-norm of "head" or "ffn" output multiplied it by."""
+    def gain(self, model: "ModelDesc", roles, kind: str) -> float:
+        """What "head" or "ffn" output was multiplied by, before the weights of
+        its post-norm, if it has one."""
         norm, out = ((roles.attn_post_norm, self.attn_out) if kind == "head"
                      else (roles.ffn_post_norm, self.ffn_out))
-        return 1.0 if norm is None else float(ops.rms_gain(out, eps)[0])
+        return model.residual_scale * (
+            1.0 if norm is None else float(ops.rms_gain(out, model.norm_eps)[0]))
 
 
 class PassRecorder:
@@ -118,8 +120,10 @@ class PassRecorder:
             run.attn_out = ev.values
         elif op == OpType.FFN_DOWN:
             run.ffn_out = ev.values
-        elif op == OpType.ACTIVATION and not roles.is_moe:
-            run.neurons = ev.values
+        elif op == OpType.ACTIVATION:
+            # older recordings hold only the chosen experts' neurons
+            if not roles.is_moe or len(ev.values) == self.model.intermediate_dim:
+                run.neurons = ev.values
         elif op == OpType.RESIDUAL_ADD:
             self._stream = ev.values
             if ev.tensor == roles.ffn_norm:
@@ -159,9 +163,9 @@ class _Trace:
             "residual": self.run.after}[kind] is not None
         if not done:
             self.run = None
-        self.gain = {part: self.run.gain(self.roles, part, self.model.norm_eps)
+        self.gain = {part: self.run.gain(self.model, self.roles, part)
                      if self.run is not None and (self.run.attn_out if part == "head"
-                                                  else self.run.ffn_out) is not None else 1.0
+                                                  else self.run.ffn_out) is not None else self.model.residual_scale
                      for part in ("head", "ffn")}
         {"ffn": self._neuron, "head": self._head, "residual": self._residual}[kind]()
         return ObjectTrace(kind, self.layer, self.index, done,
@@ -185,12 +189,15 @@ class _Trace:
 
     # ---------------------------------------------------------- weight reads
 
-    def _row(self, tensor: str, row: int) -> np.ndarray:
-        return self.stepper.read(tensor, (slice(row, row + 1),)).reshape(-1)
+    def _row(self, tensor: str, row: int, active: np.ndarray | None = None) -> np.ndarray:
+        return self.stepper.row(tensor, row, active)
 
-    def _column(self, tensor: str, column: int) -> np.ndarray:
-        return self.stepper.read(
-            tensor, (slice(None), slice(column, column + 1))).reshape(-1)
+    def _column(self, tensor: str, column: int, active: np.ndarray | None = None) -> np.ndarray:
+        """``active``, the layer's neurons, saves reading experts that did not run."""
+        index = (slice(None), slice(column, column + 1))
+        if active is not None and tensor in self.model.joined:
+            return self.stepper.join(tensor, index, active).reshape(-1)
+        return self.stepper.read(tensor, index).reshape(-1)
 
     def _added(self, part: str, values: np.ndarray) -> np.ndarray:
         """What a layer's output vectors amount to in the stream."""
@@ -212,14 +219,12 @@ class _Trace:
     # --------------------------------------------------------------- objects
 
     def _neuron(self) -> None:
-        if self.roles.is_moe:
-            return   # experts are only reported in aggregate
         run, layer = self.run, self.layer
         self._products(self.inputs, "residual", layer,
-                       self._row(self.roles.ffn_gate or self.roles.ffn_up, self.index),
+                       self._row(self.roles.gate or self.roles.up, self.index),
                        run and run.ffn_in)
         self._products(self.outputs, "residual", layer,
-                       self._added("ffn", self._column(self.roles.ffn_down, self.index)),
+                       self._added("ffn", self._column(self.roles.down, self.index)),
                        run and run.neurons[self.index])
 
     def _query_strength(self, layer: int, channel: int) -> np.ndarray:
@@ -271,12 +276,13 @@ class _Trace:
         for head in _top(heads, self.k):
             self.inputs.append(Link("head", layer, int(head), float(heads[head]),
                                     WEIGHT if run is None else ADDS))
-        if not self.roles.is_moe:
+        neurons = run and run.neurons
+        if run is None or neurons is not None:
             self._products(self.inputs, "ffn", layer,
-                           self._row(self.roles.ffn_down, channel) * self._share("ffn", channel),
-                           run and run.neurons)
+                           self._row(self.roles.down, channel, neurons)
+                           * self._share("ffn", channel), neurons)
             self._products(self.outputs, "ffn", layer,
-                           self._column(self.roles.ffn_gate or self.roles.ffn_up, channel),
+                           self._column(self.roles.gate or self.roles.up, channel, neurons),
                            run and run.ffn_in[channel])
 
         if layer + 1 >= self.model.n_layers:

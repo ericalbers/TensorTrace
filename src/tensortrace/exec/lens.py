@@ -40,7 +40,8 @@ def read_as_words(stepper: "ExecutionStepper", streams: np.ndarray, count: int =
     total = np.zeros(len(rows))          # sum of exp(score - peak)
     for start in range(0, vocab, chunk):
         stop = min(start + chunk, vocab)
-        scores = soft_cap(stepper.read(name, (slice(start, stop),)) @ states, model.final_cap)
+        scores = soft_cap(stepper.read(name, (slice(start, stop),)) @ states
+                          * np.float32(model.logit_scale), model.final_cap)
         top = scores.max(axis=0).astype(np.float64)
         new_peak = np.maximum(peak, top)
         total = (total * np.exp(peak - new_peak)

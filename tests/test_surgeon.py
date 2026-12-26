@@ -160,15 +160,6 @@ def test_silencing_parts_and_stacking(model) -> None:
     assert len(table.surgeries_only()) == 0 and table.surgeries_only().surgeries
 
 
-def test_mixture_of_experts_is_refused(qwen2_moe_model_path) -> None:
-    with GGUFFile(qwen2_moe_model_path) as gguf:
-        stepper, read = _reader(gguf)
-        with pytest.raises(ValueError, match="mixture"):
-            scale_parts(stepper.model, [("ffn", 0, 0)], 0.0)
-        with pytest.raises(ValueError, match="mixture"):
-            BatchRunner(gguf, CharTokenizer(VOCAB))
-
-
 def test_study_and_writers(model) -> None:
     tokenizer = CharTokenizer(VOCAB)
     found = study(model, tokenizer, A, B)

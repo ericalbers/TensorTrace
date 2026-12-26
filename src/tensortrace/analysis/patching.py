@@ -21,6 +21,7 @@ import numpy as np
 
 from tensortrace.exec import ops
 from tensortrace.exec.batch import BatchRunner
+from tensortrace.exec.experts import write_sizes
 
 from .compare import align
 
@@ -134,7 +135,7 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
 
     def effects(streams: np.ndarray) -> np.ndarray:
         h = ops.rms_norm(streams, norm, model.norm_eps, axis=-1)
-        scores = ops.soft_cap(h @ ends.T + bias, model.final_cap)
+        scores = ops.soft_cap((h @ ends.T + bias) * np.float32(model.logit_scale), model.final_cap)
         return (scores[:, 0] - scores[:, 1] - start) / (goal - start)
 
     def rerun(first: int, copies: int, prepare) -> np.ndarray:
@@ -202,7 +203,8 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
         progress(f"neurons of layer {layer}")
         change_in = np.abs(a.neurons[layer][from_] - b.neurons[layer][into + same]).max(axis=0)
         roles, read = model.layers[layer], runner.stepper.read
-        size = np.linalg.norm(ops.as_added(read, roles.ffn_post_norm, read(roles.ffn_down).T), axis=1)
+        size = (write_sizes(read, roles, change_in) if roles.blocks else np.linalg.norm(
+            ops.as_added(read, roles.ffn_post_norm, read(roles.ffn_down).T), axis=1))
         tried = [int(i) for i in np.argsort(-change_in * size)[:_NEURONS]]
         ends_here = rerun(layer, len(tried), swap(layer, lambda n: ("ffn", tried[n])))
         for index, effect, final in zip(tried, effects(ends_here), ends_here):

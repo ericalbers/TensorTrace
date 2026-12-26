@@ -75,14 +75,16 @@ def test_unfinished_layers_are_not_mixed_with_the_previous_token(ran) -> None:
     assert below.measured and _amounts(below.outputs, "head", "reads")
 
 
-def test_moe_layers_trace_without_experts(qwen2_moe_model_path) -> None:
+def test_moe_layers_trace_their_neurons(qwen2_moe_model_path) -> None:
     with GGUFFile(qwen2_moe_model_path) as gguf:
         stepper = ExecutionStepper(gguf, CharTokenizer(VOCAB))
         record = PassRecorder(stepper.model)
         for ev in stepper.run("a"):
             record.on_event(ev)
-        assert trace_object(stepper, record, "ffn", 0, 3).inputs == ()
-        assert not _amounts(trace_object(stepper, record, "residual", 0, 3).inputs, "ffn")
+        ran = int(np.argmax(np.abs(record.layers[0].neurons)))
+        assert trace_object(stepper, record, "ffn", 0, ran).outputs
+        assert _amounts(trace_object(stepper, record, "residual", 0, 3).inputs, "ffn")
+        assert trace_object(stepper, PassRecorder(stepper.model), "residual", 0, 3).outputs
 
 
 def test_focus_shows_the_linked_channels(ran) -> None:

@@ -126,12 +126,21 @@ def _apart(values: np.ndarray, member: np.ndarray) -> np.ndarray:
     """The chance that a member's value is above a non-member's (AUC).
 
     ``values`` is ``(words, ...)`` and ``member`` ``(words, groups)``; the
-    result ``(..., groups)``. Ties go by word order.
+    result ``(..., groups)``. Equal values share their ranks: where an expert
+    did not run, all its neurons are zero.
     """
+    order = np.argsort(values, axis=0, kind="stable")
+    ordered = np.take_along_axis(values, order, axis=0)
+    places = np.arange(1, len(values) + 1, dtype=np.float32).reshape(-1, *[1] * (values.ndim - 1))
+    new = np.ones(values.shape, dtype=bool)
+    new[1:] = ordered[1:] != ordered[:-1]
+    first = np.maximum.accumulate(np.where(new, places, 0), axis=0)
+    ends = np.ones(values.shape, dtype=bool)
+    ends[:-1] = new[1:]
+    last = np.minimum.accumulate(np.where(ends, places, np.float32(len(values)))[::-1],
+                                 axis=0)[::-1]
     ranks = np.empty(values.shape, dtype=np.float32)
-    np.put_along_axis(ranks, np.argsort(values, axis=0, kind="stable"),
-                      np.arange(1, len(values) + 1, dtype=np.float32).reshape(
-                          -1, *[1] * (values.ndim - 1)), axis=0)
+    np.put_along_axis(ranks, order, (first + last) / 2, axis=0)
     inside = member.sum(axis=0)
     total = np.tensordot(ranks, member.astype(np.float32), axes=(0, 0))
     return (total - inside * (inside + 1) / 2) / (inside * (len(values) - inside))

@@ -85,8 +85,6 @@ class LatentSpace:
         self.layer.setMinimumWidth(110)
         self.layer.setMaximumWidth(200)
         layers = self.shell.desc.n_layers
-        if any(roles.is_moe for roles in self.shell.desc.layers):
-            layers = 0                          # only embeddings can be read
         self.layer.setRange(0, layers)
         self.layer.setValue(layers // 4)
         self.layer.setEnabled(layers > 0)

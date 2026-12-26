@@ -425,8 +425,9 @@ class SurgeonDesk:
         stepper = ExecutionStepper(gguf, self.shell.tokenizer, max_kv=1,
                                    patch_table=table or self.table.surgeries_only())
 
-        def read(name, optional=False):
-            return None if optional and name not in gguf.tensor_infos else stepper.read(name)
+        def read(name, index=None, optional=False):
+            return (None if optional and name not in gguf.tensor_infos
+                    else stepper.read(name, index))
         return read
 
     def _job(self, what: str, work, done) -> None:

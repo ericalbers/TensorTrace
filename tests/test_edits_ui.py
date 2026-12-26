@@ -77,7 +77,7 @@ def test_editable_ops_and_labels() -> None:
     head = SphereHit(RowKind.HEAD, 3, "", (4,), 0.5, 4)
     neuron = SphereHit(RowKind.FFN, 3, "", (1724,), 0.5, 4)
     assert editable_ops(head) == (EditOp.ZERO, EditOp.SCALE, EditOp.MASK)
-    assert editable_ops(neuron, moe=True) == ()
+    assert EditOp.SET in editable_ops(neuron)
     assert editable_ops(SphereHit(RowKind.TOKEN, -1, "", (0,), 1.0, 0)) == ()
     with pytest.raises(ValueError):
         build_edit(head, EditOp.SET, 1.0, Lifetime.SESSION, P0)

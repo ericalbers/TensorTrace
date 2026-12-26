@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
+from . import experts
 from .flow import _top
 from .ops import activation_slope, as_added
 from .trace import LayerPass
@@ -33,7 +34,8 @@ if TYPE_CHECKING:
 class Part:
     """One contributor; ``amount`` is in units of the predicted token's score."""
 
-    kind: str          # "head" | "ffn" | "experts" (a whole MoE layer) | "embedding"
+    kind: str          # "head" | "ffn" | "embedding" | "experts" (a whole MoE layer,
+                       # for recordings that lack its neurons)
     layer: int
     index: int
     token: int         # the token whose stream it wrote to
@@ -181,12 +183,13 @@ class Explainer:
                       for i in range(len(by_head))]
             if layer == below:
                 break
-            if roles.is_moe:
+            if run.neurons is None:
                 amount = float(toward @ (run.after - run.mid))
                 total += amount
                 found.append(Part("experts", layer, 0, token, amount))
                 continue
-            by_neuron = (self._onto(toward, layer, "ffn", run) @ self.stepper.read(roles.ffn_down)) * run.neurons
+            by_neuron = run.neurons * experts.onto(
+                self.stepper.read, roles, self._onto(toward, layer, "ffn", run), run.neurons)
             total += float(by_neuron.sum())
             found += [Part("ffn", layer, int(i), token, float(by_neuron[i]))
                       for i in _top(by_neuron, 16)]
@@ -225,12 +228,15 @@ class Explainer:
             return self.stepper.read(name, (slice(part.index, part.index + 1),)).reshape(-1)
 
         writes = float(self._onto(toward, part.layer, "ffn", run) @ self.stepper.read(
-            roles.ffn_down, (slice(None), slice(part.index, part.index + 1))).reshape(-1))
-        up = row(roles.ffn_up)
-        if roles.ffn_gate:
-            gate = row(roles.ffn_gate)
+            roles.down, (slice(None), slice(part.index, part.index + 1))).reshape(-1))
+        up = row(roles.up)
+        if roles.gate:
+            gate = row(roles.gate)
             opened, slope = activation_slope(self.model.activation, float(gate @ run.ffn_in))
             slopes = slope * float(up @ run.ffn_in) * gate + opened * up
+            if roles.blocks:        # what the router gave its expert, taken as fixed
+                alone = opened * float(up @ run.ffn_in)
+                slopes = slopes * (float(run.neurons[part.index]) / alone if alone else 0.0)
         else:
             slopes = activation_slope(self.model.activation, float(up @ run.ffn_in))[1] * up
         return writes * slopes * self._scale(roles.ffn_norm, run.mid)
@@ -242,7 +248,7 @@ class Explainer:
         roles = self.model.layers[layer]
         norm = roles.attn_post_norm if kind == "head" else roles.ffn_post_norm
         return as_added(self.stepper.read, norm, toward) * np.float32(
-            run.gain(roles, kind, self.model.norm_eps))
+            run.gain(self.model, roles, kind))
 
     def _scale(self, norm: str, stream: np.ndarray) -> np.ndarray:
         """What an RMS norm multiplied each channel of ``stream`` by."""
@@ -259,5 +265,5 @@ class Explainer:
                     name, (slice(start, min(start + 8192, count)),)).sum(
                         axis=0, dtype=np.float64)
             self._mean_row = (total / count).astype(np.float32)
-        return self.stepper.read(name, (slice(token_id, token_id + 1),)
-                                 ).reshape(-1) - self._mean_row
+        return (self.stepper.row(name, token_id) - self._mean_row
+                ) * np.float32(self.model.logit_scale)

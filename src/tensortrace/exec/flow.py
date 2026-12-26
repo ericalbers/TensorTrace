@@ -87,25 +87,23 @@ class FlowTracer:
             edges += self._attention(layer, roles, values)
         elif op == OpType.RESIDUAL_ADD:
             self._residual = values
-        elif not roles.is_moe:  # experts are only reported in aggregate
-            if op == OpType.ACTIVATION:
-                self._neurons = values
-                gate = roles.ffn_gate or roles.ffn_up
-                edges += self._products("ffn_in", layer, "residual", "ffn", gate,
+        elif op == OpType.ACTIVATION:
+            # older recordings hold only the chosen experts' neurons
+            self._neurons = values if len(values) == (roles.width or len(values)) else None
+            if self._neurons is not None:
+                edges += self._products("ffn_in", layer, "residual", "ffn",
+                                        roles.gate or roles.up,
                                         _top(values, self.outputs), None, self._normed)
-            elif op == OpType.FFN_DOWN:
-                edges += self._products("ffn_out", layer, "ffn", "residual", roles.ffn_down,
-                                        *self._added(roles.ffn_post_norm, values), self._neurons)
+        elif op == OpType.FFN_DOWN:
+            edges += self._products("ffn_out", layer, "ffn", "residual", roles.down,
+                                    *self._added(roles.ffn_post_norm, values), self._neurons)
         ev.flow = tuple(edges)
         return ev
-
-    def _row(self, tensor: str, row: int) -> np.ndarray:
-        return self.stepper.read(tensor, (slice(row, row + 1),)).reshape(-1)
 
     def _added(self, norm: str | None, output: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The channels that a layer's output changes most, and the factor of
         each between that output and what is added to the stream."""
-        factors = np.ones(len(output), dtype=np.float32)
+        factors = np.full(len(output), self.stepper.model.residual_scale, dtype=np.float32)
         if norm is not None:
             factors = (as_added(self.stepper.read, norm, factors)
                        * rms_gain(output, self.stepper.model.norm_eps))
@@ -118,7 +116,7 @@ class FlowTracer:
             return []
         src, dst, weight = [], [], []
         for out in outputs:
-            terms = self._row(tensor, int(out)) * inputs
+            terms = self.stepper.row(tensor, int(out), inputs if src_kind == "ffn" else None) * inputs
             if factors is not None:
                 terms = terms * factors[out]
             for i in _top(terms, self.inputs):
@@ -133,7 +131,7 @@ class FlowTracer:
         busy = np.zeros(n_heads, dtype=np.float32)
         channels, factors = self._added(roles.attn_post_norm, output)
         for channel in channels:
-            terms = self._row(roles.attn_o, int(channel)).reshape(n_heads, head_dim)
+            terms = self.stepper.row(roles.attn_o, int(channel)).reshape(n_heads, head_dim)
             per_head = (terms * self._mixed).sum(axis=1) * factors[channel]
             busy += np.abs(per_head)
             for head in _top(per_head, self.inputs):

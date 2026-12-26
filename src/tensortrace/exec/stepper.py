@@ -22,6 +22,7 @@ adding it to the residual.
 
 from __future__ import annotations
 
+import re
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -29,8 +30,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 from tensortrace.gguf import GGUFFile
+from tensortrace.gguf.tensors import normalize_index
 
-from . import ops
+from . import experts, ops
 from .events import ExecPoint, OpType, StepEvent
 from .model import GEMMAS, LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
@@ -51,6 +53,30 @@ _EXPANDABLE_OPS = {
     OpType.ROUTER,
     OpType.LOGITS,
 }
+
+
+#: The kinds of expert layer that are implemented; others share or weigh their
+#: experts by rules of their own.
+EXPERT_FAMILIES = ("llama", "qwen2moe", "qwen3moe", "olmoe", "granitemoe", "granite")
+
+
+def _check_experts(model: ModelDesc, gguf: GGUFFile) -> None:
+    """Refuse an expert model whose results would be wrong."""
+    if model.architecture not in EXPERT_FAMILIES:
+        raise ValueError(
+            f"cannot execute {model.architecture}: of the mixture-of-experts models only "
+            "Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE are supported")
+    odd = [name for name in gguf.tensor_infos
+           if "exp_probs_b" in name or re.search(r"_(sh)?exps?\.bias$", name)]
+    incomplete = [lr.index for lr in model.layers if lr.is_moe and not (lr.blocks and lr.router)]
+    if gguf.metadata.get(f"{model.architecture}.expert_gating_func", 1) not in (0, 1):
+        raise ValueError(f"cannot execute {model.architecture}: its router does not use softmax")
+    if len({lr.width for lr in model.layers}) > 1:
+        raise ValueError(f"cannot execute {model.architecture}: only some of its layers have "
+                         "experts, which is not supported yet")
+    if odd or incomplete:
+        raise ValueError(f"cannot execute {model.architecture}: its expert layers are of an "
+                         f"unknown kind ({odd[0] if odd else f'layer {incomplete[0]}'})")
 
 
 class ExecutionStepper:
@@ -87,10 +113,8 @@ class ExecutionStepper:
         self.divergence_events: list = []
         self.diverged_layers: set[int] = set()
         self.model = ModelDesc.from_gguf(gguf)
-        if any("_shexp." in name for name in gguf.tensor_infos):
-            raise ValueError(
-                f"cannot execute {self.model.architecture}: its shared expert is not "
-                "implemented, and the results would be wrong without it")
+        if self.model.is_moe:
+            _check_experts(self.model, gguf)
         if self.model.architecture.startswith("gemma") and self.model.architecture not in GEMMAS:
             raise ValueError(
                 f"cannot execute {self.model.architecture}: of the Gemma family only "
@@ -157,8 +181,7 @@ class ExecutionStepper:
             found[f"{act}.residual"] = (model.hidden_dim,)
             found[f"{act}.head"] = (model.n_heads, model.head_dim)
             found[f"{act}.attention"] = (model.n_heads, model.context_length)
-            if not lr.is_moe:
-                found[f"{act}.ffn"] = (infos[lr.ffn_down].shape[1],)
+            found[f"{act}.ffn"] = (lr.width or infos[lr.ffn_down].shape[1],)
         return found
 
     # ------------------------------------------------------------------ state
@@ -265,6 +288,8 @@ class ExecutionStepper:
         Baked blocks (Part II §10.1) substitute their re-quantized bytes
         before dequantization — the file itself is never modified.
         """
+        if tensor in self.model.joined:
+            return self.join(tensor, index)
         if self.weights is not None:
             values = self.weights.read(tensor, index)
         else:
@@ -283,6 +308,27 @@ class ExecutionStepper:
             values = self.patch_table.apply(tensor, values, full)
         return values
 
+    def join(self, tensor: str, index=None, active: Float32Array | None = None) -> Float32Array:
+        """:meth:`read` for the joined weights of an expert layer (:mod:`.experts`)."""
+        roles, kind = self.model.joined[tensor]
+        slices = normalize_index(index, self.shape(tensor))[0]
+        return experts.join(self.read, roles.blocks, kind, slices, active)
+
+    def shape(self, tensor: str) -> tuple[int, ...]:
+        """A tensor's shape, also for the joined weights of an expert layer."""
+        if tensor not in self.model.joined:
+            return tuple(self.gguf.tensor_infos[tensor].shape)
+        roles, kind = self.model.joined[tensor]
+        size = (roles.width, self.model.hidden_dim)
+        return size[::-1] if kind == "down" else size
+
+    def row(self, tensor: str, row: int, active: Float32Array | None = None) -> Float32Array:
+        """One row; ``active`` is what it will be multiplied by, if that is known."""
+        index = (slice(row, row + 1),)
+        if active is not None and tensor in self.model.joined:
+            return self.join(tensor, index, active).reshape(-1)
+        return self.read(tensor, index).reshape(-1)
+
     def write(self, tensor: str, values: Float32Array,
               layer: int | None = None) -> Float32Array:
         """The single activation-write choke point.
@@ -294,7 +340,7 @@ class ExecutionStepper:
 
         Streams: ``residual`` (every write, in every layer) and, for edits of
         one object in one layer, ``act.blk.N.residual`` (the stream leaving
-        layer N), ``act.blk.N.ffn`` (its neurons, not for MoE layers) and
+        layer N), ``act.blk.N.ffn`` (its neurons) and
         ``act.blk.N.head`` (heads x head_dim, before the output projection).
         """
         if self.patch_table is not None:
@@ -357,7 +403,7 @@ class ExecutionStepper:
             r1 = min(r0 + self.logits_chunk, vocab)
             w = self.read(out_name, (slice(r0, r1),))
             logits[r0:r1] = w @ h
-        return ops.soft_cap(logits, self.model.final_cap)
+        return ops.soft_cap(logits * np.float32(self.model.logit_scale), self.model.final_cap)
 
     # ------------------------------------------------------------ execution
 
@@ -498,6 +544,7 @@ class ExecutionStepper:
         yield StepEvent(ExecPoint(-1, OpType.EMBED_LOOKUP, token_idx), model.token_embd,
                         values=x.copy())
 
+        added = np.float32(model.residual_scale)
         for lr in model.layers:
             # ---- attention ----
             h = ops.rms_norm(x, self.read(lr.attn_norm), model.norm_eps)
@@ -512,14 +559,11 @@ class ExecutionStepper:
 
             q = q.reshape(model.n_heads, model.head_dim)
             k = k.reshape(model.n_kv_heads, model.head_dim)
-            # Qwen3-style Q/K RMSNorm, applied per head before RoPE
-            # (llama.cpp llm_build_qwen3 norms each head row separately).
+            # Q/K RMSNorm before RoPE: per head in Qwen3, over all heads in OLMoE.
             if lr.attn_q_norm is not None:
-                q = ops.rms_norm(q, self.read(lr.attn_q_norm), model.norm_eps,
-                                 axis=-1)
+                q = ops.head_norm(q, self.read(lr.attn_q_norm), model.norm_eps)
             if lr.attn_k_norm is not None:
-                k = ops.rms_norm(k, self.read(lr.attn_k_norm), model.norm_eps,
-                                 axis=-1)
+                k = ops.head_norm(k, self.read(lr.attn_k_norm), model.norm_eps)
 
             # RoPE pairing layout: Llama interleaves adjacent pairs; the Qwen
             # and Gemma families use the split-half (neox) layout.
@@ -557,7 +601,7 @@ class ExecutionStepper:
                 yield StepEvent(ExecPoint(lr.index, OpType.POST_NORM, token_idx),
                                 lr.attn_post_norm, values=attn_out.copy())
 
-            x = self.write("residual", (x + attn_out).astype(np.float32), layer=lr.index)
+            x = self.write("residual", (x + attn_out * added).astype(np.float32), layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.attn_o, values=x.copy())
 
@@ -571,7 +615,7 @@ class ExecutionStepper:
                 ffn_out = ops.rms_norm(ffn_out, self.read(lr.ffn_post_norm), model.norm_eps)
                 yield StepEvent(ExecPoint(lr.index, OpType.POST_NORM, token_idx),
                                 lr.ffn_post_norm, values=ffn_out.copy())
-            x = self.write("residual", (x + ffn_out).astype(np.float32), layer=lr.index)
+            x = self.write("residual", (x + ffn_out * added).astype(np.float32), layer=lr.index)
             x = self.write(f"act.blk.{lr.index}.residual", x, layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
                             lr.ffn_norm, values=x.copy())
@@ -621,68 +665,40 @@ class ExecutionStepper:
         return d
 
     def _forward_moe(self, lr: LayerRoles, h: Float32Array, token_idx: int) -> Iterator[StepEvent]:
-        """Aggregate MoE contribution: router softmax over top-k experts.
+        """The experts that the router picks, as one row of neurons.
 
-        Spec Part II section 17: expert internals stay aggregate in the
-        initial release. Gate/up/down of the selected experts are computed per
-        expert and combined with renormalized router weights. Mixtral and
-        Qwen3 MoE work this way (tests/test_moe_parity.py compares with
-        llama.cpp); Qwen2 MoE does not, and is refused in ``__init__``.
+        The row holds every expert's neurons (:mod:`.experts`); those of the
+        experts that were not picked are zero. From ``ACTIVATION`` on, each
+        neuron is already multiplied by its expert's share.
         """
-        router = self._proj(lr.router, h, OpType.ROUTER)
-        k = max(1, min(self.model.n_experts_used or 2, self.model.n_experts or 2))
-        probs = ops.softmax(router)
-        top_k = np.argsort(-probs)[:k]
-        weights = probs[top_k]
-        weights = weights / weights.sum()
+        for op in (OpType.FFN_GATE, OpType.FFN_UP, OpType.FFN_DOWN):
+            self._proj_ctx.pop(op, None)        # nothing single to step into
+        scores = self._proj(lr.router, h, OpType.ROUTER)
+        chosen, shares = experts.route(self.model, scores[None])
         yield StepEvent(ExecPoint(lr.index, OpType.ROUTER, token_idx),
-                        lr.router, values=router.copy(), router_logits=router.copy(),
-                        selected_experts=tuple(int(e) for e in top_k))
+                        lr.router, values=scores.copy(), router_logits=scores.copy(),
+                        selected_experts=tuple(int(e) for e in chosen[0]))
 
-        out = np.zeros(self.model.hidden_dim, dtype=np.float32)
-        gates: list[Float32Array] = []
-        ups: list[Float32Array] = []
-        neurons: list[Float32Array] = []
-        for e, w in zip(top_k, weights):
-            g = self._expert_matvec(lr, "gate", int(e), h)
-            gates.append(g)
-            u = self._expert_matvec(lr, "up", int(e), h)
-            ups.append(u)
-            a = (self._activate(g) * u).astype(np.float32)
-            neurons.append(a)
-            d = self._expert_matvec(lr, "down", int(e), a)
-            out = (out + float(w) * d).astype(np.float32)
-
-        yield StepEvent(ExecPoint(lr.index, OpType.FFN_GATE, token_idx),
-                        self._expert_name(lr, "gate", 0), values=np.concatenate(gates))
-        yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
-                        self._expert_name(lr, "up", 0), values=np.concatenate(ups))
+        gates, ups, neurons = (np.zeros(lr.width, dtype=np.float32) for _ in range(3))
+        for block in lr.blocks:
+            rows, share = experts.shares_of(self.read, self.model, lr, block, h[None],
+                                            chosen, shares)
+            if not len(rows):
+                continue
+            gates[block.span] = block.weights(self.read, "gate") @ h
+            ups[block.span] = block.weights(self.read, "up") @ h
+            neurons[block.span] = (self._activate(gates[block.span]) * ups[block.span]
+                                   * share[0])
+        first = lr.blocks[0]
+        yield StepEvent(ExecPoint(lr.index, OpType.FFN_GATE, token_idx), first.gate, values=gates)
+        yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx), first.up, values=ups)
+        neurons = self.write(f"act.blk.{lr.index}.ffn", neurons, layer=lr.index)
         yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
-                        self._expert_name(lr, "gate", 0), values=np.concatenate(neurons))
+                        first.gate, values=neurons.copy())
+        out = np.zeros(self.model.hidden_dim, dtype=np.float32)
+        for block in lr.blocks:
+            if neurons[block.span].any():
+                out += block.weights(self.read, "down") @ neurons[block.span]
         yield StepEvent(ExecPoint(lr.index, OpType.FFN_DOWN, token_idx),
-                        self._expert_name(lr, "down", 0), values=out.copy())
+                        first.down, values=out.copy())
         return out
-
-    def _expert_name(self, lr: LayerRoles, kind: str, expert: int) -> str:
-        per = {"gate": lr.expert_gates, "up": lr.expert_ups, "down": lr.expert_downs}[kind]
-        if per:
-            return per[expert]
-        return {"gate": lr.ffn_gate_exps, "up": lr.ffn_up_exps, "down": lr.ffn_down_exps}[kind]
-
-    def _expert_matvec(self, lr: LayerRoles, kind: str, expert: int,
-                       x: Float32Array) -> Float32Array:
-        per = {"gate": lr.expert_gates, "up": lr.expert_ups, "down": lr.expert_downs}[kind]
-        if per:
-            name = per[expert]
-            index = None
-        else:
-            name = {"gate": lr.ffn_gate_exps, "up": lr.ffn_up_exps, "down": lr.ffn_down_exps}[kind]
-            index = (expert,)
-        info = self.gguf.tensor_infos[name]
-        out_rows = info.shape[0] if index is None else info.shape[1]
-        y = np.empty(out_rows, dtype=np.float32)
-        for r0 in range(0, out_rows, self.chunk_size):
-            r1 = min(r0 + self.chunk_size, out_rows)
-            w = self.read(name, (expert, slice(r0, r1)) if index is not None else (slice(r0, r1),))
-            y[r0:r1] = w @ x
-        return y

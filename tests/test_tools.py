@@ -178,7 +178,7 @@ def test_bad_test_files_say_what_is_wrong(tmp_path, line, hint) -> None:
         load_tests(tmp_path / "t.jsonl")
 
 
-def test_mistakes_get_json_errors(tool, llama_model_path, llama_moe_model_path, tmp_path) -> None:
+def test_mistakes_get_json_errors(tool, llama_model_path, tmp_path) -> None:
     model = llama_model_path
     tool("patch", "new", model, "p.json")
     for args, hint in (
@@ -192,7 +192,6 @@ def test_mistakes_get_json_errors(tool, llama_model_path, llama_moe_model_path, 
     assert "not a TensorTrace patch" in tool("ask", model, "--prompt", "a", "--patch",
                                              "t.txt" if (tmp_path / "t.txt").write_text("x")
                                              else "", fails=True)
-    assert "mixture-of-experts" in tool("ask", llama_moe_model_path, "--prompt", "a", fails=True)
     tool("ask", "missing.gguf", "--prompt", "a", fails=True)
     data = Patch.load("p.json")
     data.model_file = "gone.gguf"
@@ -312,7 +311,11 @@ def test_explain(tool, llama_model_path) -> None:
 
 def test_explain_a_mixture_of_experts(tool, llama_moe_model_path) -> None:
     found = tool("explain", llama_moe_model_path, "--prompt", "ab")
-    assert found["parts"] and not any("p_without" in r for r in found["parts"])
+    assert all("p_without" in r for r in found["parts"] if r["part"] != "embedding")
+    neuron = next(r["part"] for r in found["parts"] if ".N" in r["part"])
+    one, two = tool("look", llama_moe_model_path, neuron, "L0.E1", "--prompt", "ab")["parts"]
+    assert one["in"].startswith("L0.E") and two["neurons"][0] > 0 and two["words"]
+    assert all(set(row) == {"at", "text"} for row in two["in_prompt"])
 
 
 OWN = "birds: owl, crow, raven, robin, swan, duck, goose, finch, heron, stork, kite, wren\n"

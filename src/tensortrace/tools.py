@@ -520,8 +520,7 @@ def explain(session: Session, prompt: str, table=None, chat: bool = False,
         out["leads_from_layer"] = leads
     out["score"] = round(found.score, 3)
     out["parts"] = [{"part": name(p), "amount": round(p.amount, 3)} for p in found.parts]
-    if not stepper.model.is_moe:
-        _silence_each(session, stepper, run, at, wanted, other, found.parts, out["parts"], table)
+    _silence_each(session, stepper, run, at, wanted, other, found.parts, out["parts"], table)
     out["chain"] = []
     for part in found.chain:
         step: dict = {"part": name(part)}
@@ -630,6 +629,7 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
     from tensortrace.analysis.roles import LOOKS
     from tensortrace.edits.recipe import parse_part, part_name
     from tensortrace.exec import Recording
+    from tensortrace.exec.experts import find_block
     from tensortrace.exec.ops import as_added
 
     stepper = session.stepper(table, chat)
@@ -643,7 +643,12 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
     for kind, layer, index in parts:
         row: dict = {"part": part_name(kind, layer, index)}
         roles = model.layers[layer]
-        if kind == "ffn":
+        if kind == "expert":
+            row |= _expert_row(roles.blocks[index], found, layer, passes, texts, top)
+        elif kind == "ffn":
+            if roles.blocks:
+                row["in"] = part_name("expert", layer, roles.blocks.index(
+                    find_block(roles, index)))
             values = found.activity[:, layer, index].astype(np.float64)
             usual = float(np.median(values))    # one extreme word would pull the mean
             order = np.argsort(-np.abs(values - usual), kind="stable")
@@ -653,7 +658,8 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
             if special:
                 row["prefers"] = {"group": special[0].group, "apart": round(special[0].apart, 3)}
             column = as_added(stepper.read, roles.ffn_post_norm,
-                              stepper.read(roles.ffn_down)[:, index])
+                              stepper.read(roles.down, (slice(None), slice(index, index + 1))
+                                           ).reshape(-1))
             # many neurons answer to a word by going far below zero
             sign = -1.0 if values[order[0]] < 0 else 1.0
             row["when"] = "negative" if sign < 0 else "positive"
@@ -682,6 +688,19 @@ def look(session: Session, names: list[str], table=None, patch=None, chat: bool 
                 row["in_prompt"] |= _pushes(session, stepper, written, top)
         out.append(row)
     return {"parts": out}
+
+
+def _expert_row(block, found, layer: int, passes, texts, top: int) -> dict:
+    """What makes the router pick an expert: words, and tokens of the prompt."""
+    size = np.abs(found.activity[:, layer, block.span].astype(np.float32)).sum(axis=1)
+    order = np.argsort(-size, kind="stable")
+    row = {"expert": block.name(), "neurons": [block.start, block.start + block.width - 1],
+           "picked_for": f"{np.count_nonzero(size)} of {len(size)} words",
+           "words": [found.words[i] for i in order[:top] if size[i] > 0]}
+    if passes:
+        row["in_prompt"] = [{"at": t, "text": texts[t]} for t, p in enumerate(passes)
+                            if p[layer].neurons[block.span].any()]
+    return row
 
 
 def swap(session: Session, source: str, target: str, table=None, chat: bool = False,

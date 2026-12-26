@@ -99,8 +99,7 @@ def word_vectors(gguf: "GGUFFile", tokenizer, words: list[str],
                  known: WordVectors | None = None) -> WordVectors:
     """Read every word's vectors; those in ``known`` are not read again.
 
-    ``known`` must come from the same model and weights. Mixture-of-experts
-    models only give the embedding, as :class:`BatchRunner` cannot run them.
+    ``known`` must come from the same model and weights.
     """
     if not words:
         raise ValueError("enter at least one word")
@@ -126,12 +125,9 @@ def read_states(gguf, tokenizer, words, table=None, stop=lambda: False,
     ``base`` shares the decoded weights of an open model."""
     stepper = ExecutionStepper(gguf, tokenizer, patch_table=table, max_kv=1)
     model = stepper.model
-    runner = None
-    if not any(roles.is_moe for roles in model.layers):
-        runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
-                             base=base)
-    depths = len(model.layers) + 1 if runner is not None else 1
-    states = np.empty((len(words), depths, model.hidden_dim), dtype=np.float32)
+    runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
+                         base=base)
+    states = np.empty((len(words), len(model.layers) + 1, model.hidden_dim), dtype=np.float32)
     lead = tokenizer.encode(SENTENCE)
     for start in range(0, len(words), _BATCH):
         if stop():
@@ -142,10 +138,10 @@ def read_states(gguf, tokenizer, words, table=None, stop=lambda: False,
             own = ids[len(lead):] if ids[:len(lead)] == lead else ids[-1:]
             states[row, 0] = np.mean([stepper.embed(i)
                                       for i in own or ids[-1:]], axis=0)
-        if runner is not None:
-            def keep(layer, _neurons, _heads, stream, rows=slice(start, start + len(prompts))):
-                states[rows, layer + 1] = stream
-            runner.begin(prompts, keep, scores=False)
+
+        def keep(layer, _neurons, _heads, stream, rows=slice(start, start + len(prompts))):
+            states[rows, layer + 1] = stream
+        runner.begin(prompts, keep, scores=False)
     return states
 
 

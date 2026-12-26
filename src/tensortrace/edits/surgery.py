@@ -27,15 +27,20 @@ PREFIX = "Surgery: "
 
 @dataclass(frozen=True, eq=False)
 class LowRank:
-    """``weights + left @ right``; for a 1-D tensor ``right`` is ``(1, 1)``."""
+    """``weights + left @ right``; for a 1-D tensor ``right`` is ``(1, 1)``.
+
+    A tensor that holds all experts' matrices has one ``right`` for each.
+    """
 
     tensor: str
     left: np.ndarray      # (rows, k)
-    right: np.ndarray     # (k, columns)
+    right: np.ndarray     # (k, columns) or (experts, k, columns)
 
     def apply(self, values: np.ndarray, index: tuple[slice, ...]) -> np.ndarray:
         if values.ndim == 1:
             return values + (self.left[index[0]] @ self.right)[:, 0]
+        if values.ndim == 3:
+            return values + self.left[index[1]] @ self.right[index[0]][:, :, index[2]]
         return values + self.left[index[0]] @ self.right[:, index[1]]
 
 
@@ -96,10 +101,10 @@ class Surgery:
         return {change.tensor for change in self.changes}
 
 
-def check_supported(model: "ModelDesc") -> None:
-    """Raise ``ValueError`` for models whose writers are not plain matrices."""
-    if any(roles.is_moe for roles in model.layers):
-        raise ValueError("weight surgery does not support mixture-of-experts models yet")
+def _writers(roles) -> list[str]:
+    """The tensors through which a layer's neurons write; several in some
+    mixture-of-experts layers."""
+    return list(dict.fromkeys(b.down for b in roles.blocks)) or [roles.ffn_down]
 
 
 def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
@@ -114,7 +119,6 @@ def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
     surgeries already made, or ``None`` for an optional tensor that is absent. ``embeddings`` treats the token vectors the same way; where the
     model reuses them as output weights, that also changes how it scores words.
     """
-    check_supported(model)
     unit = np.asarray(direction, dtype=np.float32).reshape(-1)
     size = float(np.linalg.norm(unit))
     if not np.isfinite(size) or size < 1e-12:
@@ -124,14 +128,14 @@ def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
     for layer in layers:
         roles = model.layers[layer]
         for name, norm in ((roles.attn_o, roles.attn_post_norm),
-                           (roles.ffn_down, roles.ffn_post_norm)):
+                           *((name, roles.ffn_post_norm) for name in _writers(roles))):
             weights = read(name)
             unit = direction
             if norm is not None:        # its weights turn what the matrix writes
                 unit = direction * read(norm)
                 unit = unit / float(np.linalg.norm(unit))
             column = unit[:, None]
-            changes.append(LowRank(name, column, -strength * (unit @ weights)[None, :]))
+            changes.append(LowRank(name, column, -strength * (unit @ weights)[..., None, :]))
             bias_name = name.replace(".weight", ".bias")
             bias = read(bias_name, optional=True) if bias_name != name else None
             if bias is not None:
@@ -146,15 +150,29 @@ def remove_direction(read: Callable[..., np.ndarray], model: "ModelDesc",
 
 def scale_parts(model: "ModelDesc", parts: Iterable[tuple[str, int, int]],
                 factor: float) -> Surgery:
-    """Multiply what heads and neurons write: ``parts`` are (kind, layer, index)."""
-    check_supported(model)
+    """Multiply what heads and neurons write: ``parts`` are (kind, layer, index).
+
+    The kind "expert" stands for all neurons of one expert.
+    """
     changes, names = [], []
     for kind, layer, index in parts:
         roles = model.layers[layer]
+        names.append(f"L{layer} {'neuron' if kind == 'ffn' else kind} {index}")
+        if kind != "head" and roles.blocks:
+            block = (roles.blocks[index] if kind == "expert"
+                     else next(b for b in roles.blocks if index < b.start + b.width))
+            columns = (slice(0, block.width) if kind == "expert"
+                       else slice(index - block.start, index - block.start + 1))
+            if block.at is None:
+                changes.append(ScaleColumns(block.down, columns.start, columns.stop, factor))
+            else:
+                changes.append(ChangeBlock(
+                    block.down, (slice(block.at, block.at + 1), slice(0, model.hidden_dim),
+                                 columns), "scale", factor))
+            continue
         width = model.head_dim if kind == "head" else 1
         tensor = roles.attn_o if kind == "head" else roles.ffn_down
         changes.append(ScaleColumns(tensor, index * width, (index + 1) * width, factor))
-        names.append(f"L{layer} {'head' if kind == 'head' else 'neuron'} {index}")
     if not changes:
         raise ValueError("no heads or neurons chosen")
     shown = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")

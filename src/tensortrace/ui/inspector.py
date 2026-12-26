@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime
+from tensortrace.exec.experts import find_block
 from tensortrace.exec.trace import (
     ATTENDS, READS, WEIGHT, Link, ObjectTrace, PassRecorder, trace_object,
 )
@@ -74,9 +75,15 @@ def _feeding_tensors(hit: SphereHit, stepper: "ExecutionStepper | None"
     """(weight tensor, first row) of the weights that compute the object."""
     if hit.kind == RowKind.TOKEN:
         return []
-    if stepper is None or stepper.model.layers[hit.layer].is_moe:
+    if stepper is None:
         return [(hit.tensor, 0)]
     roles, index = stepper.model.layers[hit.layer], hit.index[0]
+    if roles.is_moe and hit.kind == RowKind.RESIDUAL:
+        return [(roles.attn_o, index)]          # and a row of every expert
+    block = find_block(roles, index) if hit.kind == RowKind.FFN else None
+    if block is not None:
+        row = (block.at or 0) * block.width + index - block.start
+        return [(block.gate, row), (block.up, row)]
     return {
         RowKind.RESIDUAL: [(roles.attn_o, index), (roles.ffn_down, index)],
         RowKind.HEAD: [(roles.attn_q, index * stepper.model.head_dim)],
@@ -110,6 +117,14 @@ def inspector_sections(
         sections.append(("Attention", [f"  reach-back weight  {_fmt_value(hit.value)}"]))
     else:
         sections.append(("Value", [f"  {_fmt_value(hit.value)}"]))
+    block = (find_block(stepper.model.layers[hit.layer], hit.index[0])
+             if stepper is not None and hit.kind == RowKind.FFN else None)
+    if block is not None:
+        ran = record.layers.get(hit.layer) if record is not None else None
+        state = ("" if ran is None or ran.neurons is None else ", which ran for this token"
+                 if ran.neurons[block.span].any() else ", which the router did not pick here")
+        sections.append(("Expert", [f"  neuron {hit.index[0] - block.start} of "
+                                    f"{block.name()}{state}"]))
 
     if trace is not None:
         note = "" if trace.measured else ": largest weights, not computed yet for this token"
@@ -213,12 +228,12 @@ _VALUE_HINTS = {EditOp.CLAMP: "low,high", EditOp.MASK: "token number",
                 EditOp.ZERO: "no value needed"}
 
 
-def editable_ops(hit: SphereHit, moe: bool = False) -> tuple[EditOp, ...]:
-    """The edits that make sense for an object (``moe``: in an expert layer)."""
+def editable_ops(hit: SphereHit) -> tuple[EditOp, ...]:
+    """The edits that make sense for an object."""
     if hit.kind == RowKind.HEAD:
         return (EditOp.ZERO, EditOp.SCALE, EditOp.MASK)   # a whole output vector, not a number
-    if hit.kind == RowKind.TOKEN or (hit.kind == RowKind.FFN and moe):
-        return ()   # expert neurons are only reported in aggregate
+    if hit.kind == RowKind.TOKEN:
+        return ()
     ops = (EditOp.SET, EditOp.ZERO, EditOp.SCALE, EditOp.ADD, EditOp.CLAMP)
     return ops + (EditOp.FREEZE,) if hit.kind == RowKind.RESIDUAL else ops
 
@@ -396,9 +411,7 @@ class InspectorPanel:
 
     def _offer_ops(self, hit: SphereHit) -> None:
         """List the edits this object supports, keeping the chosen one."""
-        moe = self.stepper is not None and hit.layer >= 0 and (
-            self.stepper.model.layers[hit.layer].is_moe)
-        ops = editable_ops(hit, moe)
+        ops = editable_ops(hit)
         if ops != tuple(self.op_combo.itemData(i) for i in range(self.op_combo.count())):
             chosen = self.op_combo.currentData()
             self.op_combo.clear()

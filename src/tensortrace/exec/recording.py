@@ -180,7 +180,8 @@ class Recording:
             return self._passes[position]
         layers = [SimpleNamespace(attn_norm=a, ffn_norm=f, is_moe=m)
                   for a, f, m in self.model["layers"]]
-        recorder = PassRecorder(SimpleNamespace(n_layers=len(layers), layers=layers))
+        recorder = PassRecorder(SimpleNamespace(
+            n_layers=len(layers), layers=layers, intermediate_dim=self.model["shape"][2]))
         if 0 <= position < len(self.starts):
             for ev in self.events[self.starts[position]:self.end_of(position) + 1]:
                 recorder.on_event(ev)
