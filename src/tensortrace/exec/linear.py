@@ -114,7 +114,7 @@ def outputs(q: Array, keys: Array, values: Array) -> Array:
 
 def finish(read: Callable, roles: "LayerRoles", eps: float, mixed: Array, gate: Array) -> Array:
     """Head outputs ``(..., heads, head_dim)``, normed and gated for the output projection."""
-    return ops.rms_norm(mixed, read(roles.ssm_norm), eps, axis=-1) * ops.silu(gate)
+    return ops.rms_norm(mixed, read(roles.ssm_norm), eps, axis=-1) * _opened(roles, gate)
 
 
 def origins(read: Callable, project: Callable, roles: "LayerRoles", eps: float, head: int,
@@ -137,7 +137,7 @@ def origins(read: Callable, project: Callable, roles: "LayerRoles", eps: float, 
     opened = ops.sigmoid(mixed)                         # silu(x) = x * sigmoid(x)
     passed = share @ (mixed * opened)
     gate = project(roles.attn_gate, h[-1:]).reshape(roles.heads, size)[head]
-    toward = (toward * read(roles.ssm_norm) * ops.silu(gate)
+    toward = (toward * read(roles.ssm_norm) * _opened(roles, gate)
               / np.sqrt(np.mean(passed * passed) + eps))
     into = share[:, None] * opened * toward             # (tokens, head_dim), before the mixing
     back = np.zeros_like(into)
@@ -145,6 +145,10 @@ def origins(read: Callable, project: Callable, roles: "LayerRoles", eps: float, 
         ago = span - 1 - j
         back[:len(back) - ago] += into[ago:] * kernel[:, j]
     return back @ matrix
+
+
+def _opened(roles: "LayerRoles", gate: Array) -> Array:
+    return ops.sigmoid(gate) if roles.sigmoid_gate else ops.silu(gate)
 
 
 def _unit(x: Array, eps: float) -> Array:

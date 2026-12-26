@@ -867,7 +867,7 @@ class TensorTraceShell(QObject):
 
     def _word_directions(self, ids: list[int]):
         """Where the stream must point to make these tokens likely."""
-        if not self._same_weights(self.shown):
+        if self.desc.streams or not self._same_weights(self.shown):
             return None
         read, desc = self.controller.stepper.read, self.desc
         scale = read(desc.output_norm)
@@ -878,6 +878,9 @@ class TensorTraceShell(QObject):
         """Fill in the Words tab, when the worker has nothing else to do."""
         recording, positions = self.shown, self.words.missing
         if not positions or self._pending or self.job_running:
+            return
+        if self.desc.streams:
+            self._status("reading layers as words is not supported yet for Qwen 4")
             return
         if not self._same_weights(recording):
             self._status("reading layers as words needs the weights this was recorded with")
@@ -1534,6 +1537,9 @@ class TensorTraceShell(QObject):
 
     def _request_traces(self, positions: list[int]) -> None:
         recording = self.shown
+        if self.desc.streams:
+            self._status("tracing a prediction is not supported yet for Qwen 4")
+            return
         if not self._same_weights(recording):
             self._status("tracing needs the weights this was recorded with: "
                          f"{recording.model['name']}, with the same surgeries")

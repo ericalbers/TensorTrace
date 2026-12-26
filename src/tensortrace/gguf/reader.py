@@ -9,7 +9,8 @@ section 16).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -23,7 +24,22 @@ from gguf.gguf_reader import GGUFReader, ReaderField
 from . import dequant
 from .tensors import Tensor
 
-__all__ = ["GGUFFile", "TensorInfo"]
+__all__ = ["GGUFFile", "TensorInfo", "parts_of"]
+
+_PART = re.compile(r"-(\d{5})-of-(\d{5})(\.gguf)$")
+
+
+def parts_of(path: str | Path) -> list[Path]:
+    """All files of a model that is split into several, or just ``path``.
+
+    They need not all exist. llama.cpp names them ``...-00001-of-00003.gguf``.
+    """
+    path = Path(path)
+    found = _PART.search(path.name)
+    if not found or int(found[2]) < 2:
+        return [path]
+    return [path.with_name(f"{path.name[:found.start()]}-{i:05d}-of-{found[2]}{found[3]}")
+            for i in range(1, int(found[2]) + 1)]
 
 
 @dataclass(frozen=True)
@@ -36,6 +52,7 @@ class TensorInfo:
     n_elements: int
     n_bytes: int
     data_offset: int
+    part: int = 0           # which of the model's files holds it
 
     @property
     def is_quantized(self) -> bool:
@@ -125,26 +142,70 @@ class GGUFFile:
     """
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self._reader = _QuickReader(self.path, mode="r")
+        self.paths = parts_of(path)
+        for i, part in enumerate(self.paths, 1):
+            if len(self.paths) > 1 and not part.is_file():
+                raise FileNotFoundError(f"this model is split into {len(self.paths)} files, and "
+                                        f"part {i} is missing: {part.name}")
+        self.path = self.paths[0]
+        self._readers = [_QuickReader(part, mode="r") for part in self.paths]
+        self._reader = self._readers[0]         # the first holds the metadata
         self.tensor_infos: dict[str, TensorInfo] = {}
-        for t in self._reader.tensors:
-            # gguf-py leaves tensor dims in on-disk (ggml) order, which is the
-            # reverse of the numpy-order value shape; reverse them here.
-            self.tensor_infos[t.name] = TensorInfo(
-                name=t.name,
-                shape=_value_shape(t.shape),
-                qtype=Q(t.tensor_type),
-                n_elements=int(t.n_elements),
-                n_bytes=int(t.n_bytes),
-                data_offset=int(t.data_offset),
-            )
+        for i, reader in enumerate(self._readers):
+            for t in reader.tensors:
+                # gguf-py leaves tensor dims in on-disk (ggml) order, which is the
+                # reverse of the numpy-order value shape; reverse them here.
+                self.tensor_infos[t.name] = TensorInfo(
+                    name=t.name,
+                    shape=_value_shape(t.shape),
+                    qtype=Q(t.tensor_type),
+                    n_elements=int(t.n_elements),
+                    n_bytes=int(t.n_bytes),
+                    data_offset=int(t.data_offset),
+                    part=i,
+                )
         self.fields: Mapping[str, Any] = {
             name: _field_value(field) for name, field in self._reader.fields.items()
         }
         self.metadata: Mapping[str, Any] = {
             name: value for name, value in self.fields.items() if not name.startswith("GGUF.")
         }
+        #: Stored matrices that are shown as the two they consist of, by name.
+        self.stacked: dict[str, tuple[str, str]] = {}
+        self._unstack()
+
+    def _unstack(self) -> None:
+        """Show matrices that Qwen 4 files store on top of each other one by one.
+
+        llama.cpp does this for speed. Rows are stored one after another, so each
+        matrix is a plain stretch of the file, and everything else can use the
+        names that it has in files that keep them apart.
+        """
+        arch = self.architecture
+        streams = int(self.get(f"{arch}.hyper_connection.count", 0))
+        heads = int(self.get(f"{arch}.ssm.time_step_rank", 0))
+        lower = {"attn_qkv_gate": ("attn_qkv", "attn_gate",
+                                   heads * int(self.get(f"{arch}.ssm.state_size", 0))),
+                 "ssm_beta_alpha": ("ssm_beta", "ssm_alpha", heads),
+                 "hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject", streams),
+                 "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject", streams)}
+        found: dict[str, TensorInfo] = {}
+        for name, info in self.tensor_infos.items():
+            layer, _, kind = name.removesuffix(".weight").rpartition(".")
+            first, second, rows = lower.get(kind, ("", "", 0))
+            total = info.shape[0]
+            if not name.startswith("blk.") or not 0 < rows < total:
+                found[name] = info
+                continue
+            each = info.n_bytes // total
+            names = (f"{layer}.{first}.weight", f"{layer}.{second}.weight")
+            for part, start, count in ((names[0], 0, total - rows), (names[1], total - rows, rows)):
+                found[part] = replace(
+                    info, name=part, shape=(count, *info.shape[1:]),
+                    n_elements=info.n_elements // total * count, n_bytes=each * count,
+                    data_offset=info.data_offset + start * each)
+            self.stacked[name] = names
+        self.tensor_infos = found
 
     # ------------------------------------------------------------------ info
 
@@ -171,7 +232,7 @@ class GGUFFile:
     def read_tensor_bytes(self, name: str) -> NDArray[np.uint8]:
         """Return a read-only uint8 view of the tensor's raw stored bytes."""
         info = self._info(name)
-        view = self._reader.data[info.data_offset : info.data_offset + info.n_bytes]
+        view = self._readers[info.part].data[info.data_offset : info.data_offset + info.n_bytes]
         view = np.asarray(view, dtype=np.uint8)
         view.flags.writeable = False
         return view
@@ -192,15 +253,14 @@ class GGUFFile:
 
     def close(self) -> None:
         """Release the mmap. The object is unusable afterwards."""
-        reader = getattr(self, "_reader", None)
-        if reader is not None:
+        for reader in getattr(self, "_readers", ()):
             data = getattr(reader, "data", None)
             if isinstance(data, np.memmap):
                 try:
                     data._mmap.close()
                 except Exception:
                     pass
-            self._reader = None
+        self._readers, self._reader = [], None
 
     def __enter__(self) -> "GGUFFile":
         return self

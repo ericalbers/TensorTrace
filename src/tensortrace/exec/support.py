@@ -13,6 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
+import numpy as np
+
+from tensortrace.gguf.reader import parts_of
+
 if TYPE_CHECKING:
     from tensortrace.exec.model import ModelDesc
     from tensortrace.gguf import GGUFFile
@@ -24,6 +28,7 @@ FAMILIES = {
     "qwen3": "Qwen3",
     "qwen35": "Qwen3.5",
     "qwen35moe": "Qwen3.5 MoE",
+    "qwen4exp": "Qwen 4 MoE",
     "gemma": "Gemma",
     "gemma2": "Gemma 2",
     "gemma3": "Gemma 3",
@@ -36,11 +41,10 @@ FAMILIES = {
 
 #: Those whose expert layers are implemented; others share or weigh their
 #: experts by rules of their own.
-EXPERT_FAMILIES = ("llama", "qwen2moe", "qwen3moe", "qwen35moe", "olmoe", "granitemoe",
+EXPERT_FAMILIES = ("llama", "qwen2moe", "qwen3moe", "qwen35moe", "qwen4exp", "olmoe", "granitemoe",
                    "granite")
 
 _NOT_LANGUAGE = {"clip": "the image part of a model, not a language model"}
-_SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 _CONVERT = ("TensorTrace opens .gguf files. Look for a GGUF version of the model, or convert "
             "the original with llama.cpp's convert_hf_to_gguf.py")
 
@@ -62,7 +66,9 @@ def check(model: "ModelDesc", gguf: "GGUFFile") -> None:
         raise ValueError(problem)
     if model.is_moe:
         _check_experts(model, gguf)
-    if model.architecture in ("qwen35", "qwen35moe"):
+    if model.architecture == "qwen4exp":
+        _check_streams(model, gguf)
+    if model.architecture in ("qwen35", "qwen35moe", "qwen4exp"):
         lost = [lr.index for lr in model.layers if not (lr.has_attention and lr.ffn_norm)
                 or not (lr.is_moe or lr.is_complete_dense)]
         if lost:
@@ -73,11 +79,24 @@ def check(model: "ModelDesc", gguf: "GGUFFile") -> None:
                          "an attention head is")
 
 
+def _check_streams(model: "ModelDesc", gguf: "GGUFFile") -> None:
+    lost = [lr.index for lr in model.layers if None in (lr.attn_mix, lr.ffn_mix)
+            or None in (lr.attn_mix.inject, lr.ffn_mix.inject)
+            or model.picks and not lr.is_linear and lr.pick_k
+            and None in (lr.pick_q, lr.pick_q_norm, lr.pick_k_norm)]
+    if model.streams < 2 or model.out_mix is None or lost:
+        raise ValueError(f"cannot execute {model.architecture}: tensors that mix its parallel "
+                         "streams are missing")
+    if model.ngram is None and np.size(gguf.get(f"{model.architecture}.ple.layers", ())):
+        raise ValueError(f"cannot execute {model.architecture}: tensors of its table of token "
+                         "sequences are missing")
+
+
 def _check_experts(model: "ModelDesc", gguf: "GGUFFile") -> None:
     if model.architecture not in EXPERT_FAMILIES:
         raise ValueError(
             f"cannot execute {model.architecture}: of the mixture-of-experts models only "
-            "Mixtral, Qwen2, Qwen3 and Qwen3.5 MoE, OLMoE and Granite MoE are supported")
+            "Mixtral, Qwen2, Qwen3, Qwen3.5 and Qwen 4 MoE, OLMoE and Granite MoE are supported")
     odd = [name for name in gguf.tensor_infos
            if "exp_probs_b" in name or re.search(r"_(sh)?exps?\.bias$", name)]
     incomplete = [lr.index for lr in model.layers if lr.is_moe and not (lr.blocks and lr.router)]
@@ -108,7 +127,7 @@ class Found:
 
     @property
     def size(self) -> int:
-        return self.path.stat().st_size if self.path.is_file() else 0
+        return sum(part.stat().st_size for part in parts_of(self.path) if part.is_file())
 
     def as_json(self) -> dict[str, Any]:
         out = {"file": str(self.path), "design": self.architecture or None,
@@ -134,16 +153,21 @@ def identify(path: str | Path) -> Found:
         return Found(path, problem=f"cannot read the file: {exc.strerror}")
     except (struct.error, KeyError, UnicodeDecodeError, OverflowError):
         return Found(path, problem="this GGUF file is damaged or incomplete")
-    split = _SPLIT.search(path.name)
-    if split and int(split[2]) > 1:
-        return Found(path, architecture, f"this model is split into {int(split[2])} files. Join "
-                     "them first with llama.cpp's llama-gguf-split --merge")
+    parts = parts_of(path)
+    missing = [part.name for part in parts if not part.is_file()]
+    if missing:
+        return Found(path, architecture, f"this model is split into {len(parts)} files, and "
+                     f"{missing[0]} is missing")
+    if path != parts[0]:
+        return Found(path, architecture or "", "this is a later part of a split model; open "
+                     f"{parts[0].name}")
     return Found(path, architecture, why_not(architecture))
 
 
 def find_models(folder: str | Path) -> list[Found]:
     """Every ``.gguf`` file in a folder; those that can be opened come first."""
-    files = [p for p in Path(folder).glob("*") if p.suffix.lower() == ".gguf" and p.is_file()]
+    files = [p for p in Path(folder).glob("*") if p.suffix.lower() == ".gguf" and p.is_file()
+             and (p == parts_of(p)[0] or not parts_of(p)[0].is_file())]
     return sorted((identify(p) for p in files),
                   key=lambda f: (f.problem is not None, f.path.name.lower()))
 

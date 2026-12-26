@@ -117,6 +117,7 @@ class Explainer:
         taken relative to that token rather than to the average one, which
         shows why the first was preferred to the second.
         """
+        self.model.needs_one_stream("explaining a prediction")
         if not recording.complete(position):
             raise ValueError(f"token {position + 1} has no prediction yet")
         passes = [recording.passes(t) for t in range(position + 1)]

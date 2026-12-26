@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from . import experts, linear, ops
+from . import experts, linear, ops, streams
 from .stepper import ExecutionStepper
 from .weights import free_memory
 
@@ -113,6 +113,8 @@ class BatchRunner:
         self.change: Callable[[str, int, np.ndarray], np.ndarray] | None = None
         self.mlp: Callable[[int, np.ndarray, np.ndarray], np.ndarray] | None = None
         self.lengths: list[int] = []
+        self._ids: list[list[int]] = []         # the tokens of every prompt so far
+        self.states: np.ndarray | None = None   # after the latest layer, all streams of each row
         self.gains: tuple = (np.float32(1.0), np.float32(1.0))
         self._cache: list[dict[int, tuple[np.ndarray, ...]]] = []
 
@@ -130,11 +132,14 @@ class BatchRunner:
     def reset(self, count: int) -> None:
         """Make room for ``count`` new prompts, with nothing read yet."""
         self.lengths = [0] * count
+        self._ids = [[] for _ in range(count)]
         self._cache = [{} for _ in range(count)]
 
     def trim(self, which: int, length: int) -> None:
         """Forget what a prompt holds after its first ``length`` tokens."""
         self.lengths[which] = length
+        if self.model.ngram is not None:
+            del self._ids[which][length:]
         self._cache[which] = {layer: tuple(a[:, :length] for a in arrays)
                               for layer, arrays in self._cache[which].items()}
 
@@ -151,6 +156,9 @@ class BatchRunner:
                 raise ValueError("a prompt is longer than the model's context")
         x = self.embed([i for ids in new for i in ids])
         counts = [len(ids) for ids in new]
+        if model.ngram is not None:
+            for p, ids in zip(which, new):
+                self._ids[p] += ids
         x = self.through(x, which, counts, on_layer, on_pass)
         for p, count in zip(which, counts):
             self.lengths[p] += count
@@ -163,27 +171,35 @@ class BatchRunner:
         ``x`` holds ``counts[i]`` new tokens of prompt ``which[i]``, one prompt
         after another. The caller updates ``lengths``.
         """
-        read, model, project = self.stepper.read, self.model, self._project
+        model, project = self.model, self._project
         ends = np.cumsum(counts)
         spans = [slice(stop - count, stop) for count, stop in zip(counts, ends)]
         last = ends - 1
         positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + count)
                                     for p, count in zip(which, counts)])
         activate = ops.ACTIVATIONS[model.activation]
+        if model.streams and x.ndim == 2:
+            x = np.repeat(x[:, None], model.streams, axis=1)
 
         for roles in model.layers[first:end]:
             if self.stop():
                 raise Stopped
-            h = ops.rms_norm(x, read(roles.attn_norm), model.norm_eps, axis=-1)
+            if model.ngram is not None and roles.index == model.ngram.layer:
+                x = x + self._sequences(x, which, spans)
+            h, shares = self._enter(x, roles.attn_norm, roles.attn_mix)
             mixed, attention = (self._linear_heads if roles.is_linear else self._heads)(
                 roles, h, which, spans, positions, on_pass is not None)
             if self.change is not None:
                 mixed = self.change("head", roles.index, mixed)
             out, attn_gain = self._normed(roles.attn_post_norm,
                                           project(roles.attn_o, mixed.reshape(len(x), -1)))
-            x = x + out
+            if shares is None:
+                x = x + out
+            else:
+                x, attn_gain = streams.add(x, out, shares), attn_gain * shares.mean(
+                    axis=1, keepdims=True)
 
-            h = ops.rms_norm(x, read(roles.ffn_norm), model.norm_eps, axis=-1)
+            h, shares = self._enter(x, roles.ffn_norm, roles.ffn_mix)
             if roles.blocks:
                 neurons, written = self._experts(roles, h, last if on_layer is not None else None)
             else:
@@ -197,16 +213,58 @@ class BatchRunner:
             if self.mlp is not None:
                 written = self.mlp(roles.index, h, written)
             out, ffn_gain = self._normed(roles.ffn_post_norm, written)
-            x = x + out
+            if shares is None:
+                x = x + out
+            else:
+                x, ffn_gain = streams.add(x, out, shares), ffn_gain * shares.mean(
+                    axis=1, keepdims=True)
+            one = x.mean(axis=1) if model.streams else x        # what everyone else sees
             if self.change is not None:
-                x = self.change("stream", roles.index, x)
+                changed = self.change("stream", roles.index, one)
+                x = x + (changed - one)[:, None] if model.streams else changed
+                one = changed
+            self.states = x
             if on_layer is not None:
                 self.gains = tuple(g if np.ndim(g) == 0 else g[last]
                                    for g in (attn_gain, ffn_gain))
-                on_layer(roles.index, neurons, mixed[last], x[last])
+                on_layer(roles.index, neurons, mixed[last], one[last])
             if on_pass is not None:
-                on_pass(roles.index, attention, x)
+                on_pass(roles.index, attention, one)
         return x
+
+    def _enter(self, x: np.ndarray, norm: str, mixer: "streams.Mixer | None"):
+        """What a part of a layer reads, and how its output is shared among streams."""
+        read, eps = self.stepper.read, self.model.norm_eps
+        if mixer is None:
+            return ops.rms_norm(x, read(norm), eps, axis=-1), None
+        if x.ndim == 2:                         # as after the embedding: all streams alike
+            x = np.repeat(x[:, None], self.model.streams, axis=1)
+        return streams.mix(read, self._project, mixer, x, eps)
+
+    def _sequences(self, x: np.ndarray, which: list[int], spans: list[slice]) -> np.ndarray:
+        """What the table of token sequences adds to every row's streams."""
+        table, read, out = self.model.ngram, self.stepper.read, np.empty_like(x)
+        for p, span in zip(which, spans):
+            count = span.stop - span.start
+            found = table.lookup(read, self._ids[p], len(self._ids[p]) - count)
+            old = self._cache[p].get("sequence")
+            out[span], kept = table.apply(read, self._project, found, x[span],
+                                          self.model.norm_eps, None if old is None else old[0][0])
+            self._cache[p]["sequence"] = (
+                kept[None] if old is None else np.concatenate([old[0], kept[None]], axis=1),)
+        return out
+
+    def _filtered(self, roles, h: np.ndarray, p: int, seen: int) -> np.ndarray | None:
+        """Which tokens the last ones of a prompt may not read (Qwen 4)."""
+        raw = self._project(roles.pick_k, h)[None]
+        key = ("picks", roles.index)
+        if key in self._cache[p]:
+            raw = np.concatenate([self._cache[p][key][0], raw], axis=1)
+        self._cache[p][key] = (raw,)
+        return streams.left_out(
+            self.stepper.read, self._project, lambda x, at: ops.rope_apply(
+                x, at, *self.stepper.rope(roles.index, seen), style=self.model.rope_style),
+            roles, self.model.picks, self.model.norm_eps, h, raw[0])
 
     def _heads(self, roles, h: np.ndarray, which: list[int], spans: list[slice],
                positions: np.ndarray, wanted: bool):
@@ -244,6 +302,10 @@ class BatchRunner:
             future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
             if model.is_windowed(roles.index):
                 future |= np.tri(queries, seen, seen - queries - model.window, dtype=bool)
+            if roles.pick_k is not None:
+                hidden = self._filtered(roles, h[span], p, seen)
+                if hidden is not None:
+                    future |= hidden
             match[:, future] = -np.inf
             weights = ops.softmax(match)
             mixed[span] = (weights @ values).transpose(1, 0, 2)
@@ -321,19 +383,19 @@ class BatchRunner:
         gain = ops.rms_gain(out, self.model.norm_eps) * scale
         return out * gain * self.stepper.read(norm), gain
 
-    def next_scores(self, streams: np.ndarray) -> np.ndarray:
-        """Next-token scores if the model ended with these streams, one per row."""
+    def next_scores(self, states: np.ndarray) -> np.ndarray:
+        """Next-token scores if the model ended with these states, one per row."""
         model = self.model
-        h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
+        h, _ = self._enter(states, model.output_norm, model.out_mix)
         scores = self._project(model.output or model.token_embd, h, self.stepper.logits_chunk)
         return ops.soft_cap(scores * np.float32(model.logit_scale), model.final_cap)
 
-    def likeliest(self, streams: np.ndarray) -> np.ndarray:
+    def likeliest(self, states: np.ndarray) -> np.ndarray:
         """The top token of :meth:`next_scores` for each row, without holding all
         scores of many rows at once."""
         model = self.model
         tensor = model.output or model.token_embd
-        h = ops.rms_norm(streams, self.stepper.read(model.output_norm), model.norm_eps, axis=-1)
+        h, _ = self._enter(states, model.output_norm, model.out_mix)
         bias, chunk = self.stepper._bias(tensor), self.stepper.logits_chunk
         best = np.full(len(h), -np.inf, dtype=np.float32)
         token = np.zeros(len(h), dtype=np.int64)

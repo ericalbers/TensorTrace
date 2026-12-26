@@ -56,6 +56,10 @@ def export_model(gguf: GGUFFile, path: str | Path, read: Callable[[str], np.ndar
     only ever holds a complete file. Returns ``None`` if ``stop()`` came true.
     """
     path = Path(path)
+    if len(gguf.paths) > 1 or gguf.stacked:
+        raise ValueError("saving an edited copy is not supported yet for models that are split "
+                         "into several files or that keep two weights in one tensor, as Qwen 4 "
+                         "does; the edits work here, and a patch file can hold them")
     if path.exists() and path.samefile(gguf.path):
         raise ValueError("choose another name: the original model is never overwritten")
     changed = set(changed)

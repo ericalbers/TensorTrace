@@ -14,7 +14,7 @@ _STEPS = ("Embed", "Norm", "Q K V", "Scores", "Softmax", "Mix values", "Project"
           "+ Residual", "Norm", "Gate", "Up", "Activate", "Down", "+ Residual",
           "Final norm", "Logits")
 _BY_OP = {
-    OpType.EMBED_LOOKUP: 0, OpType.ATTN_QKV_PROJ: 2, OpType.ATTN_SCORES: 3,
+    OpType.EMBED_LOOKUP: 0, OpType.SEQUENCE_ADD: 0, OpType.ATTN_QKV_PROJ: 2, OpType.ATTN_SCORES: 3,
     OpType.ATTN_SOFTMAX: 4, OpType.ATTN_LINEAR: 4, OpType.ATTN_VALUE_AGG: 5, OpType.ATTN_OUT_PROJ: 6,
     OpType.ROUTER: 9, OpType.FFN_GATE: 9, OpType.FFN_UP: 10, OpType.ACTIVATION: 11,
     OpType.FFN_DOWN: 12, OpType.LOGITS: 15,

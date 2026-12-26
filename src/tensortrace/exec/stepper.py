@@ -31,7 +31,7 @@ from numpy.typing import NDArray
 from tensortrace.gguf import GGUFFile
 from tensortrace.gguf.tensors import normalize_index
 
-from . import experts, linear, ops, support
+from . import experts, linear, ops, streams, support
 from .events import ExecPoint, OpType, StepEvent
 from .model import LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
@@ -177,10 +177,19 @@ class ExecutionStepper:
         def room(*sizes: tuple[int, int]) -> tuple[Float32Array, ...]:
             return tuple(np.zeros((first, n_ctx, last), dtype=np.float32) for first, last in sizes)
 
+        model = self.model
+
+        def extra(lr: LayerRoles) -> tuple[Float32Array, ...]:
+            if model.ngram is not None and lr.index == model.ngram.layer:
+                return room((1, model.streams * model.hidden_dim))
+            return room((1, model.picks.size)) if lr.pick_k else ()
+
         self._kv = {
             lr.index: room((lr.heads, lr.head_dim + 2), (lr.heads, lr.head_dim),
                            (1, self.gguf.tensor_infos[lr.attn_qkv].shape[0]))
+            + extra(lr)
             if lr.is_linear else room((lr.kv_heads, lr.head_dim), (lr.kv_heads, lr.head_dim))
+            + extra(lr)
             for lr in self.model.layers
         }
         self._kv_len = 0
@@ -509,10 +518,16 @@ class ExecutionStepper:
         yield StepEvent(ExecPoint(-1, OpType.EMBED_LOOKUP, token_idx), model.token_embd,
                         values=x.copy())
 
-        added = np.float32(model.residual_scale)
+        if model.streams:
+            x = np.repeat(x[None], model.streams, axis=0)
         for lr in model.layers:
+            if model.ngram is not None and lr.index == model.ngram.layer:
+                more = self._sequence(x)
+                x = x + more
+                yield StepEvent(ExecPoint(lr.index, OpType.SEQUENCE_ADD, token_idx),
+                                model.ngram.table, values=more.mean(axis=0))
             # ---- attention ----
-            h = ops.rms_norm(x, self.read(lr.attn_norm), model.norm_eps)
+            h, shares = self._enter(x, lr.attn_norm, lr.attn_mix)
             yield StepEvent(ExecPoint(lr.index, OpType.LAYERNORM, token_idx),
                             lr.attn_norm, values=h.copy())
 
@@ -526,12 +541,12 @@ class ExecutionStepper:
                 yield StepEvent(ExecPoint(lr.index, OpType.POST_NORM, token_idx),
                                 lr.attn_post_norm, values=attn_out.copy())
 
-            x = self.write("residual", (x + attn_out * added).astype(np.float32), layer=lr.index)
+            x = self._write_stream("residual", self._add(x, attn_out, shares), lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
-                            lr.attn_o, values=x.copy())
+                            lr.attn_o, values=self._one(x))
 
             # ---- feed-forward ----
-            h = ops.rms_norm(x, self.read(lr.ffn_norm), model.norm_eps)
+            h, shares = self._enter(x, lr.ffn_norm, lr.ffn_mix)
             yield StepEvent(ExecPoint(lr.index, OpType.LAYERNORM, token_idx),
                             lr.ffn_norm, values=h.copy())
 
@@ -540,16 +555,16 @@ class ExecutionStepper:
                 ffn_out = ops.rms_norm(ffn_out, self.read(lr.ffn_post_norm), model.norm_eps)
                 yield StepEvent(ExecPoint(lr.index, OpType.POST_NORM, token_idx),
                                 lr.ffn_post_norm, values=ffn_out.copy())
-            x = self.write("residual", (x + ffn_out * added).astype(np.float32), layer=lr.index)
-            x = self.write(f"act.blk.{lr.index}.residual", x, layer=lr.index)
+            x = self._write_stream("residual", self._add(x, ffn_out, shares), lr.index)
+            x = self._write_stream(f"act.blk.{lr.index}.residual", x, lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.RESIDUAL_ADD, token_idx),
-                            lr.ffn_norm, values=x.copy())
+                            lr.ffn_norm, values=self._one(x))
 
         self._kv_len += 1
-        self._residual = x
+        self._residual = self._one(x)
 
         # ---- output ----
-        h = ops.rms_norm(x, self.read(model.output_norm), model.norm_eps)
+        h, _ = self._enter(x, model.output_norm, model.out_mix)
         yield StepEvent(ExecPoint(model.n_layers, OpType.LAYERNORM, token_idx),
                         model.output_norm, values=h.copy())
 
@@ -558,6 +573,49 @@ class ExecutionStepper:
         self._proj_ctx[OpType.LOGITS] = (model.output or model.token_embd, h, logits.shape[0])
         yield StepEvent(ExecPoint(model.n_layers, OpType.LOGITS, token_idx),
                         model.output or model.token_embd, values=logits.copy())
+
+    # The stream between the layers is a vector, or several side by side
+    # (:mod:`.streams`). Events and edits see their average; an edit of it moves
+    # all of them alike.
+
+    def _enter(self, x: Float32Array, norm: str, mixer: "streams.Mixer | None"
+               ) -> tuple[Float32Array, Float32Array | None]:
+        """What a part of a layer reads, and how its output is shared out."""
+        if mixer is None:
+            return ops.rms_norm(x, self.read(norm), self.model.norm_eps), None
+        h, shares = streams.mix(self.read, self._rows, mixer, x[None], self.model.norm_eps)
+        return h[0], None if shares is None else shares[0]
+
+    def _add(self, x: Float32Array, out: Float32Array, shares: Float32Array | None
+             ) -> Float32Array:
+        if shares is None:
+            return (x + out * np.float32(self.model.residual_scale)).astype(np.float32)
+        return streams.add(x[None], out[None], shares[None])[0]
+
+    def _one(self, x: Float32Array) -> Float32Array:
+        return x.mean(axis=0) if self.model.streams else x.copy()
+
+    def _write_stream(self, name: str, x: Float32Array, layer: int) -> Float32Array:
+        if not self.model.streams:
+            return self.write(name, x, layer=layer)
+        if self.patch_table is None:
+            return x
+        one = x.mean(axis=0)
+        return x + (self.write(name, one.copy(), layer=layer) - one)
+
+    def _rows(self, name: str, x: Float32Array) -> Float32Array:
+        """:meth:`_matvec` for a single row, as :mod:`.streams` wants it."""
+        return self._matvec(name, x[0])[None]
+
+    def _sequence(self, x: Float32Array) -> Float32Array:
+        """What the table of token sequences adds to the streams."""
+        table, seen = self.model.ngram, self._kv_len
+        past = self._kv[table.layer][-1][0]
+        found = table.lookup(self.read, self.token_ids, len(self.token_ids) - 1)
+        more, kept = table.apply(self.read, self._rows, found, x[None], self.model.norm_eps,
+                                 past[max(0, seen - table.reach):seen])
+        past[seen] = kept[0]
+        return more[0]
 
     def _heads(self, lr: LayerRoles, h: Float32Array, position: int,
                token_idx: int) -> Iterator[StepEvent]:
@@ -587,7 +645,7 @@ class ExecutionStepper:
         k = ops.rope_apply(k, position, cos, sin, style=model.rope_style)
         v = v.reshape(lr.kv_heads, lr.head_dim)
 
-        k_cache, v_cache = self._kv[lr.index]
+        k_cache, v_cache = self._kv[lr.index][:2]
         k_cache[:, self._kv_len] = k
         v_cache[:, self._kv_len] = v
 
@@ -598,6 +656,15 @@ class ExecutionStepper:
         yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
                         lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
 
+        if lr.pick_k is not None:
+            raw = self._kv[lr.index][2][0]
+            raw[self._kv_len] = self._matvec(lr.pick_k, h)
+            hidden = streams.left_out(
+                self.read, self._rows, lambda x, at: ops.rope_apply(
+                    x, at, *self.rope(lr.index, n_pos), style=model.rope_style),
+                lr, model.picks, model.norm_eps, h[None], raw[:n_pos])
+            if hidden is not None:
+                scores = np.where(hidden[0], -np.inf, scores).astype(np.float32)
         probs = self._attend(lr.index, scores)
         yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SOFTMAX, token_idx),
                         lr.attn_q, attention_weights=probs.copy())

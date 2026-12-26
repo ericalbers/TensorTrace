@@ -303,6 +303,12 @@ def _check_tensor_parity(tensor, samples: int) -> float:
     """Return the max |mine - oracle| over sampled slices of one tensor."""
     info = tensor.info
     raw = tensor.read_bytes()
+    if info.n_elements > 2_000_000_000:         # decoding it whole would not fit in memory
+        rows, size = info.shape[0], len(raw) // info.shape[0]
+        starts = np.random.default_rng(rows).integers(0, rows - 8, max(samples, 8))
+        return max(float(np.max(np.abs(
+            tensor.dequantize((slice(int(a), int(a) + 8),))
+            - _oracle(raw[a * size:(a + 8) * size], info.qtype).reshape(8, -1)))) for a in starts)
     oracle_full = _oracle(raw, info.qtype).reshape(info.shape)
     max_err = 0.0
 

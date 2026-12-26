@@ -63,7 +63,11 @@ def test_folders_and_split_files_say_what_to_do(tmp_path: Path) -> None:
     (tmp_path / "model.safetensors").write_bytes(b"x")
     assert "convert_hf_to_gguf" in identify(tmp_path).problem
     part = _header(tmp_path / "big-00001-of-00002.gguf", "llama")
-    assert "--merge" in identify(part).problem
+    assert "big-00002-of-00002.gguf is missing" in identify(part).problem
+    later = _header(tmp_path / "big-00002-of-00002.gguf", "llama")
+    assert identify(part).problem is None
+    assert "open big-00001-of-00002.gguf" in identify(later).problem
+    assert [f.path for f in find_models(tmp_path)] == [part]
     assert identify(tmp_path / "missing.gguf").problem.startswith("cannot read")
 
 

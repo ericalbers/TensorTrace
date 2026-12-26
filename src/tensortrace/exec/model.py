@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Iterable
 import numpy as np
 
 from .experts import SHARED, Block
+from .streams import Filter, Mixer, NGram
 
 if TYPE_CHECKING:
     from tensortrace.gguf import GGUFFile
@@ -66,6 +67,8 @@ class Role(Enum):
     FFN_DOWN_SHEXP = auto()
     SHEXP_GATE = auto()       # decides how much of it is added
     ATTN_LINEAR = auto()      # a part of linear attention (Qwen3.5)
+    STREAMS = auto()          # mixes parallel streams, or adds the sequence table (Qwen 4)
+    PICK = auto()             # the filter on what attention reads (Qwen 4)
     HYBRID = auto()           # recognized-but-deferred (e.g. DeltaNet)
     UNRECOGNIZED = auto()
 
@@ -111,6 +114,15 @@ class LayerRoles:
     ssm_dt: str | None = None
     ssm_a: str | None = None
     ssm_norm: str | None = None
+    sigmoid_gate: bool = False      # opens the linear heads' gates by sigmoid (Qwen 4), not SiLU
+    # Parallel streams (:mod:`.streams`): what takes the place of the two norms.
+    attn_mix: Mixer | None = None
+    ffn_mix: Mixer | None = None
+    # The filter on what ordinary attention reads; None where there is none.
+    pick_q: str | None = None
+    pick_k: str | None = None
+    pick_q_norm: str | None = None
+    pick_k_norm: str | None = None
     #: The layer's own attention heads; layers of one model can differ.
     heads: int = 0
     kv_heads: int = 0
@@ -310,6 +322,72 @@ def _qwen35(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
     return {"rope_dim": int(gguf.get(f"{arch}.rope.dimension_count", 0) or head_dim)}
 
 
+def _qwen4(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
+           unrecognized: list[str], head_dim: int) -> dict:
+    """Qwen 4: Qwen3.5's layers between parallel streams (:mod:`.streams`)."""
+    found = _qwen35(gguf, arch, layers, roles, unrecognized, head_dim)
+    infos = gguf.tensor_infos
+
+    def claim(name: str, role: Role, layer: int) -> str | None:
+        if name not in infos:
+            return None
+        roles[name] = (role, layer)
+        if name in unrecognized:
+            unrecognized.remove(name)
+        return name
+
+    def mixer(stem: str, layer: int) -> Mixer | None:
+        parts = [claim(f"{stem}_{part}.weight", Role.STREAMS, layer)
+                 for part in ("norm", "down", "up", "inject")]
+        return Mixer(*parts) if None not in parts[:3] else None
+
+    def number(key: str) -> int:
+        return int(gguf.get(f"{arch}.{key}", 0) or 0)
+
+    ratios = gguf.get(f"{arch}.attention.compress_ratios", 0)
+    block = 0
+    for lr in layers:
+        i = lr.index
+        lr.sigmoid_gate = True
+        lr.attn_mix, lr.ffn_mix = (mixer(f"blk.{i}.hc_{part}", i) for part in ("attn", "ffn"))
+        # The norms inside the mixers stand for the layer's own, in names and events.
+        lr.attn_norm = lr.attn_mix and lr.attn_mix.norm
+        lr.ffn_norm = lr.ffn_mix and lr.ffn_mix.norm
+        ratio = int(ratios[i] if np.ndim(ratios) else ratios or 0)
+        if ratio and not lr.is_linear:
+            block = ratio
+            for part in ("q", "k"):
+                setattr(lr, f"pick_{part}",
+                        claim(f"blk.{i}.indexer.{part}_proj.weight", Role.PICK, i))
+                setattr(lr, f"pick_{part}_norm",
+                        claim(f"blk.{i}.indexer.{part}_norm.weight", Role.PICK, i))
+    out = mixer("output_hc", _LAYER_GLOBAL)
+    found |= {"streams": number("hyper_connection.count"), "out_mix": out,
+              "output_norm": out and out.norm}
+    if block:
+        found["picks"] = Filter(number("attention.indexer.head_count"),
+                                number("attention.indexer.key_length"), block,
+                                number("attention.indexer.top_k") // block)
+    where = gguf.get(f"{arch}.ple.layers")
+    if where is not None and np.size(where):
+        i = int(np.ravel(where)[0])
+        names = [claim(f"blk.{i}.ple_{part}.weight", Role.STREAMS, i) for part in
+                 ("key", "value", "norm_key", "norm_query", "norm_conv", "conv1d")]
+        table = claim("per_layer_token_embd.weight", Role.STREAMS, _LAYER_GLOBAL)
+
+        def numbers(key: str) -> tuple[int, ...]:
+            return tuple(int(x) for x in np.ravel(gguf.get(f"{arch}.ple.{key}", ())))
+        if table and None not in names:
+            longest, each = number("ple.ngram_size"), number("ple.heads_per_ngram")
+            hashes = (longest - 1) * each
+            found["ngram"] = NGram(
+                i, table, infos[table].shape[1], longest, each, number("ple.eos_token_id"),
+                numbers("layer_multipliers"), numbers("head_offsets")[:hashes],
+                numbers("head_vocab_sizes")[:hashes], number("ple.conv_kernel"), *names,
+                claim("per_layer_token_embd.scale", Role.STREAMS, _LAYER_GLOBAL))
+    return found
+
+
 #: The Gemma generations whose layers this program knows.
 GEMMAS = ("gemma", "gemma2", "gemma3")
 
@@ -378,6 +456,11 @@ class ModelDesc:
     window: int = 0
     windowed: list[bool] = field(default_factory=list)
     window_rope: tuple[float, float] | None = None      # (theta, stretch) of those layers
+    # Qwen 4 (:mod:`.streams`)
+    streams: int = 0                    # how many run side by side; 0: the usual one
+    out_mix: Mixer | None = None        # makes one of them again, for the output
+    picks: Filter | None = None
+    ngram: NGram | None = None
     token_embd: str | None = None
     output: str | None = None
     output_norm: str | None = None
@@ -399,6 +482,12 @@ class ModelDesc:
     def most_heads(self) -> int:
         """The heads of the layer that has the most."""
         return max((lr.heads for lr in self.layers), default=self.n_heads)
+
+    def needs_one_stream(self, what: str) -> None:
+        """Refuse what only makes sense where layers pass on a single stream."""
+        if self.streams:
+            raise ValueError(f"{what} is not supported yet for Qwen 4, whose layers pass on "
+                             f"{self.streams} streams instead of one")
 
     @property
     def largest_head(self) -> int:
@@ -547,7 +636,10 @@ class ModelDesc:
                    if arch.startswith("gemma") else _granite(gguf, arch)
                    if arch.startswith("granite")
                    else _qwen35(gguf, arch, layers, roles, unrecognized, head_dim)
-                   if arch in ("qwen35", "qwen35moe") else {})
+                   if arch in ("qwen35", "qwen35moe")
+                   else _qwen4(gguf, arch, layers, roles, unrecognized, head_dim)
+                   if arch == "qwen4exp" else {})
+        output_norm = special.pop("output_norm", output_norm)
 
         return cls(
             architecture=arch,
@@ -601,7 +693,12 @@ class ModelDesc:
             f"heads:          {self.n_heads} (kv: {self.n_kv_heads}, head_dim: {self.head_dim})",
             *([f"linear layers:  {len(linear)} of {self.n_layers} "
                f"(heads: {linear[0].heads}, head_dim: {linear[0].head_dim})"] if linear else []),
-            f"hidden:         {self.hidden_dim}",
+            f"hidden:         {self.hidden_dim}"
+            + (f" in {self.streams} parallel streams" if self.streams else ""),
+            *([f"sequence table: up to {self.ngram.longest} tokens, before layer "
+               f"{self.ngram.layer}"] if self.ngram else []),
+            *([f"attention reads: at most {self.picks.most} blocks of {self.picks.block} tokens"]
+              if self.picks else []),
             f"ffn:            {self.intermediate_dim}"
             + (" (gated)" if self.ffn_gated else " (non-gated)")
             + (f", experts {self.n_experts_used}/{self.n_experts}" if self.n_experts else ""),

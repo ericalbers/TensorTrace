@@ -80,6 +80,11 @@ class LayerPass:
         its post-norm, if it has one."""
         norm, out = ((roles.attn_post_norm, self.attn_out) if kind == "head"
                      else (roles.ffn_post_norm, self.ffn_out))
+        if model.streams:       # on average over the streams, each of which took its own share
+            before, after = ((self.before, self.mid) if kind == "head"
+                             else (self.mid, self.after))
+            size = float(out @ out)
+            return float((after - before) @ out) / size if size and after is not None else 1.0
         return model.residual_scale * (
             1.0 if norm is None else float(ops.rms_gain(out, model.norm_eps)[0]))
 
@@ -100,6 +105,8 @@ class PassRecorder:
         layer, op = ev.point.layer, ev.point.op
         if op == OpType.EMBED_LOOKUP:
             self._stream = ev.values
+        elif op == OpType.SEQUENCE_ADD and self._stream is not None:
+            self._stream = self._stream + ev.values
         if not 0 <= layer < self.model.n_layers:
             return
         roles = self.model.layers[layer]

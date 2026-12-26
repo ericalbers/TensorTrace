@@ -1289,6 +1289,8 @@ def _merge(args: argparse.Namespace) -> dict:
 def _pushes(session: Session, stepper, vector: np.ndarray, top: int) -> dict:
     """The next words that adding a vector to the last stream favors directly."""
     model = stepper.model
+    if model.streams:       # what the last mixing does with it depends on the other streams
+        return {}
     scores = stepper.read(model.output or model.token_embd) @ (
         vector * stepper.read(model.output_norm))
     decode, order = session.tokenizer().decode, np.argsort(-scores)

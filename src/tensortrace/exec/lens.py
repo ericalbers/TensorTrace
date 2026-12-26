@@ -26,6 +26,7 @@ def read_as_words(stepper: "ExecutionStepper", streams: np.ndarray, count: int =
     One pass over the output weights serves all rows.
     """
     model = stepper.model
+    model.needs_one_stream("reading layers as words")
     streams = np.asarray(streams, dtype=np.float32)
     size = np.sqrt(np.mean(streams * streams, axis=1, keepdims=True) + model.norm_eps)
     states = (streams / size * stepper.read(model.output_norm)).T     # (dim, rows)

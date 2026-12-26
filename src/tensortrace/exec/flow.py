@@ -85,6 +85,8 @@ class FlowTracer:
             self._mixed = values
         elif op == OpType.ATTN_OUT_PROJ and self._mixed is not None:
             edges += self._attention(layer, roles, values)
+        elif op == OpType.SEQUENCE_ADD and self._residual is not None:
+            self._residual = self._residual + values
         elif op == OpType.RESIDUAL_ADD:
             self._residual = values
         elif op == OpType.ACTIVATION:

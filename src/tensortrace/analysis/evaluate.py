@@ -182,13 +182,13 @@ def _chances(runner: BatchRunner, tokenizer, asked: list[tuple[str, list[int], s
             for ids, end, start in zip(full, ends, starts)]
     kept = {}
 
-    def keep(layer, _attention, stream):
+    def keep(layer, _attention, _stream):
         if layer == runner.model.n_layers - 1:
-            kept["stream"] = stream[np.concatenate(rows)]
+            kept["states"] = runner.states[np.concatenate(rows)]
     runner.begin(full, scores=False, on_pass=keep)
     out, at = [], 0
     for ids, start, mine in zip(full, starts, rows):
-        scores = runner.next_scores(kept["stream"][at:at + len(mine)]).astype(np.float64)
+        scores = runner.next_scores(kept["states"][at:at + len(mine)]).astype(np.float64)
         at += len(mine)
         scores -= scores.max(axis=1, keepdims=True)
         logs = scores - np.log(np.exp(scores).sum(axis=1, keepdims=True))

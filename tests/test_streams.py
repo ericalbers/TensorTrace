@@ -1,0 +1,247 @@
+"""Qwen 4 (parallel streams, the table of token sequences, the filter) against llama.cpp."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from gguf import GGUFValueType, GGUFWriter
+from test_family_parity import DIM, HEAD_DIM, HEADS, IDS, KV_HEADS, VOCAB, Ids, _llama_cpp_scores
+
+from tensortrace.edits import EditOp, EditRecord, EditScope, Lifetime, PatchTable
+from tensortrace.exec import ExecPoint, ExecutionStepper, OpType
+from tensortrace.exec.batch import BatchRunner
+from tensortrace.exec.support import find_models, identify
+from tensortrace.gguf import GGUFFile
+
+STREAMS, RANK = 3, 4
+KEY_HEADS, LINEAR_HEADS, SIZE = 3, 6, 8
+EXPERTS, WIDTH = 5, 16
+PICK_HEADS, PICK_SIZE = 5, HEAD_DIM
+LONGEST, EACH = 3, 2
+_UINT64S = (GGUFValueType.ARRAY, GGUFValueType.UINT64)
+
+
+def write(path, layers: int = 4, every: int = 2, stacked: bool = True, most: int = 64,
+          table: bool = True, ahead: int = 0, split: int = 0, seed: int = 3) -> None:
+    """``most`` tokens pass the filter, in blocks of 2; ``split`` tensors go in a file."""
+    rng = np.random.default_rng(seed)
+
+    def noise(*shape, size=0.3):
+        return (rng.standard_normal(shape) * size).astype(np.float32)
+
+    def near_one(n):
+        return (1 + 0.3 * rng.standard_normal(n)).astype(np.float32)
+
+    arch, wide = "qwen4exp", STREAMS * DIM
+    w = GGUFWriter(path, arch=arch, split_max_tensors=split)
+    w.add_context_length(64)
+    w.add_embedding_length(DIM)
+    w.add_block_count(layers + ahead)
+    w.add_head_count(HEADS)
+    w.add_head_count_kv(KV_HEADS)
+    w.add_key_length(HEAD_DIM)
+    w.add_value_length(HEAD_DIM)
+    w.add_rope_dimension_count(HEAD_DIM // 2)
+    w.add_array(f"{arch}.rope.dimension_sections", [2, 1, 1, 0])
+    w.add_rope_freq_base(10000.0)
+    w.add_layer_norm_rms_eps(1e-6)
+    w.add_vocab_size(VOCAB)
+    w.add_tokenizer_model("no_vocab")
+    w.add_expert_count(EXPERTS)
+    w.add_expert_used_count(2)
+    w.add_expert_feed_forward_length(WIDTH)
+    w.add_expert_shared_feed_forward_length(WIDTH)
+    for key, value in (
+            ("ssm.conv_kernel", 4), ("ssm.state_size", SIZE), ("ssm.group_count", KEY_HEADS),
+            ("ssm.time_step_rank", LINEAR_HEADS), ("ssm.inner_size", LINEAR_HEADS * SIZE),
+            ("full_attention_interval", every), ("hyper_connection.count", STREAMS),
+            ("hyper_connection.low_rank", RANK), ("attention.indexer.head_count", PICK_HEADS),
+            ("attention.indexer.key_length", PICK_SIZE), ("attention.indexer.top_k", most)):
+        w.add_uint32(f"{arch}.{key}", value)
+    ordinary = [(i + 1) % every == 0 or i >= layers for i in range(layers + ahead)]
+    w.add_array(f"{arch}.attention.compress_ratios", [2 * o for o in ordinary])
+    if ahead:
+        w.add_uint32(f"{arch}.nextn_predict_layers", ahead)
+    hashes, row = (LONGEST - 1) * EACH, DIM // ((LONGEST - 1) * EACH)
+    if table:
+        sizes = [11, 13, 17, 19]
+        w.add_array(f"{arch}.ple.layers", [every])
+        for key, value in (("ngram_size", LONGEST), ("heads_per_ngram", EACH),
+                           ("conv_kernel", 4), ("eos_token_id", IDS[4])):
+            w.add_uint32(f"{arch}.ple.{key}", value)
+        w.add_uint32(f"{arch}.embedding_length_per_layer_input", row)
+        for key, values in (("layer_multipliers", [23703573157769, 20109073645365, 8052911324071]),
+                            ("head_offsets", [0, 11, 24, 41]), ("head_vocab_sizes", sizes)):
+            w.add_key_value(f"{arch}.ple.{key}", values, *_UINT64S)
+        assert len(sizes) == hashes and row * hashes == DIM
+        w.add_tensor("per_layer_token_embd.weight", noise(sum(sizes), row))
+
+    def two(first, second, both, a, b):
+        return ({both: np.concatenate([a, b])} if stacked else {first: a, second: b})
+
+    w.add_tensor("token_embd.weight", noise(VOCAB, DIM))
+    w.add_tensor("output.weight", noise(VOCAB, DIM))
+    for part, values in (("norm", near_one(wide)), ("down", noise(RANK, wide)),
+                         ("up", noise(wide, RANK, size=1.0))):
+        w.add_tensor(f"output_hc_{part}.weight", values)
+    for i in range(layers + ahead):
+        tensors = {
+            "ffn_gate_inp": noise(EXPERTS, DIM), "ffn_gate_inp_shexp": noise(DIM),
+            **{f"ffn_{p}_exps": noise(EXPERTS, WIDTH, DIM) for p in ("gate", "up")},
+            **{f"ffn_{p}_shexp": noise(WIDTH, DIM) for p in ("gate", "up")},
+            "ffn_down_exps": noise(EXPERTS, DIM, WIDTH), "ffn_down_shexp": noise(DIM, WIDTH)}
+        for part in ("attn", "ffn"):
+            tensors |= {f"hc_{part}_norm": near_one(wide),
+                        f"hc_{part}_up": noise(wide, RANK, size=1.0),
+                        **two(f"hc_{part}_down", f"hc_{part}_inject", f"hc_{part}_down_inject",
+                              noise(RANK, wide), noise(STREAMS, wide))}
+        if ordinary[i]:
+            tensors |= {"attn_q": noise(2 * HEADS * HEAD_DIM, DIM),
+                        "attn_k": noise(KV_HEADS * HEAD_DIM, DIM),
+                        "attn_v": noise(KV_HEADS * HEAD_DIM, DIM),
+                        "attn_output": noise(DIM, HEADS * HEAD_DIM),
+                        "attn_q_norm": near_one(HEAD_DIM), "attn_k_norm": near_one(HEAD_DIM),
+                        "indexer.q_proj": noise(PICK_HEADS * PICK_SIZE, DIM),
+                        "indexer.k_proj": noise(PICK_SIZE, DIM),
+                        "indexer.q_norm": near_one(PICK_SIZE),
+                        "indexer.k_norm": near_one(PICK_SIZE)}
+        else:
+            rows = (2 * KEY_HEADS + LINEAR_HEADS) * SIZE
+            tensors |= {**two("attn_qkv", "attn_gate", "attn_qkv_gate",
+                              noise(rows, DIM), noise(LINEAR_HEADS * SIZE, DIM)),
+                        **two("ssm_beta", "ssm_alpha", "ssm_beta_alpha",
+                              noise(LINEAR_HEADS, DIM), noise(LINEAR_HEADS, DIM)),
+                        "ssm_conv1d": noise(rows, 4, size=0.6), "ssm_norm": near_one(SIZE),
+                        "ssm_out": noise(DIM, LINEAR_HEADS * SIZE)}
+            w.add_tensor(f"blk.{i}.ssm_dt.bias", noise(LINEAR_HEADS))
+            w.add_tensor(f"blk.{i}.ssm_a", -near_one(LINEAR_HEADS))
+        if table and i == every:
+            tensors |= {"ple_key": noise(wide, DIM), "ple_value": noise(DIM, DIM),
+                        "ple_norm_key": near_one(wide), "ple_norm_query": near_one(wide),
+                        "ple_norm_conv": near_one(wide), "ple_conv1d": noise(wide, 4, size=0.6)}
+        for part in ("enorm", "hnorm", "hc_head_norm", "hc_head_down", "hc_head_up", "eh_proj"):
+            if i >= layers:
+                tensors[f"nextn.{part}"] = {
+                    "enorm": near_one(DIM), "hnorm": near_one(wide), "hc_head_norm": near_one(wide),
+                    "hc_head_down": noise(RANK, wide), "hc_head_up": noise(wide, RANK),
+                    "eh_proj": noise(DIM, 2 * DIM)}[part]
+        for name, values in tensors.items():
+            w.add_tensor(f"blk.{i}.{name}.weight", values)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def _scores(stepper) -> np.ndarray:
+    return np.array([ev.values for ev in stepper.run("x") if ev.point.op == OpType.LOGITS])
+
+
+@pytest.mark.parametrize("case", [
+    dict(table=False), dict(), dict(stacked=False), dict(layers=8, every=4), dict(ahead=1),
+    dict(most=4), dict(most=2, seed=5)])
+def test_matches_llama_cpp(case, tmp_path) -> None:
+    path = tmp_path / "tiny.gguf"
+    write(path, **case)
+    theirs = _llama_cpp_scores(path)
+    with GGUFFile(path) as gguf:
+        ours = _scores(ExecutionStepper(gguf, Ids(VOCAB)))
+        runner = BatchRunner(gguf, Ids(VOCAB))
+        whole = runner.begin([IDS])[0]
+        other = runner.begin([IDS[:3], IDS])[1]     # prompts do not mix
+        runner.begin([IDS[:7]])                     # in pieces, with a step back in between
+        runner.trim(0, 5)
+        pieces = runner.extend([0], [IDS[5:]])[0]
+    np.testing.assert_allclose(ours, theirs, atol=0.02 * np.abs(theirs).max())
+    for scores in (whole, other, pieces):
+        np.testing.assert_allclose(scores, ours[-1], atol=1e-3 * np.abs(theirs).max())
+
+
+@pytest.fixture(scope="module")
+def tiny(tmp_path_factory):
+    path = tmp_path_factory.mktemp("qwen4") / "tiny.gguf"
+    write(path)
+    return path
+
+
+def test_a_model_in_several_files_is_one_model(tiny, tmp_path) -> None:
+    write(tmp_path / "part", split=40)
+    parts = sorted(tmp_path.glob("*.gguf"))
+    assert len(parts) > 2
+    found = find_models(tmp_path)
+    assert [f.path for f in found] == parts[:1] and found[0].problem is None
+    assert found[0].size == sum(p.stat().st_size for p in parts)
+    with GGUFFile(tiny) as whole, GGUFFile(parts[1]) as split:      # any part will do
+        assert sorted(whole.tensor_infos) == sorted(split.tensor_infos)
+        np.testing.assert_array_equal(_scores(ExecutionStepper(whole, Ids(VOCAB))),
+                                      _scores(ExecutionStepper(split, Ids(VOCAB))))
+    parts[2].unlink()
+    assert parts[2].name in identify(parts[0]).problem
+    with pytest.raises(FileNotFoundError, match=parts[2].name):
+        GGUFFile(parts[0])
+
+
+def test_going_back_to_a_checkpoint(tiny) -> None:
+    with GGUFFile(tiny) as gguf:
+        whole = _scores(ExecutionStepper(gguf, Ids(VOCAB)))
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        run, seen = stepper.run("x"), 0
+        for ev in run:
+            seen += ev.point.op == OpType.LOGITS
+            if seen == 6:
+                break
+        kept = stepper.snapshot()
+        for ev in run:
+            pass
+        stepper.restore(kept)
+        again = [ev.values for at, token in enumerate(IDS[6:], 6)
+                 for ev in stepper._forward_token(token, at, at)
+                 if ev.point.op == OpType.LOGITS]
+    np.testing.assert_allclose(again, whole[6:], atol=1e-4)
+
+
+def test_editing_the_stream_agrees_between_the_runners(tiny) -> None:
+    push = np.linspace(-1, 1, DIM, dtype=np.float32)
+    with GGUFFile(tiny) as gguf:
+        table = PatchTable()
+        table.put(EditRecord("act.blk.1.residual", (slice(0, DIM),), EditOp.ADD, push,
+                             EditScope.ACTIVATION, Lifetime.SESSION, "",
+                             ExecPoint(-1, OpType.EMBED_LOOKUP, 0)))
+        edited = _scores(ExecutionStepper(gguf, Ids(VOCAB), patch_table=table))
+        plain = _scores(ExecutionStepper(gguf, Ids(VOCAB)))
+        runner = BatchRunner(gguf, Ids(VOCAB))
+        runner.change = lambda where, layer, x: x + push if (where, layer) == ("stream", 1) else x
+        batch = runner.begin([IDS])[0]
+    assert np.abs(edited - plain).max() > 0.01
+    np.testing.assert_allclose(batch, edited[-1], atol=1e-3 * np.abs(plain).max())
+
+
+def test_heads_and_neurons_add_up_to_what_a_layer_wrote(tiny) -> None:
+    """Every stream takes its own share; the average stream takes the average share."""
+    seen = {}
+    with GGUFFile(tiny) as gguf:
+        runner = BatchRunner(gguf, Ids(VOCAB))
+        runner.begin([IDS], lambda layer, neurons, heads, stream: seen.update(
+            {layer: (neurons * runner.gains[1], heads * np.reshape(runner.gains[0], (-1, 1, 1)),
+                     stream)}))
+        from tensortrace.exec.experts import onto
+        read, roles = runner.stepper.read, runner.model.layers[3]
+        neurons, heads, stream = seen[3]
+        way = np.linspace(-1, 1, DIM, dtype=np.float32)
+        wrote = (float((neurons[0] * onto(read, roles, way, neurons[0])).sum())
+                 + float(way @ read(roles.attn_o) @ heads[0].reshape(-1)))
+    assert wrote == pytest.approx(float(way @ (stream - seen[2][2])[0]), rel=1e-3)
+
+
+def test_what_needs_one_stream_says_so(tiny, tmp_path) -> None:
+    from tensortrace.analysis.patching import patch_activity
+    from tensortrace.exec.lens import read_as_words
+    from tensortrace.gguf.export import export_model
+    with GGUFFile(tiny) as gguf:
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        with pytest.raises(ValueError, match="Qwen 4"):
+            read_as_words(stepper, np.ones((1, DIM), np.float32))
+        with pytest.raises(ValueError, match="Qwen 4"):
+            patch_activity(gguf, Ids(VOCAB), "a", "b")
+        with pytest.raises(ValueError, match="not supported yet"):
+            export_model(gguf, tmp_path / "copy.gguf", stepper.read, [])

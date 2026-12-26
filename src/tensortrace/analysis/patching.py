@@ -104,6 +104,7 @@ def patch_activity(gguf: "GGUFFile", tokenizer, source: str, target: str,
     runner = BatchRunner(gguf, tokenizer, patch_table=table, stop=stop, keep_weights=True,
                          base=base)
     model = runner.model
+    model.needs_one_stream("copying activity between prompts")
     a, b = (_watch(runner, tokenizer.encode(p)) for p in (source, target))
     wanted = int(np.argmax(a.scores)) if wanted is None else wanted
     other = int(np.argmax(b.scores)) if other is None else other

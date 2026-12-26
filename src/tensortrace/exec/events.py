@@ -33,6 +33,7 @@ class OpType(Enum):
     LOGITS = auto()
     ATTN_LINEAR = auto()      # the weights that linear attention amounts to (Qwen3.5)
     POST_NORM = auto()        # what attention or the FFN adds, normalized first (Gemma 2, 3)
+    SEQUENCE_ADD = auto()     # what a table holds for the last few tokens (Qwen 4)
 
 
 #: The events whose ``attention_weights`` are what each head takes of each token.

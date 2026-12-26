@@ -187,10 +187,10 @@ def _looks(runner: BatchRunner, singles: list[int]):
     ends = np.cumsum(lengths)
     rows = np.concatenate([np.arange(end - size + 3, end) for end, size in zip(ends, lengths)])
     rows = rows[::max(1, len(rows) // 100)]
-    streams = np.empty((model.n_layers, len(rows), model.hidden_dim), dtype=np.float32)
+    states = []
 
-    def keep(layer, attention, stream):
-        streams[layer] = stream[rows]
+    def keep(layer, attention, _stream):
+        states.append(runner.states[rows])
         parts = []
         attention = [ops.attention_shares(weights) for weights in attention]
         many = len(attention[0])
@@ -204,8 +204,10 @@ def _looks(runner: BatchRunner, singles: list[int]):
         looks[layer, :many, 4] = attention[-1][:, at, at - n + 1].mean(axis=1)
     runner.begin(prompts, scores=False, on_pass=keep)
     embedded = runner.embed(np.concatenate(texts)[rows])
-    every = np.concatenate([embedded[None], streams])           # one pass over the vocabulary
-    words = runner.likeliest(every.reshape(-1, model.hidden_dim)).reshape(len(every), -1)
+    if model.streams:
+        embedded = np.repeat(embedded[:, None], model.streams, axis=1)
+    every = np.concatenate([embedded, *states])                 # one pass over the vocabulary
+    words = runner.likeliest(every).reshape(model.n_layers + 1, -1)
     return looks, (words == words[-1]).mean(axis=1)
 
 
