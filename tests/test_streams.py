@@ -449,7 +449,8 @@ def test_the_hops_are_the_slope_of_what_they_explain(tiny) -> None:
 def test_what_a_part_does_is_what_silencing_it_shows(tiny) -> None:
     """The numbers without a part come from running on from its layer, streams and all."""
     from tensortrace.edits.recipe import parse_part, scale_parts
-    from tensortrace.tools import Session, _chance, explain
+    from tensortrace.tools import Session
+    from tensortrace.tools.explain import _chance, explain
     with Session(tiny) as session:
         gguf = session.gguf
         session._tokenizers[False] = Ids(VOCAB)

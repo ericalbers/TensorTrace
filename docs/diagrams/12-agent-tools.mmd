@@ -21,7 +21,7 @@ flowchart TD
     eval -->|"score too low:<br/>patch undo, try another"| patch
     eval -->|"good, also on fresh prompts"| export["patch export<br/>new GGUF file"]
 
-    session["Session (tools.py)<br/>the open model, its decoded weights, earlier results"]
+    session["Session (tools/base.py)<br/>the open model, its decoded weights, earlier results"]
     session -.->|"one command, or kept open by serve"| learn
     session -.-> eval
     session -.-> sweep

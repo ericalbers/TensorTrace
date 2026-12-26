@@ -51,7 +51,16 @@ and always writes one file, also for a model that is split into several.
 ```text
 tensortrace/
 ├── cli.py                  # all commands
-├── tools.py                # ask, contrast, patch, eval, explain...: JSON for agents
+├── tools/                  # the JSON commands for scripts and agents
+│   ├── __init__.py         # COMMANDS: every command, and carrying one out
+│   ├── base.py             # Session (the open model); reading and checking input
+│   ├── sampling.py         # answers drawn at random
+│   ├── ask.py              # ask, contrast, swap, steer
+│   ├── explain.py          # explain, survey, look
+│   ├── evaluate.py         # eval, search, sweep, log
+│   ├── concepts.py         # concepts, circuit
+│   ├── patch.py            # patch
+│   └── merge.py            # align, merge
 ├── serve.py                # the same tools over MCP
 ├── gguf/
 │   ├── reader.py           # GGUFFile: header, metadata, tensor index

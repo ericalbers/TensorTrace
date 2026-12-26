@@ -131,7 +131,7 @@ inside the function, to avoid a circular import.
 | comparing two models | `analysis/common_ground.py`, `ui/common_ground.py` |
 | merging two models | `analysis/average.py` for fine-tunes of one model; otherwise `exec/child.py`, `exec/vocabulary.py`, `analysis/merge.py` |
 | what layers, heads and neurons respond to | `analysis/roles.py`, `ui/layer_roles.py` |
-| the command line | `cli.py`; the JSON commands for agents are in `tools.py`, served over MCP by `serve.py` |
+| the command line | `cli.py`; the JSON commands for agents are in `tools/`, served over MCP by `serve.py` |
 | patch files and their scores | `edits/recipe.py`, `analysis/evaluate.py`, `analysis/attempts.py` |
 
 ## 4. One token through the model
@@ -855,8 +855,10 @@ The Latent space tab uses the same `BatchRunner` to read many words at once
 
 ## 9. The agent tools and two models
 
-The JSON commands are functions in `tools.py`. Each gets a `Session`, prints one JSON object, and
-is offered over MCP by `serve.py` (all but `merge`). An agent goes round this loop:
+The JSON commands are in `tools/`, one file per group. A command `x` has `add_x` (its options), `run_x`
+(checks the input before the model is loaded) and the function that does the work; `COMMANDS` in
+`tools/__init__.py` lists them, so a new command needs a line there. Each gets a `Session`, prints one
+JSON object, and is offered over MCP by `serve.py` (all but `merge`). An agent goes round this loop:
 
 ```mermaid
 %% The loop that a script or an LLM agent goes through with the JSON commands.
@@ -882,7 +884,7 @@ flowchart TD
     eval -->|"score too low:<br/>patch undo, try another"| patch
     eval -->|"good, also on fresh prompts"| export["patch export<br/>new GGUF file"]
 
-    session["Session (tools.py)<br/>the open model, its decoded weights, earlier results"]
+    session["Session (tools/base.py)<br/>the open model, its decoded weights, earlier results"]
     session -.->|"one command, or kept open by serve"| learn
     session -.-> eval
     session -.-> sweep
