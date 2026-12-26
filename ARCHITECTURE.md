@@ -134,7 +134,7 @@ tensortrace/
 │   ├── evaluate.py         # scoring a patch on test prompts
 │   ├── attempts.py         # the log of scored patches
 │   ├── words.py, latent.py # word vectors and projections
-│   ├── trails.py           # what each head and neuron added to a token's path
+│   ├── trails.py           # what each head and neuron added to the path of a token or a typed word
 │   ├── parts.py            # one head or neuron: what is known of it, and a run without it
 │   ├── activity.py         # which neurons and heads write a word's vector
 │   ├── common_ground.py    # two models: which layers correspond, and a map between them

@@ -14,7 +14,7 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QSlider, QSpinBox, QTableWidget,
+    QAbstractItemView, QComboBox, QHBoxLayout, QLabel, QLineEdit, QSlider, QSpinBox, QTableWidget,
     QTableWidgetItem, QToolTip, QVBoxLayout, QWidget,
 )
 
@@ -223,9 +223,29 @@ class VectorView(_View):
         self.header.addWidget(self.count)
         self._add_layer_slider()
         self.header.addStretch(1)
-        self.note = QLabel()                # a line of its own: it is long
+        self.typed = None                   # WordPaths shown in place of the run
+        self._typed_at = (0, 0)             # word, layer
+        self.on_typed = None                # callable(text): words were entered, or cleared
+        self.on_word = None                 # callable(number): another of them was clicked
+        self.word_edit = QLineEdit()
+        self.word_edit.setPlaceholderText("the run, or type: Plant, Animal")
+        self.word_edit.setFixedWidth(240)
+        self.word_edit.setClearButtonEnabled(True)
+        self.word_edit.setToolTip(
+            "Enter one or more words, with commas between, to see their vectors and what\n"
+            "built them, compared with the average word. No run is needed.\n"
+            "Clear the box to go back to the run.")
+        self.word_edit.returnPressed.connect(
+            lambda: self.on_typed and self.on_typed(self.word_edit.text()))
+        self.word_edit.textChanged.connect(
+            lambda text: self.show_typed(None) if self.typed and not text else None)
+        second = QHBoxLayout()
+        second.addWidget(QLabel("Words:"))
+        second.addWidget(self.word_edit)
+        self.note = QLabel()                # it is long
         self.note.setWordWrap(True)
-        self._outer.addWidget(self.note)
+        second.addWidget(self.note, 1)
+        self._outer.addLayout(second)
         self.canvas = Canvas(self)
         self._outer.addWidget(self.canvas, 1)
         self._turn, self._tilt, self._zoom = 0.6, 0.35, 1.0
@@ -274,9 +294,35 @@ class VectorView(_View):
 
     # ------------------------------------------------------------- content
 
+    def show_typed(self, paths) -> None:
+        """Show typed words (``WordPaths``), or the run again with ``None``."""
+        self.typed = paths
+        if paths is not None:
+            self._typed_at = (0, len(paths.model["layers"]) - 1)
+        self.show_moment(self._given)
+        if paths is None and self.on_trails is not None:
+            self.on_trails()                # the run's may be missing
+
+    def _seek(self, position: int, layer: int) -> None:
+        if self.typed is None:
+            super()._seek(position, layer)
+            return
+        other = position != self._typed_at[0]
+        self._typed_at = (position, max(layer, 0))
+        self.show_moment(self._given)
+        if other and self.on_word is not None:
+            self.on_word(position)
+
+    @property
+    def _last(self) -> int:
+        """The last token to draw: the current one, but all of typed words."""
+        return self.moment.position if self.typed is None else len(self.typed.starts) - 1
+
     def show_moment(self, moment: Moment | None) -> None:
         self._given = self.moment = moment
-        if (moment is not None and self.mode.currentData() == "step"
+        if self.typed is not None:
+            self.moment = Moment(self.typed, *self._typed_at)
+        elif (moment is not None and self.mode.currentData() == "step"
                 and moment.finished not in (None, moment.position)):
             # what moved a vector is known only once its token is finished
             self.moment = Moment(moment.recording, moment.finished, moment.n_layers - 1,
@@ -316,6 +362,7 @@ class VectorView(_View):
                             full=ends, color=SHOWN, label=f"after layer {layer}",
                             position=m.position, front=True, a_side=False)]
         behind = ("" if m is self._given else
+                  f"“{m.name(m.position)}” against the average word · " if self.typed else
                   f"token {m.position + 1} {m.name(m.position)}, the last finished one · ")
         self.note.setText(f"{behind}the pieces drawn make up {1 - trail.rest(self.count.value()):.0%} "
                           f"of this step · this picture keeps {self._fit.kept:.0%} of it")
@@ -326,7 +373,7 @@ class VectorView(_View):
         arrows = self.mode.currentData() == "arrows"
         shape = (lambda v: v) if raw else unit
         done = sum(1 for p in range(len(m.recording.starts)) if m.recording.complete(p))
-        fitted = range(max(done, m.position + 1)) if done else range(m.position + 1)
+        fitted = range(max(done, m.position + 1))
         paths = {p: path(m.recording, p) for p in fitted}
         others = {}
         if m.diff is not None:
@@ -359,7 +406,8 @@ class VectorView(_View):
             # each point is what the stream would be with only those pushes added
             self._drawn = [(trail, self._fit(shape(trail.points(self.count.value()))))
                            for trail in self._reached()]
-        self.note.setText(f"this picture keeps {self._fit.kept:.0%} of the differences · "
+        self.note.setText(("against the average word · " if self.typed else "")
+                          + f"this picture keeps {self._fit.kept:.0%} of the differences · "
                           "drag to turn, wheel to zoom, click to go there")
 
         def add(vectors, position, color, label, front, a_side=False):
@@ -375,7 +423,7 @@ class VectorView(_View):
                     points=points, layers=layers[seen], full=vectors[seen], color=color,
                     label=label, position=position, front=front, a_side=a_side))
 
-        for p in range(m.position + 1):
+        for p in range(self._last + 1):
             if p in others and p != m.position and not np.array_equal(
                     others[p], paths[p], equal_nan=True):
                 add(others[p], p, OTHER.darker(170), "", False, True)
@@ -503,6 +551,9 @@ class VectorView(_View):
 
     def _legend(self, painter) -> None:
         entries = [(SHOWN, "current token"), (MUTED, "earlier tokens")]
+        if self.typed:
+            entries = [(SHOWN, f"“{self.moment.name(self.moment.position)}”"),
+                       (MUTED, "other words: click one to see its trails")][:len(self.typed.starts)]
         if any(line["a_side"] for line in self._lines):
             entries.insert(1, (OTHER, "same token in recording A"))
         if any(line["layers"] is None for line in self._lines):
@@ -567,16 +618,19 @@ class VectorView(_View):
         vector, position = line["full"][i], line["position"]
         where = "embedding" if layer < 0 else f"after layer {layer}"
         side = "A, " if line["a_side"] else ""
-        text = (f"{side}token {position + 1} {line['label'] or m.name(position)}, {where}\n"
+        name = (f"“{m.name(position)}”" if self.typed else
+                f"{side}token {position + 1} {line['label'] or m.name(position)}")
+        text = (f"{name}, {where}\n"
                 f"length {np.linalg.norm(vector):.1f}")
-        peers = [(p, path(m.recording, p)[layer + 1]) for p in range(m.position + 1)
+        peers = [(p, path(m.recording, p)[layer + 1]) for p in range(self._last + 1)
                  if line["a_side"] or p != position]
         peers = [(p, v) for p, v in peers if np.isfinite(v[0])]
         if peers:
             likeness = similarity(vector, np.stack([v for _, v in peers]))
             for j in np.argsort(-likeness)[:3]:
                 p = peers[j][0]
-                text += f"\n{likeness[j]:+.2f} similar to token {p + 1} {m.name(p)}"
+                text += (f"\n{likeness[j]:+.2f} similar to "
+                         + ("" if self.typed else f"token {p + 1} ") + m.name(p))
         return text
 
     def clicked(self, at: QPointF) -> None:
@@ -587,7 +641,7 @@ class VectorView(_View):
             if push is None or push.kind == "sequence":
                 self._seek(self.moment.position, trail.layer)
                 return
-            if self.moment is not self._given:      # the dossier tells about the timeline's token
+            if self.typed is None and self.moment is not self._given:      # the dossier tells about the timeline's token
                 self._seek(self.moment.position, trail.layer)
             self._picked = (push.kind, trail.layer, push.index)
             self.canvas.update()

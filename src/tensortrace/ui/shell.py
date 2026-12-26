@@ -49,7 +49,8 @@ from tensortrace.edits import (
 )
 from tensortrace.edits.surgery import PREFIX
 from tensortrace.analysis import InterventionLog, layer_diff, path
-from tensortrace.analysis.trails import trails
+from tensortrace.analysis.trails import read_word_paths, trails
+from tensortrace.analysis.words import parse_words
 from tensortrace.exec import read_as_words
 from tensortrace.gguf import GGUFFile
 from tensortrace.scene import (
@@ -92,6 +93,8 @@ except ImportError:  # pragma: no cover - Qt is optional at import time
 
 _ROWS = {"residual": RowKind.RESIDUAL, "ffn": RowKind.FFN, "head": RowKind.HEAD}
 
+#: More typed words than this would crowd the Vectors tab.
+MOST_TYPED = 8
 _PLAY_TEXT = "▶ Play (F6)"
 _PAUSE_TEXT = "❚❚ Pause (F6)"
 
@@ -275,6 +278,8 @@ class TensorTraceShell(QObject):
         self.vectors.words = self._word_directions
         self.vectors.on_part = self._inspect_part
         self.vectors.on_trails = self._trails_wanted
+        self.vectors.on_typed = self._read_typed
+        self.vectors.on_word = self._list_typed
         self._trails_job = False
         self.surgeon = SurgeonDesk(self)
         self.latent = LatentSpace(self)
@@ -675,6 +680,43 @@ class TensorTraceShell(QObject):
             self.stop_job()
         self._sync_views()
 
+    def _read_typed(self, text: str) -> None:
+        """Show the vectors of words typed in the Vectors tab, and what built them."""
+        words = [word for word, _ in parse_words(text)]
+        if not words:
+            self.vectors.show_typed(None)
+            return
+        cut, words = len(words) > MOST_TYPED, words[:MOST_TYPED]
+        made = tuple(self.patch_table.surgeries)
+        table, usual = self.patch_table.surgeries_only(), self.word_light.usual
+
+        def done(found, error: str) -> None:
+            self.vectors.say(error)
+            if error:
+                self._status(error)
+                return
+            paths, by_word = found
+            self.vectors.trails[paths] = by_word
+            self.word_light.take(paths.words[0], made)
+            self.word_light.recolor()
+            if self.word_light.stale:
+                self._status("the weights changed meanwhile: press Enter to read the words again")
+                return
+            self.vectors.show_typed(paths)
+            self._status(f"only the first {MOST_TYPED} words are shown" if cut else
+                         "drag the Layer slider, click a trail for its dossier, "
+                         "or clear the box to go back to the run")
+        if not self.run_job("reading words", lambda progress, stop: read_word_paths(
+                self.gguf, self.tokenizer, words, table, stop, progress, usual), done):
+            self._status("something is still running: pause or stop it first")
+
+    def _list_typed(self, number: int) -> None:
+        """The Word panel and the dossier follow the word that is chosen."""
+        self.word_light.take(self.vectors.typed.words[number],
+                             tuple(self.patch_table.surgeries))
+        self.word_light.recolor()
+        self.dossier.refresh()
+
     def _inspect_part(self, kind: str, layer: int, index: int) -> None:
         """Open a head or neuron's dossier without leaving the tab."""
         self._on_pick(self.graph.hit_of(_ROWS[kind], layer, index))
@@ -747,6 +789,8 @@ class TensorTraceShell(QObject):
             self._note_edit(PREFIX + made)
         self._refresh_selection()
         self.word_light.weights_changed()
+        if self.vectors.typed is not None:
+            self.vectors.show_typed(None)       # press Enter there to read them again
         self.dossier.weights_changed()
         self.surgeon.sync()
         self._status("weights changed: press Start to run a prompt with them")

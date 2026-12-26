@@ -551,6 +551,27 @@ assert [shell.tabs.tabText(i) for i in range(10)] == [
     "Layers && heads", "Concepts", "Circuit", "Common ground", "Tensor Surgeon"]
 for name in ("Vectors", "Words by layer", "Attention", "Model"):
     tab(name)                                   # nothing has run yet
+
+# typed words: their paths and trails, without a run
+tab("Vectors"); view = shell.vectors
+view.word_edit.setText("zebra, dog, zebra"); QTest.keyClick(view.word_edit, Qt.Key.Key_Return)
+assert shell.job_running; job()
+assert [w.word for w in view.typed.words] == ["zebra", "dog"] and len(view._lines) == 2
+assert len(view._drawn) == 2 and "average word" in view.note.text()
+view.canvas.grab()
+assert shell.word_light.found.word == "zebra" and shell.word_light.list.count()
+spot = next(s for s, line, i in view._spots if line["position"] == 1 and i == 2)
+assert view.describe(spot).startswith("“dog”, after layer 1"), view.describe(spot)
+view._seek(1, 1); assert shell.word_light.found.word == "dog" and view.moment.position == 1
+view.mode.setCurrentText("one layer's step"); view.slider.setValue(0); view.canvas.grab()
+assert view._drawn[0][0].layer == 0 and "“dog”" in view.note.text()
+a, b, trail, i = max(view._pieces[:-1], key=lambda p: (p[1] - p[0]).manhattanLength())
+QTest.mouseClick(view.canvas, Qt.MouseButton.LeftButton, pos=((a + b) / 2).toPoint())
+job(); text = shell.dossier.text.toPlainText()
+assert shell.dossier.part == view._picked and "“dog”, against the average word" in text, text
+view.mode.setCurrentText("vectors at one layer"); view.canvas.grab(); assert len(view._lines) == 2
+view.mode.setCurrentIndex(0); view.word_edit.clear()
+assert view.typed is None and view.moment is None
 shell.generate_spin.setValue(0)
 first = run("abc")
 

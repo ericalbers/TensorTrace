@@ -31,6 +31,7 @@ class UsualActivity:
     average: np.ndarray         # (layers, neurons)
     heads: np.ndarray           # (layers, heads, head_dim), the average
     streams: np.ndarray         # (layers, channels), the average
+    embedded: np.ndarray        # (channels,), the average vector that enters layer 0
 
 
 @dataclass
@@ -58,6 +59,8 @@ class WordActivity:
     neurons: np.ndarray         # (layers, neurons), shares
     heads: np.ndarray           # (layers, heads), shares
     excess: np.ndarray          # (layers, neurons), activation less the average
+    written: np.ndarray         # (layers, heads, head_dim), head outputs less the average
+    path: np.ndarray            # (layers + 1, channels), the state less the average, from layer 0's input
     usual: UsualActivity
 
     def strongest(self, count: int = 40, per_layer: int = 4) -> list[Source]:
@@ -99,7 +102,7 @@ class WordActivity:
 
 def _run(runner: BatchRunner, words: list[str]):
     """The words' neurons as float16, which halves what a large model needs, and the
-    neurons' averages, heads and streams."""
+    neurons' averages, heads, streams and what enters layer 0."""
     model, layers = runner.model, runner.model.n_layers
     neurons = np.empty((len(words), layers, model.intermediate_dim), dtype=np.float16)
     average = np.empty(neurons.shape[1:], dtype=np.float32)
@@ -111,9 +114,10 @@ def _run(runner: BatchRunner, words: list[str]):
         n = n * feed_forward
         neurons[:, layer], average[layer], streams[:, layer] = n, n.mean(axis=0), s
         heads[:, layer] = model.pad_heads(h * np.asarray(attention).reshape(-1, 1, 1))
-    encode = runner.stepper.tokenizer.encode
-    runner.begin([encode(f"{SENTENCE} {w}") for w in words], keep, scores=False)
-    return neurons, average, heads, streams
+    prompts = [runner.stepper.tokenizer.encode(f"{SENTENCE} {w}") for w in words]
+    runner.begin(prompts, keep, scores=False)
+    embedded = np.stack([runner.stepper.embed(ids[-1]) for ids in prompts])
+    return neurons, average, heads, streams, embedded
 
 
 def word_activity(gguf: "GGUFFile", tokenizer, word: str,
@@ -131,11 +135,11 @@ def word_activity(gguf: "GGUFFile", tokenizer, word: str,
     if usual is None:
         progress("reading the starter words, to compare with")
         words = [w for w, _ in parse_words(STARTER_WORDS)]
-        neurons, average, heads, streams = _run(runner, words)
+        neurons, average, heads, streams, embedded = _run(runner, words)
         usual = UsualActivity(words, neurons, average,
-                              heads.mean(axis=0), streams.mean(axis=0))
+                              heads.mean(axis=0), streams.mean(axis=0), embedded.mean(axis=0))
     progress(f"reading “{word}”")
-    _, neurons, heads, streams = _run(runner, [word])       # the average of one is exact
+    _, neurons, heads, streams, embedded = _run(runner, [word])       # the average of one is exact
     heads, streams = heads[0], streams[0]
     excess, heads, gap = neurons - usual.average, heads - usual.heads, streams - usual.streams
     length = np.maximum(np.linalg.norm(gap, axis=1, keepdims=True), 1e-9)
@@ -149,4 +153,5 @@ def word_activity(gguf: "GGUFFile", tokenizer, word: str,
         reads = as_added(read, roles.attn_post_norm, vectors[layer]) @ read(roles.attn_o)
         by_head[layer] = (heads[layer] * runner.model.pad_heads(
             reads.reshape(roles.heads, roles.head_dim))).sum(axis=1)
-    return WordActivity(word, vectors, by_neuron / length, by_head / length, excess, usual)
+    return WordActivity(word, vectors, by_neuron / length, by_head / length, excess, heads,
+                        np.concatenate([embedded - usual.embedded, gap]), usual)

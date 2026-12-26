@@ -802,6 +802,13 @@ do not depend on the run.
   shows that layer by itself, with names and shares, and is the easiest place to click. Hover for a
   part's share of the step; click to open its **Dossier**, then press **F** to fly to it.
   *Trails* sets how many parts are drawn in each layer; 0 turns them off.
+  **Words** does the same for words you type, without a run: enter one or up to 8, such as
+  `Plant, Animal, Paris`, and press Enter. Each is read after "This is about" and drawn as it differs from
+  the average of the built-in sample words, as in the Latent space tab. A trail is then what a part
+  writes for this word beyond what it writes for the average word. Click another word's path to see
+  its trails; the Word panel and the dossier follow. Clear the box to go back to the run. For a word of
+  several tokens, the last one is shown. The first time also reads the sample words, which takes
+  long on a very large model.
   The pieces add up exactly, but a big push need not matter for the answer: switch the part off to
   find out. Trails appear once a token is finished; until then, *one layer's step* shows the
   last finished token, and so does the **Layer** slider for layers not reached yet. They need the weights the run was recorded with. In *direction

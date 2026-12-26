@@ -253,6 +253,11 @@ class Dossier:
 
     # -------------------------------------------------------------- showing
 
+    def refresh(self) -> None:
+        """Other panels show something else now."""
+        if self.row is not None:
+            self._fill()
+
     def _extra(self) -> list[str]:
         """What other panels have already worked out about it."""
         kind, layer, index = self.part
@@ -263,6 +268,13 @@ class Dossier:
                 if (push.kind, push.index) == (kind, index):
                     lines.append(f"{push.share:+.0%} of what the layer did to "
                                  f"token {self._position + 1}'s vector")
+        typed = shell.vectors.typed
+        if typed is not None:
+            number = shell.vectors.moment.position
+            for push in shell.vectors.trails[typed][number][layer].pushes:
+                if (push.kind, push.index) == (kind, index):
+                    lines.append(f"{push.share:+.0%} of what the layer adds to "
+                                 f"“{escape(typed.words[number].word)}”, against the average word")
         light = shell.word_light
         if light.found is not None and not light.stale:
             shares = light.found.neurons if kind == "ffn" else light.found.heads

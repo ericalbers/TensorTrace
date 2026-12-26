@@ -25,6 +25,8 @@ def path(recording: "Recording", position: int) -> np.ndarray:
 
     Rows of layers that have not run yet are NaN.
     """
+    if hasattr(recording, "word_path"):         # typed words, not a run
+        return recording.word_path(position)
     layers = recording.passes(position)
     embedding = recording.events[recording.starts[position]].values
     out = np.full((len(recording.model["layers"]) + 1, len(embedding)), np.nan,

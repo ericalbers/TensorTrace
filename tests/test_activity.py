@@ -25,7 +25,7 @@ def test_shares_add_up_to_what_each_layer_writes(llama_model_path) -> None:
         states = {}
         from tensortrace.analysis.activity import _run
         from tensortrace.exec import BatchRunner
-        *_, streams = _run(BatchRunner(gguf, tokenizer), ["ab"])
+        *_, streams, _ = _run(BatchRunner(gguf, tokenizer), ["ab"])
         gap = streams[0] - found.usual.streams
         for layer in range(1, len(gap)):
             added = found.vectors[layer] @ (gap[layer] - gap[layer - 1])

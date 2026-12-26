@@ -63,18 +63,15 @@ class WordLight:
             return
         self.edit.setText(word)
         made = tuple(shell.patch_table.surgeries)
-        table = shell.patch_table.surgeries_only()
-        usual = None if self.found is None or self.stale else self.found.usual
+        table, usual = shell.patch_table.surgeries_only(), self.usual
 
         def done(found: WordActivity | None, error: str) -> None:
             if error:
                 shell._status(error)
                 return
-            self.found, self._read_with = found, made
-            self._fill()
+            self.take(found, made)
             combo = shell.color_combo
             row = combo.findData("word")
-            combo.setItemText(row, f"word: {word[:20]}")
             shell._show_model()
             if combo.currentIndex() == row:
                 shell._recolor()
@@ -87,6 +84,18 @@ class WordLight:
         if not shell.run_job(f"reading “{word}”", lambda progress, stop: word_activity(
                 shell.gguf, shell.tokenizer, word, table, stop, progress, usual), done):
             shell._status("something is still running: pause or stop it first")
+
+    @property
+    def usual(self):
+        """What the starter words do, if it was read with the weights in use."""
+        return None if self.found is None or self.stale else self.found.usual
+
+    def take(self, found: WordActivity, made: tuple) -> None:
+        """List a word that was read with the surgeries ``made``."""
+        self.found, self._read_with = found, made
+        self._fill()
+        combo = self.shell.color_combo
+        combo.setItemText(combo.findData("word"), f"word: {found.word[:20]}")
 
     def clear(self) -> None:
         if self.on:
@@ -106,6 +115,11 @@ class WordLight:
             self.shell.color_combo.setItemText(
                 self.shell.color_combo.findData("word"), "a word")
             self._fill()
+
+    def recolor(self) -> None:
+        """Another word is listed: show it, if a word is what the scene shows."""
+        if self.on:
+            self.shell._recolor()
 
     def color(self) -> None:
         """Put the word's colors on the scene, if they are chosen."""
