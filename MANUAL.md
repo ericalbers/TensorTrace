@@ -33,7 +33,7 @@ softmax, value aggregation, output projection, residual add, FFN gate/up/
 activation/down, and the final logits). You can:
 
 - **inspect** a GGUF file's metadata and tensor index
-- **describe** the resolved architecture (Llama/Qwen, GQA, MoE)
+- **describe** the model: its family, sizes and settings, and the tensors of each layer
 - **verify dequantization** bit-for-bit against gguf-py
 - **step** through execution and watch the event log
 - **set breakpoints** on layer, tensor name, token position, or a numeric condition

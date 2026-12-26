@@ -1,6 +1,6 @@
 # TensorTrace
 
-> TensorTrace is an open-source Python tool for mechanistic interpretability and model editing of open-weight LLMs in GGUF format. It runs Llama-, Qwen- and Gemma-family models one operation at a time, shows every layer, attention head, neuron and weight in an interactive 3D view, explains which parts produced a prediction, and patches weights and scores the result. Everything runs locally. The analysis and patching commands print JSON and are also offered as MCP tools for LLM agents.
+> TensorTrace is an open-source Python tool for mechanistic interpretability and model editing of open-weight LLMs in GGUF format. It runs Llama, Qwen, Gemma, Phi, Mistral and Granite models one operation at a time, shows every layer, attention head, neuron and weight in an interactive 3D view, explains which parts produced a prediction, and patches weights and scores the result. Everything runs locally. The analysis and patching commands print JSON and are also offered as MCP tools for LLM agents.
 
 Use TensorTrace to:
 

@@ -360,14 +360,14 @@ stateDiagram-v2
         The worker owns the stepper.
     end note
     note right of LookingBack
-        shown and _cursor pick the moment.
+        shown and cursor pick the moment.
         live still points at the run.
     end note
 ```
 
 Source: [06-run-states.mmd](diagrams/06-run-states.mmd)
 
-`live` is the run being computed, `shown` is the recording on screen and `_cursor` the event it
+`live` is the run being computed, `shown` is the recording on screen and `cursor` the event it
 has reached. They differ while you look back or have opened another recording. A run can keep
 advancing while you look at an earlier moment.
 
@@ -1063,8 +1063,9 @@ name of the operation, so do not rename existing ones.
 **Add an edit operation.** Add it to `EditOp`, implement it in `edits/apply.py`, and list it in
 `editable_ops` in `ui/inspector.py`.
 
-**Add a command.** Add a parser in `build_parser` and a `cmd_...` function in `cli.py`, and a
-section to the manual. A test fails if the manual does not mention the command.
+**Add a command.** One that prints JSON goes in its group's file in `tools/`: write `add_x`, `run_x` and the
+work, and add a line to `tools/__init__.py`. Any other command gets a parser in `build_parser` and a
+`cmd_...` function in `cli.py`. Either way, add a section to the manual. A test fails if the manual does not mention the command.
 
 **Change something shown in a diagram.** Edit the file in [diagrams/](diagrams/) and copy it into
 this page. `tests/test_docs.py` fails if the two differ, or if a class diagram names a field that
@@ -1100,8 +1101,8 @@ ruff check .
 
 ## 12. Known gaps
 
-- **Mixture-of-experts models** cannot be merged, compared in Common ground or used with concepts.
-  Models with linear attention cannot be averaged or used with concepts.
+- **Mixture-of-experts models** cannot be merged, compared in Common ground, or used with concepts and circuits.
+  Models with linear attention cannot be averaged, or used with concepts and circuits.
   Kinds whose router works differently, and models where only some layers have experts, are refused.
 - **Parts of the original design were never built.** The table at the top of
   [PART-II-EDIT-LAYER.md](../PART-II-EDIT-LAYER.md) lists them for the edit layer.

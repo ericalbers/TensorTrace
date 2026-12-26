@@ -6,7 +6,7 @@
 ![The 3-D view of Qwen3-0.6B](docs/screenshot.png)
 
 TensorTrace is an open-source tool for **LLM interpretability and model editing**. It runs a
-GGUF language model (Llama, Qwen, Gemma and others) one operation at a time and draws what happens as a
+GGUF language model (Llama, Qwen, Gemma, Phi, Mistral and others) one operation at a time and draws what happens as a
 3-D scene you can fly through, click on and change. The picture above is a real forward pass of
 Qwen3-0.6B.
 

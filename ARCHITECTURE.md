@@ -70,7 +70,14 @@ tensortrace/
 ├── exec/
 │   ├── model.py            # ModelDesc: a model's sizes, settings and layers
 │   ├── roles.py            # which tensor plays which role
-│   ├── arch/               # what sets each family of models apart, one module each
+│   ├── arch/               # what sets each family of models apart
+│   │   ├── draft.py        # the settings a family can change
+│   │   ├── gemma.py        # Gemma 1, 2 and 3
+│   │   ├── granite.py      # Granite 3 and Granite MoE
+│   │   ├── mistral3.py     # Ministral 3
+│   │   ├── phi3.py         # Phi-3 and Phi-4
+│   │   ├── qwen35.py       # Qwen3.5 and Qwen3.5 MoE
+│   │   └── qwen4.py        # Qwen 4 MoE
 │   ├── rotation.py         # how a file stretches positions for long texts
 │   ├── describe.py         # a model as text
 │   ├── stepper.py          # ExecutionStepper

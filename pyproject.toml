@@ -9,7 +9,7 @@ description = "See inside, explain and edit open-weight LLMs (GGUF): 3D step-by-
 keywords = [
     "llm", "interpretability", "mechanistic-interpretability", "gguf", "transformer",
     "visualization", "attention", "activation-steering", "abliteration", "model-editing",
-    "logit-lens", "qwen", "llama", "gemma", "mcp", "ai-agents",
+    "logit-lens", "qwen", "llama", "gemma", "phi", "mistral", "mcp", "ai-agents",
 ]
 readme = "README.md"
 requires-python = ">=3.12"
