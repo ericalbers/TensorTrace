@@ -53,6 +53,7 @@ Or run single commands, which print JSON:
 - `tensortrace concepts MODEL --prompt TEXT`: which concepts are active, from a downloaded transcoder set, and with `--factor 0` what switching them off does
 - `tensortrace circuit MODEL --prompt TEXT`: how the words lead to the answer through those concepts; `--against WORD` explains why it is not another word
 - `tensortrace patch add fix.json --concepts L22.C76962 --factor 0 --prompt @examples.txt`: make a concept change permanent in the weights
+- `tensortrace models FOLDER`: list the models in a folder, the design of each, and whether it can be opened
 - `tensortrace merge average A B --base ORIGINAL --out child.gguf`: combine two fine-tunes of one model
 - `tensortrace align MODEL_A MODEL_B`: how far two models' latent spaces map onto each other
 

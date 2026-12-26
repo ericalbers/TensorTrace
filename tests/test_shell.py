@@ -983,3 +983,35 @@ def test_circuit_end_to_end(llama_model_path: Path, tmp_path: Path) -> None:
     with GGUFFile(llama_model_path) as gguf:
         make_set(tmp_path / "set", ModelDesc.from_gguf(gguf))
     _run_script(_CIRCUIT_SCRIPT, llama_model_path, tmp_path)
+
+
+def test_garbage_is_collected_only_by_the_window(llama_model_path: Path) -> None:
+    """The worker once deleted a VTK object during a drawing, and both waited forever."""
+    import gc
+    import threading
+
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication([])
+    shell = TensorTraceShell(str(llama_model_path), tokenizer_choice="char")
+    where: list[int] = []
+
+    def note(phase, info):
+        where.append(threading.get_ident())
+    gc.callbacks.append(note)
+    try:
+        def litter():
+            for _ in range(20000):
+                loop: list = []
+                loop.append(loop)
+        worker = threading.Thread(target=litter)
+        worker.start()
+        worker.join()
+        assert not where
+        QTest.qWait(300)
+        assert where and set(where) == {threading.get_ident()}
+    finally:
+        gc.callbacks.remove(note)
+        shell.close()
+    assert gc.isenabled()

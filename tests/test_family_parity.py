@@ -141,7 +141,7 @@ def test_matches_llama_cpp(case, tmp_path) -> None:
 def test_other_gemmas_are_refused(tmp_path) -> None:
     write(tmp_path / "tiny.gguf", "gemma4")
     with GGUFFile(tmp_path / "tiny.gguf") as gguf:
-        with pytest.raises(ValueError, match="Gemma 1, 2 and 3"):
+        with pytest.raises(ValueError, match="gemma4.*not supported yet"):
             ExecutionStepper(gguf, Ids(VOCAB))
 
 

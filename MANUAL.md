@@ -120,6 +120,16 @@ model's small text files. TensorTrace does not use it.
 
 ### 4.2 Any other model
 
+You never have to say what kind of model a file holds: every GGUF file names its own design, and
+TensorTrace reads it. `tensortrace models models/` lists the models in a folder as JSON, with the
+design of each and whether it can be opened. In the window, the **Model** drop-down at the top
+does the same (see [5.10](#510-the-interactive-shell-tensortrace-ui)).
+
+A design that is not supported is refused with the reason, rather than run by the wrong rules.
+PyTorch and safetensors files have to be converted to GGUF first, with llama.cpp's
+`convert_hf_to_gguf.py`; for most models somebody has already published a GGUF version. Files split
+into parts (`...-00001-of-00002.gguf`) have to be joined with `llama-gguf-split --merge`.
+
 Any llama.cpp-converted GGUF of a Llama-family, Qwen2, Qwen3, Gemma 1, 2 or 3 or Granite 3 model works,
 and so do the mixture-of-experts models named below. Use
 quantizations from the supported list above (e.g. IQ2_M, Q3_K_M, Q4_K_M, Q8_0).
@@ -519,6 +529,13 @@ The full desktop shell puts the scene in a Qt window (requires
 ```bash
 tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The meaning" --tokenizer llamacpp
 ```
+
+Without a model, `tensortrace ui` asks for one. To change models later, use the **Model** drop-down
+at the top. It lists the models in the same folder with the design and size of each; those that
+cannot be opened are gray, and pointing at one says why. **Open another file...** at the end looks
+elsewhere, and **Refresh** looks in the folder again. The other model opens in a new window with the
+same prompt. If you have started a run or made edits, you are asked first, because they are closed
+with the old window: save recordings and edited models before you change.
 
 Layout and controls:
 

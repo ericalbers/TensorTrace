@@ -22,7 +22,6 @@ adding it to the residual.
 
 from __future__ import annotations
 
-import re
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -32,9 +31,9 @@ from numpy.typing import NDArray
 from tensortrace.gguf import GGUFFile
 from tensortrace.gguf.tensors import normalize_index
 
-from . import experts, ops
+from . import experts, ops, support
 from .events import ExecPoint, OpType, StepEvent
-from .model import GEMMAS, LayerRoles, ModelDesc
+from .model import LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
 
 if TYPE_CHECKING:
@@ -53,30 +52,6 @@ _EXPANDABLE_OPS = {
     OpType.ROUTER,
     OpType.LOGITS,
 }
-
-
-#: The kinds of expert layer that are implemented; others share or weigh their
-#: experts by rules of their own.
-EXPERT_FAMILIES = ("llama", "qwen2moe", "qwen3moe", "olmoe", "granitemoe", "granite")
-
-
-def _check_experts(model: ModelDesc, gguf: GGUFFile) -> None:
-    """Refuse an expert model whose results would be wrong."""
-    if model.architecture not in EXPERT_FAMILIES:
-        raise ValueError(
-            f"cannot execute {model.architecture}: of the mixture-of-experts models only "
-            "Mixtral, Qwen2 MoE, Qwen3 MoE, OLMoE and Granite MoE are supported")
-    odd = [name for name in gguf.tensor_infos
-           if "exp_probs_b" in name or re.search(r"_(sh)?exps?\.bias$", name)]
-    incomplete = [lr.index for lr in model.layers if lr.is_moe and not (lr.blocks and lr.router)]
-    if gguf.metadata.get(f"{model.architecture}.expert_gating_func", 1) not in (0, 1):
-        raise ValueError(f"cannot execute {model.architecture}: its router does not use softmax")
-    if len({lr.width for lr in model.layers}) > 1:
-        raise ValueError(f"cannot execute {model.architecture}: only some of its layers have "
-                         "experts, which is not supported yet")
-    if odd or incomplete:
-        raise ValueError(f"cannot execute {model.architecture}: its expert layers are of an "
-                         f"unknown kind ({odd[0] if odd else f'layer {incomplete[0]}'})")
 
 
 class ExecutionStepper:
@@ -113,12 +88,7 @@ class ExecutionStepper:
         self.divergence_events: list = []
         self.diverged_layers: set[int] = set()
         self.model = ModelDesc.from_gguf(gguf)
-        if self.model.is_moe:
-            _check_experts(self.model, gguf)
-        if self.model.architecture.startswith("gemma") and self.model.architecture not in GEMMAS:
-            raise ValueError(
-                f"cannot execute {self.model.architecture}: of the Gemma family only "
-                "Gemma 1, 2 and 3 are supported")
+        support.check(self.model, gguf)
         if patch_table is not None:
             patch_table.bind(self.edit_targets)
         self.chunk_size = chunk_size
@@ -127,12 +97,6 @@ class ExecutionStepper:
         # 40960 * 28 layers); cap the cache at max_kv tokens for the debugger.
         self._kv_capacity = min(int(max_kv), max(1, self.model.context_length))
 
-        head_dim = self.model.head_dim
-        if head_dim <= 0:
-            raise ValueError(
-                f"cannot execute architecture {self.model.architecture!r}: "
-                "head_dim unresolved (missing metadata?)"
-            )
         self._activate = ops.ACTIVATIONS[self.model.activation]
         self._rope_tables: dict[bool, tuple[Float32Array, Float32Array]] = {}
 

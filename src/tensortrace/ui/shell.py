@@ -21,6 +21,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
@@ -66,7 +67,7 @@ try:
     from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
     from PySide6.QtWidgets import (
         QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-        QListWidget, QMainWindow, QPushButton, QSlider, QDoubleSpinBox, QSpinBox, QTabWidget, QToolBar,
+        QListWidget, QMainWindow, QMessageBox, QPushButton, QSlider, QDoubleSpinBox, QSpinBox, QTabWidget, QToolBar,
         QToolButton, QVBoxLayout, QWidget,
     )
 
@@ -74,9 +75,11 @@ try:
     from .circuit import CircuitTab
     from .concepts import ConceptsTab
     from .flow_panels import OperationBar, PredictionPanel
+    from .garbage import WindowCollector
     from .latent_space import LatentSpace
     from .layer_roles import LayerRoles
     from .recordings import ChainPanel, RecordingsPanel, Timeline
+    from .model_picker import ModelPicker, ask_for_model, starting_folder
     from .patching import PatchingTab
     from .steering import SteeringTab
     from .surgeon import SurgeonDesk
@@ -279,6 +282,7 @@ class TensorTraceShell(QObject):
         self.app = QApplication.instance() or QApplication([])
         super().__init__()
         self.gguf = GGUFFile(model_path)
+        self.next_model: str | None = None      # opened once this window has closed
         from tensortrace.exec import ModelDesc
         self.desc = ModelDesc.from_gguf(self.gguf)
         self.graph = SceneGraph(self.desc)
@@ -552,6 +556,7 @@ class TensorTraceShell(QObject):
             "push the model toward a behavior while it writes, without changing its weights")
 
         # -- worker thread --------------------------------------------------------
+        self.collector = WindowCollector(self)      # before a second thread exists
         self.worker_thread = QThread()
         self.controller = ExecutionController(self.gguf, self.tokenizer,
                                               patch_table=self.patch_table,
@@ -669,6 +674,12 @@ class TensorTraceShell(QObject):
         self._highlight_titles: list[str] = []
         self._highlight_index = -1
         self._followed_layer: int | None = None
+        models = QToolBar("Model", self._window)
+        models.setMovable(False)
+        self._window.addToolBar(models)
+        self.models = ModelPicker(self.gguf.path, self.open_model)
+        self.models.add_to(models)
+        self._window.addToolBarBreak()
         bar = QToolBar("Views", self._window)
         bar.setMovable(False)
         self._window.addToolBar(bar)
@@ -1938,6 +1949,19 @@ class TensorTraceShell(QObject):
 
     # ------------------------------------------------------------ lifecycle
 
+    def open_model(self, path: str) -> None:
+        """Close this window and open another model (see :func:`run_shell`)."""
+        if self.live is not None or len(self.ledger):
+            answer = QMessageBox.question(
+                self._window, "Open another model?",
+                f"Open {Path(path).name}? The current run, its edits, and recordings that you "
+                "have not saved will be closed.")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.next_model = path
+        self._window.close()
+        self.app.quit()
+
     def show(self) -> None:
         self._window.show()
         self._focus_viewport()
@@ -1952,19 +1976,32 @@ class TensorTraceShell(QObject):
         self.controller.stop_job.set()
         self.worker_thread.quit()
         self.worker_thread.wait(2000)
+        self.collector.stop()
         if len(self.intervention_log):
             self.intervention_log.write("tensortrace-interventions.json")
         self.renderer.close()
         self.gguf.close()
 
 
-def run_shell(model_path: str, prompt: str = "", tokenizer: str = "auto") -> int:
-    """Entry point used by ``tensortrace ui``; returns the Qt exit code."""
+def run_shell(model_path: str | None, prompt: str = "", tokenizer: str = "auto") -> int:
+    """Entry point used by ``tensortrace ui``; returns the Qt exit code.
+
+    Without a model it asks for one. Choosing another model in the window opens
+    a new window for it, with the same prompt.
+    """
     app = QApplication.instance() or QApplication([])
-    shell = TensorTraceShell(model_path, prompt=prompt, tokenizer_choice=tokenizer)
-    shell.show()
-    code = app.exec()
-    shell.close()
+    path = model_path or ask_for_model(folder=starting_folder())
+    code, place = 0, None
+    while path is not None:
+        shell = TensorTraceShell(path, prompt=prompt, tokenizer_choice=tokenizer)
+        if place is not None:
+            shell._window.restoreGeometry(place)
+        shell.show()
+        code = app.exec()
+        path, prompt = shell.next_model, shell.prompt_edit.text()
+        place = shell._window.saveGeometry()
+        shell.close()
+        shell._window.deleteLater()
     return code
 
 

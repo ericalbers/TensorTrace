@@ -31,6 +31,7 @@ import gguf.quants as gguf_quants
 from gguf.constants import GGMLQuantizationType as Q
 
 from tensortrace import __version__, tools
+from tensortrace.exec.support import find_models, identify
 from tensortrace.gguf import GGUFFile, dequant
 
 
@@ -112,8 +113,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--no-hud", action="store_true",
                           help="disable the HUD overlay (state/stats/selection panels)")
 
+    p_models = sub.add_parser(
+        "models", help="list the models in a folder: what each one is, and whether it can be opened")
+    p_models.add_argument("path", nargs="?", default=".", help="a folder, or one file")
+
     p_ui = sub.add_parser("ui", help="interactive shell (Qt window)")
-    p_ui.add_argument("model", help="path to a .gguf file")
+    p_ui.add_argument("model", nargs="?",
+                      help="path to a .gguf file (default: ask for one)")
     p_ui.add_argument("--prompt", default="", help="initial prompt text")
     p_ui.add_argument("--tokenizer", choices=("auto", "char", "llamacpp"), default="auto",
                       help="tokenizer choice (auto: llama.cpp when available)")
@@ -538,6 +544,16 @@ def cmd_render(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_models(args: argparse.Namespace) -> int:
+    """Print what a file or every model of a folder is, as JSON."""
+    path = Path(args.path)
+    if not path.exists():
+        raise ValueError(f"there is no {path}")
+    found = (find_models(path) if path.is_dir() else []) or [identify(path)]
+    print(json.dumps({"models": [f.as_json() for f in found]}, indent=1))
+    return 0
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     """Launch the interactive Qt shell."""
     from tensortrace.ui.shell import run_shell
@@ -737,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_parity(args)
         if args.command == "render":
             return cmd_render(args)
+        if args.command == "models":
+            return cmd_models(args)
         if args.command == "ui":
             return cmd_ui(args)
         if args.command == "record":

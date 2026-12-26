@@ -67,6 +67,7 @@ tensortrace/
 │   ├── branch.py           # checkpoint + edits + rules, replayable
 │   ├── weights.py          # keeps decoded weights between tokens
 │   ├── experts.py          # mixture-of-experts layers as one wide layer
+│   ├── support.py          # what a file is, and which designs can be run
 │   ├── batch.py            # BatchRunner: many prompts at once
 │   ├── sampling.py         # Sampler: draws the next token
 │   ├── vocabulary.py       # one model's predictions in another's tokens
@@ -118,6 +119,8 @@ tensortrace/
 ├── ui/
 │   ├── shell.py            # main window and ExecutionController
 │   ├── views.py            # Vectors, Words by layer, Attention
+│   ├── garbage.py          # garbage collection on the window's thread only
+│   ├── model_picker.py     # the Model drop-down, and asking for a model
 │   ├── latent_space.py, layer_roles.py, common_ground.py, surgeon.py, patching.py, steering.py, concepts.py, circuit.py  # the tabs with their own data
 │   ├── surgeon_search.py   # the Surgeon's search dialog and job
 │   ├── word_light.py       # lighting up a word in the scene

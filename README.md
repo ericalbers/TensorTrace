@@ -173,7 +173,8 @@ what separates two sets of prompts, searches for the best way to remove it from 
 
 ### 3.1 Workflow
 
-1. **Open a model** with `tensortrace ui MODEL.gguf`.
+1. **Open a model** with `tensortrace ui MODEL.gguf`, or pick one from the **Model** drop-down.
+   TensorTrace detects its design.
 2. **Enter text** and press Tokenize. Each token appears as a clickable chip.
 3. **Step or play** through the run.
 4. **Inspect** by clicking spheres, arcs and chips.
