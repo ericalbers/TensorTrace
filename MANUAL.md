@@ -116,9 +116,6 @@ curl -L -o models/Qwen3-0.6B-Q4_K_M.gguf \
 
 The file is about 400 MB, and git ignores it.
 
-The `models--Qwen--Qwen3-0.6B` directory in the repository holds only the original
-model's small text files. TensorTrace does not use it.
-
 ### 4.2 Any other model
 
 You never have to say what kind of model a file holds: every GGUF file names its own design, and
