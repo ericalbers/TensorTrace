@@ -174,8 +174,9 @@ DeepSeek, are refused rather than computed wrongly.
 - They need more time and memory than their size suggests. OLMoE (4.2 GB, 7 billion weights) took 40 seconds
   and 16 GB to explain one prediction, so run one command at a time.
 - Qwen3.5-35B-A3B in Q3_K_S (15.3 GB) runs on a laptop with 32 GB of memory. For a 5-token prompt,
-  `ask` with 6 new tokens took 39 seconds and `explain` 52, with a peak of 19 to 20 GB. That includes
-  the parts of the file that were read, which the system can drop again when memory is short.
+  `ask` with 6 new tokens took 39 seconds and `explain` 52. `contrast` with 4 prompts on each side took
+  a minute and `survey` nearly 3. The window needs 5 to 6 seconds per token. The peak was 16 to 22 GB,
+  which includes the parts of the file that were read; the system can drop those when memory is short.
 
 ---
 
