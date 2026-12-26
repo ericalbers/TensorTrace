@@ -145,8 +145,10 @@ class _View:
     def _add_layer_slider(self) -> None:
         self.header.addWidget(QLabel("Layer:"))
         self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setMaximumWidth(220)
-        self.slider.setToolTip("moves the timeline to this layer of the current token")
+        self.slider.setFixedWidth(280)      # or a long note beside it squeezes it to nothing
+        self.slider.setPageStep(1)          # a click beside the handle: one layer
+        self.slider.setToolTip("moves the timeline to this layer of the current token;\n"
+                               "click beside the handle, or press the arrow keys, for one layer")
         self.slider.valueChanged.connect(self._slide)
         self.header.addWidget(self.slider)
         self.layer_label = QLabel()
@@ -220,8 +222,10 @@ class VectorView(_View):
         self.header.addWidget(QLabel("Trails:"))
         self.header.addWidget(self.count)
         self._add_layer_slider()
-        self.note = QLabel()
-        self.header.addWidget(self.note, 1)
+        self.header.addStretch(1)
+        self.note = QLabel()                # a line of its own: it is long
+        self.note.setWordWrap(True)
+        self._outer.addWidget(self.note)
         self.canvas = Canvas(self)
         self._outer.addWidget(self.canvas, 1)
         self._turn, self._tilt, self._zoom = 0.6, 0.35, 1.0

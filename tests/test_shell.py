@@ -607,6 +607,7 @@ tab("Vectors"); wait(lambda: view._drawn and not shell.job_running, "no step sho
 live = shell.playback.live
 assert not live.complete(2) and view.moment.position == 1 and "last finished" in view.note.text()
 assert view.slider.value() == 1 and view.layer_label.text() == "1"
+assert view.slider.width() == 280
 view.say("layer 1 of 2"); assert view._empty() == "layer 1 of 2"; view.say("")
 view.canvas.grab(); view.slider.setValue(0)
 assert at() == (1, 0) and view._drawn[0][0].layer == 0 and view.layer_label.text() == "0"
