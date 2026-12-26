@@ -24,7 +24,7 @@ is put together, in the order you will need it. For using the program, read
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,viz,tokenizer]" pyyaml
+pip install -e ".[dev,viz,tokenizer,yaml]"
 QT_QPA_PLATFORM=offscreen pytest -q      # needs no model file; opens no windows
 ```
 
@@ -59,7 +59,7 @@ most of what is described below.
 flowchart TD
     agents(["scripts and LLM agents"]) -.-> cli
     agents -.->|"MCP"| serve
-    cli["cli<br/>29 commands"]
+    cli["cli<br/>all commands"]
     serve["serve<br/>the JSON commands as MCP tools"]
     tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, search, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]

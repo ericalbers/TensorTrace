@@ -179,6 +179,13 @@ kept from reading a token. Edits live in memory and can be undone. The **Tensor 
 what separates two sets of prompts, searches for the best way to remove it from the weights, and can save the result as a
 *new* GGUF file. The original file is never changed.
 
+### 2.8 Concepts and Circuits
+
+With a published concept set for the model, the **Concepts** tab shows which ideas are active at
+each word and what happens without them. The **Circuit** tab draws how they lead from the prompt to
+the answer, and a concept can be weakened or strengthened in the weights. So far this is tested
+with Qwen3-0.6B; mixture-of-experts models are not supported.
+
 ---
 
 ## 3. User Experience

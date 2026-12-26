@@ -39,7 +39,7 @@ def ask_for_model(parent=None, folder: str | Path = ".") -> str | None:
             return None
         problem = problem_with(path)
         if problem is None:
-            return path
+            return str(identify(path).path)     # a split model by its first part
         folder = Path(path).parent
         QMessageBox.warning(parent, "This model cannot be opened",
                             f"{Path(path).name}\n\n{problem}")
@@ -59,7 +59,7 @@ class ModelPicker:
     """The models beside the open one, with what each is. ``choose(path)`` gets a usable one."""
 
     def __init__(self, current: str | Path, choose: Callable[[str], None]) -> None:
-        self.current = Path(current).absolute()
+        self.current = identify(current).path.absolute()
         self.choose = choose
         self.combo = QComboBox()
         self.combo.setFocusPolicy(Qt.FocusPolicy.TabFocus)

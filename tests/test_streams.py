@@ -181,6 +181,98 @@ def test_a_model_in_several_files_is_one_model(tiny, tmp_path) -> None:
         GGUFFile(parts[0])
 
 
+def _refusal(path, metadata=None, without=()) -> str:
+    """Why a file is refused that has other settings or lacks tensors."""
+    from tensortrace.exec import ModelDesc
+    from tensortrace.exec.support import check
+    with GGUFFile(path) as gguf:
+        gguf.metadata |= {f"qwen4exp.{k}": v for k, v in (metadata or {}).items()}
+        for name in without:
+            del gguf.tensor_infos[name]
+        model = ModelDesc.from_gguf(gguf)
+        model.describe()        # still works, to see what is wrong
+        with pytest.raises(ValueError, match="cannot execute qwen4exp") as refused:
+            check(model, gguf)
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("name, words", [
+    *((f"blk.1.indexer.{part}.weight", "layer 1's attention filter")
+      for part in ("q_proj", "k_proj", "q_norm", "k_norm")),
+    ("blk.2.hc_attn_up.weight", "parallel streams"), ("blk.0.hc_ffn_inject.weight", "parallel"),
+    ("output_hc_down.weight", "parallel streams"), ("blk.2.ple_key.weight", "token sequences"),
+    ("per_layer_token_embd.weight", "token sequences")])
+def test_a_missing_tensor_is_not_passed_over(tiny, name, words) -> None:
+    assert words in _refusal(tiny, without=[name])
+
+
+@pytest.mark.parametrize("metadata, words", [
+    ({"attention.compress_ratios": [0, 2, 0, 4]}, "attention filter are not valid"),
+    ({"attention.compress_ratios": [0, 1, 0, 1]}, "attention filter are not valid"),
+    ({"attention.compress_ratios": [0, 2]}, "not described for every layer"),
+    ({"attention.indexer.top_k": 3}, "attention filter are not valid"),
+    ({"attention.indexer.top_k": 0}, "attention filter are not valid"),
+    ({"ple.layers": [0, 2]}, "not to [0, 2]"), ({"ple.layers": [9]}, "not to [9]"),
+    ({"ple.layers": [1]}, "one layer with linear attention"),       # as in llama.cpp
+    ({"ple.head_offsets": [0, 11]}, "token sequences are not valid"),
+    ({"ple.head_vocab_sizes": [11, 13, 17, 99]}, "token sequences are not valid"),
+    ({"ssm.group_count": 5}, "linear attention"), ({"ssm.inner_size": 7}, "linear attention"),
+    ({"ssm.state_size": 7}, "linear attention")])
+def test_settings_that_cannot_be_right_are_refused(tiny, metadata, words) -> None:
+    assert words in _refusal(tiny, metadata)
+
+
+def test_stacked_matrices_that_do_not_divide_are_refused(tiny) -> None:
+    from dataclasses import replace
+    with GGUFFile(tiny) as gguf:
+        info = replace(gguf.tensor_infos["blk.0.ssm_beta.weight"], name="blk.9.ssm_beta_alpha.weight",
+                       shape=(2 * LINEAR_HEADS, DIM), n_elements=2 * LINEAR_HEADS * DIM, n_bytes=1001)
+        gguf.tensor_infos = {info.name: info}
+        with pytest.raises(ValueError, match="cannot take blk.9.ssm_beta_alpha"):
+            gguf._unstack()
+
+
+def test_the_description_names_every_tensor(tmp_path) -> None:
+    from tensortrace.exec import ModelDesc
+    write(tmp_path / "tiny.gguf", ahead=1)
+    with GGUFFile(tmp_path / "tiny.gguf") as gguf:
+        model = ModelDesc.from_gguf(gguf)
+        text = model.describe()
+        assert not model.unrecognized and not model.deferred and "guess ahead" in text
+        assert all(n.startswith("blk.4.") for n in model.skipped)
+        for name in set(gguf.tensor_infos) - set(model.skipped):
+            assert name in text or name.endswith(".bias"), name
+
+
+def test_the_streams_can_be_rebuilt_from_a_sparse_recording(tmp_path, monkeypatch) -> None:
+    from tensortrace.exec import Recording, recording
+    monkeypatch.setitem(globals(), "EXPERTS", 32)       # 2 of them run, so most is zero
+    write(tmp_path / "tiny.gguf")
+    with GGUFFile(tmp_path / "tiny.gguf") as gguf:
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        whole = Recording.of_run(stepper, "x").streams(stepper)
+        monkeypatch.setattr(recording, "_LARGE", 8)
+        run = Recording.of_run(stepper, "x")
+        assert any(isinstance(ev, recording.SparseEvent) for ev in run.events)
+        sparse = run.streams(stepper)
+        for t in range(len(IDS)):
+            np.testing.assert_allclose(sparse.leaving(t), whole.leaving(t), rtol=1e-5, atol=1e-5)
+
+
+def test_going_back_leaves_unused_memory_alone(tiny) -> None:
+    with GGUFFile(tiny) as gguf:
+        stepper = ExecutionStepper(gguf, Ids(VOCAB))
+        start = stepper.snapshot()
+        _scores(stepper)
+        for arrays in stepper._kv.values():
+            for cache in arrays:
+                cache[:, -1] = 7        # would be 0 if all of it were written
+        stepper.restore(start)
+        for arrays in stepper._kv.values():
+            for cache in arrays:
+                assert (cache[:, -1] == 7).all() and not cache[:, :-1].any()
+
+
 def test_going_back_to_a_checkpoint(tiny) -> None:
     with GGUFFile(tiny) as gguf:
         whole = _scores(ExecutionStepper(gguf, Ids(VOCAB)))

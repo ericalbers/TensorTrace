@@ -124,8 +124,11 @@ def dequantize(data: UInt8Array, qtype: Q) -> Float32Array:
         return np.ascontiguousarray(decoder(blocks).reshape(-1))
     out = np.empty((len(blocks), bs), dtype=np.float32)
 
+    warnings = np.geterr()      # threads do not take over the caller's settings
+
     def decode(start: int) -> None:
-        out[start:start + step] = decoder(blocks[start:start + step])
+        with np.errstate(**warnings):
+            out[start:start + step] = decoder(blocks[start:start + step])
 
     list(_workers().map(decode, range(0, len(blocks), step)))
     return out.reshape(-1)
@@ -141,6 +144,10 @@ def _workers() -> ThreadPoolExecutor:
     """The threads that decode. More than four gain nothing: Python lets only one
     run between numpy's own loops."""
     return ThreadPoolExecutor(min(4, os.cpu_count() or 1), thread_name_prefix="decode")
+
+
+if hasattr(os, "register_at_fork"):     # a forked process has none of the threads
+    os.register_at_fork(after_in_child=_workers.cache_clear)
 
 
 def _fp16_column(blocks: UInt8Array, col: slice) -> Float32Array:

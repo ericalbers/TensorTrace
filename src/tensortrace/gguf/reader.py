@@ -17,6 +17,7 @@ from typing import Any, Iterator, Mapping
 import numpy as np
 from numpy.typing import NDArray
 
+from gguf.constants import GGML_QUANT_SIZES
 from gguf.constants import GGMLQuantizationType as Q
 from gguf.constants import GGUFValueType
 from gguf.gguf_reader import GGUFReader, ReaderField
@@ -202,7 +203,11 @@ class GGUFFile:
             if not name.startswith("blk.") or not 0 < rows < total:
                 found[name] = info
                 continue
-            each = info.n_bytes // total
+            each, wide = info.n_bytes // total, info.n_elements // total
+            size, stored = GGML_QUANT_SIZES[info.qtype]
+            if info.n_bytes % total or wide % size or each != wide // size * stored:
+                raise ValueError(f"cannot take {name} apart: its rows are not stored one "
+                                 "after another")
             names = (f"{layer}.{first}.weight", f"{layer}.{second}.weight")
             for part, start, count in ((names[0], 0, total - rows), (names[1], total - rows, rows)):
                 found[part] = replace(

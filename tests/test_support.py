@@ -67,7 +67,7 @@ def test_folders_and_split_files_say_what_to_do(tmp_path: Path) -> None:
     assert "big-00002-of-00002.gguf is missing" in identify(part).problem
     later = _header(tmp_path / "big-00002-of-00002.gguf", "llama")
     assert identify(part).problem is None
-    assert "open big-00001-of-00002.gguf" in identify(later).problem
+    assert identify(later) == identify(part)        # any part stands for the whole model
     assert [f.path for f in find_models(tmp_path)] == [part]
     assert identify(tmp_path / "missing.gguf").problem.startswith("cannot read")
 

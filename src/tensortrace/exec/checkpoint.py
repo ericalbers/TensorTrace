@@ -68,7 +68,9 @@ def restore(stepper: "ExecutionStepper", cp: Checkpoint) -> None:
     for layer, arrays in cp.kv.items():
         for target, saved in zip(stepper._kv[layer], arrays):
             target[:, : cp.kv_len] = saved
-            target[:, cp.kv_len:] = 0.0
+            # Only what was used, up to a token in progress. The rest was never written
+            # and takes no memory until it is: up to 16 GB for a large model.
+            target[:, cp.kv_len:stepper._kv_len + 1] = 0.0
     stepper._kv_len = cp.kv_len
     stepper._residual = None if cp.residual is None else cp.residual.copy()
     stepper._logits = None if cp.logits is None else cp.logits.copy()

@@ -3,7 +3,7 @@
 flowchart TD
     agents(["scripts and LLM agents"]) -.-> cli
     agents -.->|"MCP"| serve
-    cli["cli<br/>29 commands"]
+    cli["cli<br/>all commands"]
     serve["serve<br/>the JSON commands as MCP tools"]
     tools["tools<br/>JSON commands: ask, contrast, patch,<br/>eval, search, explain, align, merge ..."]
     ui["ui<br/>Qt window, tabs, worker thread"]

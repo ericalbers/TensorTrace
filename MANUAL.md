@@ -91,7 +91,7 @@ pip install -e .
 pip install -e ".[dev,viz,tokenizer]"
 
 # only to read edit scripts written in YAML
-pip install pyyaml
+pip install -e ".[yaml]"
 
 # verify
 tensortrace version
@@ -1008,7 +1008,7 @@ tensortrace script sidecar MODEL session.json --out sidecar-patch.json
 
 `script apply` runs the prompt without the edits, then generates from its end with
 and without them and shows the difference. The prompt itself is not re-read with the
-edits. YAML scripts need PyYAML (`pip install pyyaml`). The window cannot save a
+edits. YAML scripts need PyYAML (`pip install -e ".[yaml]"`). The window cannot save a
 script yet; from Python, use `edits.script.save_script`.
 
 `sidecar` exports session-scoped weight edits as a JSON patch file
@@ -1757,7 +1757,7 @@ Start with [docs/ONBOARDING.md](docs/ONBOARDING.md): how the code is organized, 
 diagrams, and where to make common changes.
 
 ```bash
-pip install -e ".[dev,viz,tokenizer]" pyyaml
+pip install -e ".[dev,viz,tokenizer,yaml]"
 QT_QPA_PLATFORM=offscreen pytest -q      # all tests, without opening windows
 ruff check .
 ```

@@ -64,6 +64,8 @@ def check(model: "ModelDesc", gguf: "GGUFFile") -> None:
     problem = why_not(model.architecture)
     if problem:
         raise ValueError(problem)
+    if model.faults:
+        raise ValueError(f"cannot execute {model.architecture}: {model.faults[0]}")
     if model.is_moe:
         _check_experts(model, gguf)
     if model.architecture == "qwen4exp":
@@ -81,9 +83,7 @@ def check(model: "ModelDesc", gguf: "GGUFFile") -> None:
 
 def _check_streams(model: "ModelDesc", gguf: "GGUFFile") -> None:
     lost = [lr.index for lr in model.layers if None in (lr.attn_mix, lr.ffn_mix)
-            or None in (lr.attn_mix.inject, lr.ffn_mix.inject)
-            or model.picks and not lr.is_linear and lr.pick_k
-            and None in (lr.pick_q, lr.pick_q_norm, lr.pick_k_norm)]
+            or None in (lr.attn_mix.inject, lr.ffn_mix.inject)]
     if model.streams < 2 or model.out_mix is None or lost:
         raise ValueError(f"cannot execute {model.architecture}: tensors that mix its parallel "
                          "streams are missing")
@@ -100,6 +100,7 @@ def _check_experts(model: "ModelDesc", gguf: "GGUFFile") -> None:
     odd = [name for name in gguf.tensor_infos
            if "exp_probs_b" in name or re.search(r"_(sh)?exps?\.bias$", name)]
     incomplete = [lr.index for lr in model.layers if lr.is_moe and not (lr.blocks and lr.router)]
+    # 0 means that the file leaves it open; llama.cpp always uses softmax for these designs
     if gguf.metadata.get(f"{model.architecture}.expert_gating_func", 1) not in (0, 1):
         raise ValueError(f"cannot execute {model.architecture}: its router does not use softmax")
     if len({lr.width for lr in model.layers}) > 1:
@@ -159,8 +160,7 @@ def identify(path: str | Path) -> Found:
         return Found(path, architecture, f"this model is split into {len(parts)} files, and "
                      f"{missing[0]} is missing")
     if path != parts[0]:
-        return Found(path, architecture or "", "this is a later part of a split model; open "
-                     f"{parts[0].name}")
+        return identify(parts[0])       # any part stands for the whole model
     return Found(path, architecture, why_not(architecture))
 
 

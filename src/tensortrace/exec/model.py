@@ -299,6 +299,7 @@ _LINEAR = {"attn_qkv": "attn_qkv.weight", "attn_gate": "attn_gate.weight",
 def _qwen35(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
             unrecognized: list[str], head_dim: int) -> dict:
     """Qwen3.5: most layers have linear attention (:mod:`.linear`), the others a gate."""
+    faults: list[str] = []
     for lr in layers:
         # here this name means the norm before the feed-forward part
         lr.ffn_norm, lr.attn_post_norm = lr.attn_post_norm, None
@@ -317,16 +318,23 @@ def _qwen35(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
             # every head has its own values; queries and keys may be fewer and serve in turn
             both = gguf.tensor_infos[lr.attn_qkv].shape[0] - lr.heads * lr.head_dim
             lr.kv_heads = both // max(1, 2 * lr.head_dim)
+            stated = (int(gguf.get(f"{arch}.ssm.group_count", lr.kv_heads)),
+                      int(gguf.get(f"{arch}.ssm.inner_size", lr.heads * lr.head_dim)))
+            if (min(lr.heads, lr.head_dim, lr.kv_heads) < 1 or both != 2 * lr.kv_heads * lr.head_dim
+                    or stated != (lr.kv_heads, lr.heads * lr.head_dim)):
+                faults.append(f"the heads of layer {lr.index}'s linear attention do not fit "
+                              "its matrix")
         else:
             lr.gated = True
-    return {"rope_dim": int(gguf.get(f"{arch}.rope.dimension_count", 0) or head_dim)}
+    return {"rope_dim": int(gguf.get(f"{arch}.rope.dimension_count", 0) or head_dim),
+            "faults": faults}
 
 
 def _qwen4(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
            unrecognized: list[str], head_dim: int) -> dict:
     """Qwen 4: Qwen3.5's layers between parallel streams (:mod:`.streams`)."""
     found = _qwen35(gguf, arch, layers, roles, unrecognized, head_dim)
-    infos = gguf.tensor_infos
+    infos, faults = gguf.tensor_infos, found["faults"]
 
     def claim(name: str, role: Role, layer: int) -> str | None:
         if name not in infos:
@@ -345,7 +353,10 @@ def _qwen4(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
         return int(gguf.get(f"{arch}.{key}", 0) or 0)
 
     ratios = gguf.get(f"{arch}.attention.compress_ratios", 0)
-    block = 0
+    if np.ndim(ratios) and len(ratios) < len(layers):
+        faults.append("its attention filter is not described for every layer")
+        ratios = 0
+    blocks = set()
     for lr in layers:
         i = lr.index
         lr.sigmoid_gate = True
@@ -355,22 +366,34 @@ def _qwen4(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
         lr.ffn_norm = lr.ffn_mix and lr.ffn_mix.norm
         ratio = int(ratios[i] if np.ndim(ratios) else ratios or 0)
         if ratio and not lr.is_linear:
-            block = ratio
+            blocks.add(ratio)
             for part in ("q", "k"):
                 setattr(lr, f"pick_{part}",
                         claim(f"blk.{i}.indexer.{part}_proj.weight", Role.PICK, i))
                 setattr(lr, f"pick_{part}_norm",
                         claim(f"blk.{i}.indexer.{part}_norm.weight", Role.PICK, i))
+            if None in (lr.pick_q, lr.pick_k, lr.pick_q_norm, lr.pick_k_norm):
+                faults.append(f"tensors of layer {i}'s attention filter are missing")
     out = mixer("output_hc", _LAYER_GLOBAL)
     found |= {"streams": number("hyper_connection.count"), "out_mix": out,
               "output_norm": out and out.norm}
-    if block:
-        found["picks"] = Filter(number("attention.indexer.head_count"),
-                                number("attention.indexer.key_length"), block,
-                                number("attention.indexer.top_k") // block)
+    if blocks:
+        block, most = max(blocks), number("attention.indexer.top_k")
+        picks = Filter(number("attention.indexer.head_count"),
+                       number("attention.indexer.key_length"), block, most // block)
+        # the same limits as in llama.cpp
+        if len(blocks) > 1 or block < 2 or most % block or min(
+                picks.heads, picks.size, picks.most) < 1:
+            faults.append("the settings of its attention filter are not valid")
+        else:
+            found["picks"] = picks
     where = gguf.get(f"{arch}.ple.layers")
     if where is not None and np.size(where):
         i = int(np.ravel(where)[0])
+        if np.size(where) > 1 or not 0 <= i < len(layers) or not layers[i].is_linear:
+            faults.append("its table of token sequences belongs to one layer with linear "
+                          f"attention, not to {np.ravel(where).tolist()}")
+            return found
         names = [claim(f"blk.{i}.ple_{part}.weight", Role.STREAMS, i) for part in
                  ("key", "value", "norm_key", "norm_query", "norm_conv", "conv1d")]
         table = claim("per_layer_token_embd.weight", Role.STREAMS, _LAYER_GLOBAL)
@@ -380,10 +403,15 @@ def _qwen4(gguf: "GGUFFile", arch: str, layers: list[LayerRoles], roles: dict,
         if table and None not in names:
             longest, each = number("ple.ngram_size"), number("ple.heads_per_ngram")
             hashes = (longest - 1) * each
+            starts, sizes = numbers("head_offsets")[:hashes], numbers("head_vocab_sizes")[:hashes]
+            if (hashes < 1 or number("ple.conv_kernel") < 1 or len(starts) < hashes
+                    or len(sizes) < hashes or len(numbers("layer_multipliers")) < longest
+                    or min(sizes) < 1 or max(map(sum, zip(starts, sizes))) > infos[table].shape[0]):
+                faults.append("the settings of its table of token sequences are not valid")
+                return found
             found["ngram"] = NGram(
                 i, table, infos[table].shape[1], longest, each, number("ple.eos_token_id"),
-                numbers("layer_multipliers"), numbers("head_offsets")[:hashes],
-                numbers("head_vocab_sizes")[:hashes], number("ple.conv_kernel"), *names,
+                numbers("layer_multipliers"), starts, sizes, number("ple.conv_kernel"), *names,
                 claim("per_layer_token_embd.scale", Role.STREAMS, _LAYER_GLOBAL))
     return found
 
@@ -468,6 +496,10 @@ class ModelDesc:
     roles: dict[str, tuple[Role, int]] = field(default_factory=dict)
     unrecognized: list[str] = field(default_factory=list)
     deferred: list[str] = field(default_factory=list)
+    #: Tensors of layers that only guess ahead; nothing here runs them.
+    skipped: list[str] = field(default_factory=list)
+    #: What is wrong with the file; :func:`.support.check` refuses it for these.
+    faults: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.attn_scale and self.head_dim > 0:
@@ -568,7 +600,8 @@ class ModelDesc:
 
         n_layers = int(_lookup(gguf, "block_count", arch, 0) or 0)
         # Layers that only guess ahead, for speed; they are not part of the answer.
-        n_layers -= int(_lookup(gguf, "nextn_predict_layers", arch, 0) or 0)
+        ahead = int(_lookup(gguf, "nextn_predict_layers", arch, 0) or 0)
+        n_layers -= ahead
         max_layer = max(per_layer, default=-1)
         if n_layers == 0 and max_layer >= 0:
             n_layers = max_layer + 1
@@ -640,6 +673,8 @@ class ModelDesc:
                    else _qwen4(gguf, arch, layers, roles, unrecognized, head_dim)
                    if arch == "qwen4exp" else {})
         output_norm = special.pop("output_norm", output_norm)
+        skipped = sorted(n for n in names if ahead and (m := re.match(r"blk\.(\d+)\.", n))
+                         and int(m.group(1)) >= n_layers)
 
         return cls(
             architecture=arch,
@@ -659,6 +694,7 @@ class ModelDesc:
             ffn_gated=ffn_gated,
             n_experts=n_experts,
             n_experts_used=n_experts_used,
+            # as llama.cpp does: by design, whatever expert_weights_norm says
             experts_normed=arch not in ("olmoe", "qwen2moe"),
             experts_scale=float(_lookup(gguf, "expert_weights_scale", arch, 0) or 1.0),
             token_embd=token_embd,
@@ -666,8 +702,9 @@ class ModelDesc:
             output_norm=output_norm,
             layers=layers,
             roles=roles,
-            unrecognized=unrecognized,
-            deferred=deferred,
+            unrecognized=[n for n in unrecognized if n not in skipped],
+            deferred=[n for n in deferred if n not in skipped],
+            skipped=skipped,
             **special,
         )
 
@@ -684,6 +721,10 @@ class ModelDesc:
         """Bias tensor name for a weight, if the model has one (e.g. qwen2)."""
         candidate = weight_name.replace(".weight", ".bias")
         return candidate if candidate != weight_name else None
+
+    def _sequence_tensors(self, layer: int) -> list[str]:
+        return sorted(name for name, (role, at) in self.roles.items()
+                      if at == layer and role == Role.STREAMS and ".ple_" in name)
 
     def describe(self) -> str:
         linear = [lr for lr in self.layers if lr.is_linear]
@@ -713,6 +754,8 @@ class ModelDesc:
             f"token embd:     {self.token_embd}",
             f"output norm:    {self.output_norm}",
             f"output:         {self.output or '<tied to token embd>'}",
+            *([f"output mix:     {self.out_mix.down}, {self.out_mix.up}"] if self.out_mix else []),
+            *([f"sequences from: {self.ngram.table}"] if self.ngram else []),
         ]
         for lr in self.layers:
             lines.append(f"blk.{lr.index}: " + ", ".join(
@@ -727,6 +770,15 @@ class ModelDesc:
                     ("up_exps", lr.ffn_up_exps), ("down_exps", lr.ffn_down_exps),
                     ("gate_shexp", lr.ffn_gate_shexp), ("up_shexp", lr.ffn_up_shexp),
                     ("down_shexp", lr.ffn_down_shexp), ("shared_gate", lr.shared_gate),
+                    ("qkv", lr.attn_qkv), ("out_gate", lr.attn_gate), ("conv", lr.ssm_conv),
+                    ("alpha", lr.ssm_alpha), ("beta", lr.ssm_beta), ("dt", lr.ssm_dt),
+                    ("a", lr.ssm_a), ("out_norm", lr.ssm_norm),
+                    *((f"{part}_mix_{name}", getattr(mixer, name))
+                      for part, mixer in (("attn", lr.attn_mix), ("ffn", lr.ffn_mix)) if mixer
+                      for name in ("down", "up", "inject")),
+                    ("pick_q", lr.pick_q), ("pick_k", lr.pick_k),
+                    ("pick_q_norm", lr.pick_q_norm), ("pick_k_norm", lr.pick_k_norm),
+                    ("sequences", ", ".join(self._sequence_tensors(lr.index)) or None),
                 ) if v is not None
             ))
             if lr.expert_gates:
@@ -735,6 +787,11 @@ class ModelDesc:
                 lines.append(f"    hybrid (deferred): {lr.hybrid}")
         if self.unrecognized:
             lines.append("unrecognized: " + ", ".join(self.unrecognized))
+        if self.skipped:
+            lines.append(f"not used:     {len(self.skipped)} tensors of layers that only guess "
+                         "ahead, for speed")
+        for fault in self.faults:
+            lines.append(f"problem:      {fault}")
         if self.deferred:
             lines.append("deferred:     " + ", ".join(self.deferred))
         return "\n".join(lines)

@@ -71,6 +71,7 @@ def test_matches_llama_cpp_bit_for_bit(qtype: Q, ggml) -> None:
     np.testing.assert_array_equal(mine, theirs)
 
 
+@pytest.mark.filterwarnings("error")     # the threads keep the caller's settings
 @pytest.mark.parametrize("qtype", BLOCKED_FORMATS)
 def test_large_reads_decoded_in_pieces_are_the_same(qtype: Q) -> None:
     step = dequant._PIECE // dequant.block_size(qtype)
