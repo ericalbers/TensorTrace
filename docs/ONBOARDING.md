@@ -102,7 +102,7 @@ inside the function, to avoid a circular import.
 
 | To find... | Look in |
 |---|---|
-| the model's math | `exec/stepper.py` (order of operations), `exec/ops.py` (the formulas) |
+| the model's math | `exec/stepper.py` (order of operations), `exec/ops.py` (the formulas), `exec/attention.py` (heads) |
 | how tensor names become roles | `exec/roles.py` |
 | what is special about a model family | `exec/arch/`, one module each |
 | how quantized blocks are decoded | `gguf/dequant.py`, `gguf/tensors.py` |
@@ -261,7 +261,8 @@ Two edits at the same place do not add up: the newer one replaces the older. Sur
 different. They change whole matrices, they do add up, and edit records apply on top of them.
 
 `exec/batch.py` has its own, faster version of the forward pass. It honors surgeries and weight
-edits but **ignores edits to activations**. If you change the math in `stepper.py`, change it
+edits but **ignores edits to activations**. The math of attention, experts and streams
+is in functions that both runners call. If you change anything else in `stepper.py`, change it
 there too; `tests/test_surgeon.py` compares the two.
 
 ## 6. What happens when you press Step
@@ -1046,7 +1047,8 @@ Source: [14-data-patches-children.mmd](diagrams/14-data-patches-children.mmd)
 the family differs, and enter it in `RULES` there and in `FAMILIES` in `exec/support.py`. New tensor
 names go in `exec/roles.py`. Matrices that a file stacks in one tensor are taken apart in
 `gguf/reader.py`, so that nothing else needs to know. Handle any
-differences in the math in both `exec/stepper.py` and `exec/batch.py`. Run `tensortrace parity`.
+differences in attention in `exec/attention.py`, and others in both `exec/stepper.py` and
+`exec/batch.py`. Run `tensortrace parity`.
 If part of a model is not implemented, refuse to run it, as is done for DeepSeek; a wrong
 answer looks just like a right one here.
 

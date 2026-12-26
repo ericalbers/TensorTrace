@@ -59,6 +59,13 @@ def gelu(x: NDArray[np.float32]) -> Float32Array:
 ACTIVATIONS = {"silu": silu, "gelu": gelu}
 
 
+def neurons(activation: str, up: Float32Array, gate: Float32Array | None = None) -> Float32Array:
+    """A feed-forward layer's neurons, with or without a gate."""
+    if gate is None:
+        return ACTIVATIONS[activation](up)
+    return ACTIVATIONS[activation](gate) * up
+
+
 def activation_slope(name: str, x: float) -> tuple[float, float]:
     """An activation at one point, and its slope there."""
     x = float(np.clip(x, -80.0, 80.0)) if x < 0 else float(x)
@@ -172,18 +179,14 @@ def rope_apply(
     return out
 
 
-def attention_scores(
-    queries: Float32Array, keys: Float32Array, scale: float
-) -> Float32Array:
-    """Scaled dot-product attention scores.
+def attention_scores(queries: Float32Array, keys: Float32Array, scale: float) -> Float32Array:
+    """Scaled dot products ``(heads, queries, tokens)``.
 
-    ``queries``: ``(n_heads, head_dim)``; ``keys``: ``(n_heads, n_pos, head_dim)``
-    — i.e. GQA head repetition must already be applied by the caller via
-    :func:`repeat_kv`. ``scale`` is usually ``1 / sqrt(head_dim)``. Returns
-    ``(n_heads, n_pos)``.
+    ``queries`` are ``(heads, queries, head_dim)`` and ``keys`` ``(heads, tokens,
+    head_dim)``, already repeated for heads that share them (:func:`repeat_kv`).
+    ``scale`` is usually ``1 / sqrt(head_dim)``.
     """
-    scores = np.einsum("hd,hpd->hp", queries, keys)
-    return (scores * np.float32(scale)).astype(np.float32)
+    return queries @ keys.transpose(0, 2, 1) * np.float32(scale)
 
 
 def attention_shares(weights: Float32Array) -> Float32Array:

@@ -81,6 +81,7 @@ tensortrace/
 │   ├── branch.py           # checkpoint + edits + rules, replayable
 │   ├── weights.py          # keeps decoded weights between tokens
 │   ├── experts.py          # mixture-of-experts layers as one wide layer
+│   ├── attention.py        # ordinary attention, shared by the stepper and BatchRunner
 │   ├── linear.py           # linear attention, as weights on earlier tokens
 │   ├── streams.py          # Qwen 4: parallel streams, sequence table, attention filter
 │   ├── support.py          # what a file is, and which designs can be run

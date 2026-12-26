@@ -31,7 +31,7 @@ from numpy.typing import NDArray
 from tensortrace.gguf import GGUFFile
 from tensortrace.gguf.tensors import normalize_index
 
-from . import experts, linear, ops, streams, support
+from . import attention, experts, linear, ops, streams, support
 from .events import ExecPoint, OpType, StepEvent
 from .model import LayerRoles, ModelDesc
 from .tokenizer import Tokenizer
@@ -97,7 +97,6 @@ class ExecutionStepper:
         # 40960 * 28 layers); cap the cache at max_kv tokens for the debugger.
         self._kv_capacity = min(int(max_kv), max(1, self.model.context_length))
 
-        self._activate = ops.ACTIVATIONS[self.model.activation]
         self._rope_tables: dict[bool, tuple[Float32Array, Float32Array]] = {}
 
         self._kv: dict[int, tuple[Float32Array, ...]] = {}
@@ -328,10 +327,6 @@ class ExecutionStepper:
         The rest of a head's attention is shared among what it may still read;
         a head with nothing left reads nothing.
         """
-        beyond = scores.shape[-1] - self.model.window
-        if self.model.is_windowed(layer) and beyond > 0:
-            scores = scores.copy()
-            scores[:, :beyond] = -np.inf
         if self.patch_table is None:
             return ops.softmax(scores)
         masked = self.patch_table.mask_attention(layer, scores)
@@ -636,53 +631,29 @@ class ExecutionStepper:
         yield StepEvent(ExecPoint(lr.index, OpType.ATTN_QKV_PROJ, token_idx),
                         lr.attn_q, values=q.copy())
 
-        gate = None
-        if lr.gated:            # half of what is projected gates the head's output
-            q, gate = q.reshape(lr.heads, 2, lr.head_dim).transpose(1, 0, 2)
-        q = q.reshape(lr.heads, lr.head_dim)
-        k = k.reshape(lr.kv_heads, lr.head_dim)
-        # Q/K RMSNorm before RoPE: per head in Qwen3, over all heads in OLMoE.
-        if lr.attn_q_norm is not None:
-            q = ops.head_norm(q, self.read(lr.attn_q_norm), model.norm_eps)
-        if lr.attn_k_norm is not None:
-            k = ops.head_norm(k, self.read(lr.attn_k_norm), model.norm_eps)
-
-        # RoPE pairing layout: Llama interleaves adjacent pairs; the Qwen
-        # and Gemma families use the split-half (neox) layout.
-        cos, sin = self.rope(lr.index, position + 1)
-        q = ops.rope_apply(q, position, cos, sin, style=model.rope_style)
-        q = q * model.sharpness(position)
-        k = ops.rope_apply(k, position, cos, sin, style=model.rope_style)
-        v = v.reshape(lr.kv_heads, lr.head_dim)
-
+        parts = attention.split(self.read, self.rope, model, lr, q[None], k[None], v[None],
+                                np.array([position]))
         k_cache, v_cache = self._kv[lr.index][:2]
-        k_cache[:, self._kv_len] = k
-        v_cache[:, self._kv_len] = v
+        k_cache[:, self._kv_len] = parts.k[:, 0]
+        v_cache[:, self._kv_len] = parts.v[:, 0]
 
         n_pos = self._kv_len + 1
-        k_rep = ops.repeat_kv(k_cache[:, :n_pos], model.n_kv_repeat)
-        scores = ops.soft_cap(ops.attention_scores(q, k_rep, model.attn_scale),
-                              model.attn_cap)
+        scores = attention.scores(model, parts.q, k_cache[:, :n_pos])[:, 0]
         yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SCORES, token_idx),
                         lr.attn_q, values=scores.copy(), attention_weights=scores.copy())
 
+        raw = None
         if lr.pick_k is not None:
             raw = self._kv[lr.index][2][0]
             raw[self._kv_len] = self._matvec(lr.pick_k, h)
-            hidden = streams.left_out(
-                self.read, self._rows, lambda x, at: ops.rope_apply(
-                    x, at, *self.rope(lr.index, n_pos), style=model.rope_style),
-                lr, model.picks, model.norm_eps, h[None], raw[:n_pos])
-            if hidden is not None:
-                scores = np.where(hidden[0], -np.inf, scores).astype(np.float32)
+            raw = raw[:n_pos]
+        scores[:, attention.closed(self.read, self._rows, self.rope, model, lr, h[None], n_pos,
+                                   raw)[0]] = -np.inf
         probs = self._attend(lr.index, scores)
         yield StepEvent(ExecPoint(lr.index, OpType.ATTN_SOFTMAX, token_idx),
                         lr.attn_q, attention_weights=probs.copy())
 
-        values = ops.repeat_kv(v_cache[:, :n_pos], model.n_kv_repeat)
-        attn = np.einsum("hp,hpd->hd", probs, values)
-        if gate is not None:
-            attn = attn * ops.sigmoid(gate)
+        attn = attention.passed(model, probs[:, None], v_cache[:, :n_pos], parts.gate)[:, 0]
         attn = self.write(f"act.blk.{lr.index}.head", attn, layer=lr.index)
         yield StepEvent(ExecPoint(lr.index, OpType.ATTN_VALUE_AGG, token_idx),
                         lr.attn_v, values=attn.copy())
@@ -727,15 +698,16 @@ class ExecutionStepper:
             u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
             yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                             lr.ffn_up, values=u.copy())
-            a = (self._activate(g) * u).astype(np.float32)
-            a = self.write(f"act.blk.{lr.index}.ffn", a, layer=lr.index)
+            a = self.write(f"act.blk.{lr.index}.ffn", ops.neurons(model.activation, u, g),
+                           layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
                             lr.ffn_gate, values=a.copy())
         else:
             u = self._proj(lr.ffn_up, h, OpType.FFN_UP)
             yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx),
                             lr.ffn_up, values=u.copy())
-            a = self.write(f"act.blk.{lr.index}.ffn", self._activate(u), layer=lr.index)
+            a = self.write(f"act.blk.{lr.index}.ffn", ops.neurons(model.activation, u),
+                           layer=lr.index)
             yield StepEvent(ExecPoint(lr.index, OpType.ACTIVATION, token_idx),
                             lr.ffn_up, values=a.copy())
 
@@ -765,10 +737,9 @@ class ExecutionStepper:
                                             chosen, shares)
             if not len(rows):
                 continue
-            gates[block.span] = block.weights(self.read, "gate") @ h
-            ups[block.span] = block.weights(self.read, "up") @ h
-            neurons[block.span] = (self._activate(gates[block.span]) * ups[block.span]
-                                   * share[0])
+            for row, part in zip((gates, ups, neurons), experts.run(
+                    self.read, self.model, block, h[None], share)):
+                row[block.span] = part[0]
         first = lr.blocks[0]
         yield StepEvent(ExecPoint(lr.index, OpType.FFN_GATE, token_idx), first.gate, values=gates)
         yield StepEvent(ExecPoint(lr.index, OpType.FFN_UP, token_idx), first.up, values=ups)

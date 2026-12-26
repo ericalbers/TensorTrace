@@ -3,9 +3,11 @@
 The stepper decodes every weight again for every token, which is what makes
 each operation inspectable, and slow. Here all tokens of all prompts go
 through a layer together, so each weight is decoded once per pass. The math is
-the stepper's (the tests compare them); there are no events, and only edits to
-weights apply, not edits to activations. ``BatchRunner.change`` can replace
-activity instead.
+the stepper's: attention, experts and streams are functions that both call
+(:mod:`.attention`, :mod:`.linear`, :mod:`.experts`, :mod:`.streams`), and the
+tests compare the results with each other and with llama.cpp. There are no
+events, and only edits to weights apply, not edits to activations.
+``BatchRunner.change`` can replace activity instead.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
-from . import experts, linear, ops, streams
+from . import attention, experts, linear, ops, streams
 from .stepper import ExecutionStepper
 from .weights import free_memory
 
@@ -182,7 +184,6 @@ class BatchRunner:
         last = ends - 1
         positions = np.concatenate([np.arange(self.lengths[p], self.lengths[p] + count)
                                     for p, count in zip(which, counts)])
-        activate = ops.ACTIVATIONS[model.activation]
         if model.streams and x.ndim == 2:
             x = np.repeat(x[:, None], model.streams, axis=1)
 
@@ -192,7 +193,7 @@ class BatchRunner:
             if model.ngram is not None and roles.index == model.ngram.layer:
                 x = x + self._sequences(x, which, spans)
             h, shares = self._enter(x, roles.attn_norm, roles.attn_mix)
-            mixed, attention = (self._linear_heads if roles.is_linear else self._heads)(
+            mixed, shown = (self._linear_heads if roles.is_linear else self._heads)(
                 roles, h, which, spans, positions, on_pass is not None)
             if self.change is not None:
                 mixed = self.change("head", roles.index, mixed)
@@ -208,9 +209,9 @@ class BatchRunner:
             if roles.blocks:
                 neurons, written = self._experts(roles, h, last if on_layer is not None else None)
             else:
-                neurons = project(roles.ffn_up, h)
-                neurons = (activate(project(roles.ffn_gate, h)) * neurons if model.ffn_gated
-                           else activate(neurons))
+                up = project(roles.ffn_up, h)
+                neurons = ops.neurons(model.activation, up,
+                                      project(roles.ffn_gate, h) if model.ffn_gated else None)
                 if self.change is not None:
                     neurons = self.change("ffn", roles.index, neurons)
                 written = project(roles.ffn_down, neurons)
@@ -234,7 +235,7 @@ class BatchRunner:
                                    for g in (attn_gain, ffn_gain))
                 on_layer(roles.index, neurons, mixed[last], one[last])
             if on_pass is not None:
-                on_pass(roles.index, attention, one)
+                on_pass(roles.index, shown, one)
         return x
 
     def _enter(self, x: np.ndarray, norm: str, mixer: "streams.Mixer | None"):
@@ -259,74 +260,49 @@ class BatchRunner:
                 kept[None] if old is None else np.concatenate([old[0], kept[None]], axis=1),)
         return out
 
-    def _filtered(self, roles, h: np.ndarray, p: int, seen: int) -> np.ndarray | None:
-        """Which tokens the last ones of a prompt may not read (Qwen 4)."""
+    def _filter_keys(self, roles, h: np.ndarray, p: int) -> np.ndarray:
+        """The keys of a prompt's tokens for Qwen 4's filter, the last ones added."""
         raw = self._project(roles.pick_k, h)[None]
         key = ("picks", roles.index)
         if key in self._cache[p]:
             raw = np.concatenate([self._cache[p][key][0], raw], axis=1)
         self._cache[p][key] = (raw,)
-        return streams.left_out(
-            self.stepper.read, self._project, lambda x, at: ops.rope_apply(
-                x, at, *self.stepper.rope(roles.index, seen), style=self.model.rope_style),
-            roles, self.model.picks, self.model.norm_eps, h, raw[0])
+        return raw[0]
 
     def _heads(self, roles, h: np.ndarray, which: list[int], spans: list[slice],
                positions: np.ndarray, wanted: bool):
         """What every head passes on for every row, and its attention if ``wanted``."""
-        read, model, project = self.stepper.read, self.model, self._project
-        gate = None
-        q = project(roles.attn_q, h)
-        if roles.gated:
-            q, gate = q.reshape(len(h), roles.heads, 2, -1).transpose(2, 0, 1, 3)
-        q = q.reshape(-1, roles.heads, roles.head_dim)
-        k = project(roles.attn_k, h).reshape(-1, roles.kv_heads, roles.head_dim)
-        v = project(roles.attn_v, h).reshape(-1, roles.kv_heads, roles.head_dim)
-        if roles.attn_q_norm is not None:
-            q = ops.head_norm(q, read(roles.attn_q_norm), model.norm_eps)
-        if roles.attn_k_norm is not None:
-            k = ops.head_norm(k, read(roles.attn_k_norm), model.norm_eps)
-        q, k, v = (a.transpose(1, 0, 2) for a in (q, k, v))     # heads first
-        cos, sin = self.stepper.rope(roles.index, int(positions.max()) + 1)
-        q = ops.rope_apply(q, positions, cos, sin, style=model.rope_style)
-        q = q * model.sharpness(positions)[..., None]
-        k = ops.rope_apply(k, positions, cos, sin, style=model.rope_style)
+        read, rope, model, project = (self.stepper.read, self.stepper.rope, self.model,
+                                      self._project)
+        parts = attention.split(read, rope, model, roles, project(roles.attn_q, h),
+                                project(roles.attn_k, h), project(roles.attn_v, h), positions)
         mixed = np.empty((len(h), roles.heads, roles.head_dim), dtype=np.float32)
-        attention = []
+        shown = []
         for p, span in zip(which, spans):
-            keys, values = k[:, span], v[:, span]
+            keys, values = parts.k[:, span], parts.v[:, span]
             if roles.index in self._cache[p]:
                 old = self._cache[p][roles.index]
                 keys = np.concatenate([old[0], keys], axis=1)
                 values = np.concatenate([old[1], values], axis=1)
             self._cache[p][roles.index] = (keys, values)
-            keys = ops.repeat_kv(keys, model.n_kv_repeat)
-            values = ops.repeat_kv(values, model.n_kv_repeat)
-            match = q[:, span] @ keys.transpose(0, 2, 1) * np.float32(model.attn_scale)
-            match = ops.soft_cap(match, model.attn_cap)
-            queries, seen = match.shape[1:]
-            future = np.triu(np.ones((queries, seen), dtype=bool), seen - queries + 1)
-            if model.is_windowed(roles.index):
-                future |= np.tri(queries, seen, seen - queries - model.window, dtype=bool)
-            if roles.pick_k is not None:
-                hidden = self._filtered(roles, h[span], p, seen)
-                if hidden is not None:
-                    future |= hidden
-            match[:, future] = -np.inf
+            match = attention.scores(model, parts.q[:, span], keys)
+            raw = None if roles.pick_k is None else self._filter_keys(roles, h[span], p)
+            match[:, attention.closed(read, project, rope, model, roles, h[span],
+                                      keys.shape[1], raw)] = -np.inf
             weights = ops.softmax(match)
-            mixed[span] = (weights @ values).transpose(1, 0, 2)
+            mixed[span] = attention.passed(
+                model, weights, values,
+                None if parts.gate is None else parts.gate[:, span]).transpose(1, 0, 2)
             if wanted:
-                attention.append(weights)
-        if gate is not None:
-            mixed *= ops.sigmoid(gate)
-        return mixed, attention
+                shown.append(weights)
+        return mixed, shown
 
     def _linear_heads(self, roles, h: np.ndarray, which: list[int], spans: list[slice],
                       positions: np.ndarray, wanted: bool):
         """:meth:`_heads` for a layer with linear attention (:mod:`.linear`)."""
         read, eps = self.stepper.read, self.model.norm_eps
         mixed = np.empty((len(h), roles.heads, roles.head_dim), dtype=np.float32)
-        attention = []
+        shown = []
         # all prompts at once: these weights are large, and would be decoded for each
         whole = {name: self._project(name, h) for name in
                  (roles.attn_qkv, roles.ssm_beta, roles.ssm_alpha, roles.attn_gate)}
@@ -341,18 +317,17 @@ class BatchRunner:
             if wanted or parts.q.shape[1] == 1:
                 weights = linear.weights(parts.q, keys)
                 passed = weights @ values
-                attention.append(weights)
+                shown.append(weights)
             else:
                 passed = linear.outputs(parts.q, keys, values)
             mixed[span] = linear.finish(read, roles, eps, passed.transpose(1, 0, 2), parts.gate)
-        return mixed, attention
+        return mixed, shown
 
     def _experts(self, roles, h: np.ndarray, last: np.ndarray | None):
         """An expert layer: the neurons of the rows ``last``, and what every row
         writes. All rows' neurons at once can be large (:mod:`.experts`), so they
         are only put together for ``change``."""
         read, model = self.stepper.read, self.model
-        activate = ops.ACTIVATIONS[model.activation]
         chosen, shares = experts.route(model, self._project(roles.router, h))
         written = np.zeros_like(h)
         kept = np.arange(len(h)) if self.change is not None else last
@@ -362,9 +337,7 @@ class BatchRunner:
             rows, share = experts.shares_of(read, model, roles, block, h, chosen, shares)
             if not len(rows):
                 continue
-            x = h[rows]
-            active = (activate(x @ block.weights(read, "gate").T)
-                      * (x @ block.weights(read, "up").T) * share[:, None])
+            active = experts.run(read, model, block, h[rows], share)[-1]
             if kept is not None:
                 _, mine, into = np.intersect1d(rows, kept, assume_unique=True,
                                                return_indices=True)

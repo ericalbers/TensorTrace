@@ -128,6 +128,14 @@ def route(model: "ModelDesc", scores: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return chosen, (shares * np.float32(model.experts_scale)).astype(np.float32)
 
 
+def run(read: Callable[..., np.ndarray], model: "ModelDesc", block: Block, h: np.ndarray,
+        share: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """An expert's gates, ups and neurons for the rows of ``h``; the neurons times its share."""
+    gate = h @ block.weights(read, "gate").T
+    up = h @ block.weights(read, "up").T
+    return gate, up, ops.neurons(model.activation, up, gate) * share[:, None]
+
+
 def shares_of(read, model: "ModelDesc", roles: "LayerRoles", block: Block, h: np.ndarray,
               chosen: np.ndarray, shares: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """The rows of ``h`` that an expert runs for, and its share in each."""
