@@ -44,7 +44,7 @@ tensortrace patch export fix.json edited.gguf                  # save the change
 | Read | For |
 |---|---|
 | [docs/overview/index.html](docs/overview/index.html) | what TensorTrace can do, on one page to show to others (open it in a browser) |
-| [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 16 slides with speaker notes |
+| [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 17 slides with speaker notes |
 | [docs/TensorTrace-user-guide.pptx](docs/TensorTrace-user-guide.pptx) | learning the window: every tab and feature on a slide, with captures and steps |
 | [MANUAL.md](MANUAL.md) | installing and using TensorTrace: the window, every command, the Python API |
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | working on the code: a guided tour with diagrams. **New engineers start here** |
@@ -164,6 +164,10 @@ attention. Press **F** to fly to the object and show only what is connected to i
 
 A word such as *Plant* can also be **lit up**: the neurons, heads and channels that make up its
 vector shine in every layer, without running a prompt.
+
+The **Vectors** tab draws the path of a token, or of any word you type, through the layers, with
+**trails** for the neurons and heads that moved it. Click one for its **dossier**: what was
+measured about that part, and a test of what the model predicts without it.
 
 ### 2.6 Recording, Replay and Comparison
 

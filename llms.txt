@@ -15,6 +15,7 @@ Use TensorTrace to:
 - score a patch on prompts that should change and prompts that should not, and search for the best one automatically
 - measure how often a behavior appears when answers are sampled with a temperature
 - explore latent space: word vectors, attention maps, and what the model would say after each layer (logit lens)
+- see which neurons and heads moved a word's vector in each layer, and test what the model predicts without one of them
 - compare two prompts, two runs or two models, and combine two models into one child
   (fine-tunes of one model become a normal `.gguf` file)
 
@@ -62,7 +63,7 @@ Or run single commands, which print JSON:
 - [README](README.md): what it is, supported models and limits
 - [Manual](MANUAL.md): installing, getting a model, example commands, the window, every command, the Python API
 - [Illustrated user guide](docs/TensorTrace-user-guide.pptx): every tab with pictures and steps (PowerPoint)
-- [Presentation](docs/TensorTrace-overview.pptx): 16 slides for showing it to others (PowerPoint)
+- [Presentation](docs/TensorTrace-overview.pptx): 17 slides for showing it to others (PowerPoint)
 
 ## For contributors
 
