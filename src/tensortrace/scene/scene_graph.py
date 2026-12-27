@@ -30,7 +30,7 @@ Scene layout (spec README section 2.3):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable
 
@@ -521,7 +521,14 @@ class SceneGraph:
     def hit_of(self, kind: RowKind, layer: int, index: int) -> SphereHit | None:
         """The object's current state, by channel, head, neuron or token number."""
         row = self.rows.get((kind, layer))
-        return None if row is None else self.lookup(kind, layer, self.sphere_of(row, index))
+        if row is None:
+            return None
+        hit = self.lookup(kind, layer, self.sphere_of(row, index))
+        if hit is None or hit.index == (index,) or not 0 <= index < row.n_source:
+            return hit
+        # its sphere shows a stronger channel of the same group at the moment
+        known = row.full is not None and index < len(row.full)
+        return replace(hit, index=(int(index),), value=float(row.full[index]) if known else 0.0)
 
     def set_focus(self, trace: ObjectTrace | None) -> None:
         """Show only this object and what flows in and out of it."""

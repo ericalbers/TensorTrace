@@ -102,6 +102,22 @@ def test_focus_shows_the_linked_channels(ran) -> None:
     np.testing.assert_array_equal(points[1::2], np.tile(center, (len(rgba), 1)))
 
 
+def test_every_neuron_can_be_asked_for_though_spheres_are_fewer(ran) -> None:
+    _, record, graph = ran
+    row, neurons = graph.rows[(RowKind.FFN, 1)], record.layers[1].neurons
+    assert len(row.centers) < len(neurons)
+    graph.deselect()
+    shown = set(row.source_indices.tolist())
+    for index in range(len(neurons)):
+        hit = graph.hit_of(RowKind.FFN, 1, index)
+        assert hit.index == (index,) and hit.value == neurons[index]
+        assert hit.point_id == graph.sphere_of(row, index)
+    assert set(row.source_indices.tolist()) == shown        # asking changes nothing
+    hidden = next(i for i in range(len(neurons)) if i not in shown)
+    graph.select(RowKind.FFN, 1, hidden)
+    assert graph.lookup(RowKind.FFN, 1, graph.sphere_of(row, hidden)).index == (hidden,)
+
+
 @pytest.mark.parametrize("kind, name, index", [
     (RowKind.FFN, "ffn", 7), (RowKind.HEAD, "head", 0), (RowKind.RESIDUAL, "residual", 3)])
 def test_focus_centers_the_object_with_every_link_in_view(ran, kind, name, index) -> None:
