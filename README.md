@@ -309,6 +309,17 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 
 ---
 
+## Search Keywords
+
+TensorTrace (also written *Tensor Trace*) is useful if you are looking for: an LLM visualizer, LLM
+debugger or GGUF viewer; a way to see neurons, attention heads and weights inside a transformer;
+mechanistic interpretability and explainable AI (XAI) tools; logit lens, activation patching, causal
+tracing, attribution graphs, circuits, transcoder features and activation steering for local models;
+abliteration, refusal removal, weight editing, model merging or model surgery on GGUF files; an MCP
+server or JSON command line that lets AI agents study and patch a language model.
+
+---
+
 ## Author and License
 
 TensorTrace is made by Eric Albers ([website](https://www.ericalbers.com),

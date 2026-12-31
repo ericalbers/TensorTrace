@@ -59,6 +59,10 @@ Or run single commands, which print JSON:
 - `tensortrace merge average A B --base ORIGINAL --out child.gguf`: combine two fine-tunes of one model
 - `tensortrace align MODEL_A MODEL_B`: how far two models' latent spaces map onto each other
 
+## Keywords
+
+LLM visualizer, LLM debugger, GGUF viewer, GGUF editor, transformer visualization, neuron viewer, attention visualization, mechanistic interpretability, explainable AI, XAI, logit lens, activation patching, causal tracing, attribution graph, circuit tracing, transcoder features, activation steering, steering vectors, abliteration, refusal direction, weight editing, model surgery, model merging, llama.cpp, Qwen, Llama, Gemma, Phi, Mistral, Granite, mixture of experts, MCP server, tools for AI agents, 3D
+
 ## For people
 
 - [README](README.md): what it is, supported models and limits
@@ -68,6 +72,7 @@ Or run single commands, which print JSON:
 
 ## For contributors
 
+- [AGENTS.md](AGENTS.md): for coding agents that change this repository
 - [Contributing](CONTRIBUTING.md): reporting a bug, and what a change needs
 - [Onboarding](docs/ONBOARDING.md): a guided tour of the code with diagrams, setup and tests
 - [Architecture](ARCHITECTURE.md): the rules the design depends on, and the main types
