@@ -2,8 +2,19 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>TensorTrace overview</title>
-<meta name="claude:search" content="One-page overview of TensorTrace, a desktop program for looking inside language models: what it shows, what it can change, a worked example with a bar chart, and its limits. Dark picture of a model layer as spheres at the top, white page below. Also: product sheet, one-pager, feature summary, LLM interpretability tool.">
+<title>TensorTrace: see inside, explain and edit open-weight LLMs</title>
+<meta name="description" content="See inside, explain and edit open-weight LLMs (GGUF): a free, open-source 3D visualizer, interpretability toolkit and weight editor for Llama, Qwen, Gemma, Phi and Mistral. Runs on your own computer.">
+<link rel="canonical" href="https://ericalbers.github.io/TensorTrace/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="TensorTrace">
+<meta property="og:title" content="TensorTrace: see inside, explain and edit open-weight LLMs">
+<meta property="og:description" content="See inside, explain and edit open-weight LLMs (GGUF): a free, open-source 3D visualizer, interpretability toolkit and weight editor for Llama, Qwen, Gemma, Phi and Mistral. Runs on your own computer.">
+<meta property="og:url" content="https://ericalbers.github.io/TensorTrace/">
+<meta property="og:image" content="https://ericalbers.github.io/TensorTrace/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"TensorTrace","description":"See inside, explain and edit open-weight LLMs (GGUF): a free, open-source 3D visualizer, interpretability toolkit and weight editor for Llama, Qwen, Gemma, Phi and Mistral. Runs on your own computer.","url":"https://ericalbers.github.io/TensorTrace/","codeRepository":"https://github.com/ericalbers/TensorTrace","programmingLanguage":"Python","license":"https://opensource.org/license/mit","keywords":"LLM visualizer, mechanistic interpretability, GGUF, activation patching, logit lens, abliteration, model editing, MCP server","author":{"@type":"Person","name":"Eric Albers","url":"https://www.ericalbers.com"}}
+</script>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;600&display=swap">
 <style>
@@ -19,6 +30,7 @@ p{margin:0}
 header{background:#000;color:#f4f4f2}
 header .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px 48px;align-items:end;padding-block:32px 4px}
 header p{color:#c9cacd;font-size:17px;max-width:60ch}
+header a{color:#ff9142;font-weight:600}
 header h1 small{display:block;font-size:20px;color:#ff9142;margin-bottom:10px}
 figure{margin:0}
 figure img{display:block;width:100%;height:clamp(200px,34vw,430px);object-fit:cover;object-position:50% 72%}
@@ -47,7 +59,7 @@ header .in{padding-block:20px 0;gap:4px 24px;grid-template-columns:1fr 1fr}figur
 <header>
 <div><div class="in">
 <h1><small>TensorTrace</small>See inside a language model, and change what you find</h1>
-<p>A desktop program that runs an AI language model one operation at a time and draws what happens. You can stop anywhere, find out why it chose a word, edit it and see the difference.</p>
+<p>A desktop program that runs an AI language model one operation at a time and draws what happens. You can stop anywhere, find out why it chose a word, edit it and see the difference. <a href="https://github.com/ericalbers/TensorTrace">Get it free on GitHub</a></p>
 </div></div>
 <figure><img src="scene.png" alt="One layer of a model drawn as rows of colored spheres joined by orange and blue lines">
 <figcaption>One layer of the model Qwen3-0.6B at work. Spheres are neurons and channels, larger and brighter when more active. Orange lines add to a value, blue lines subtract from it. The colored curves show which earlier words are being read.</figcaption></figure>

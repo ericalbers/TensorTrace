@@ -1,0 +1,36 @@
+# Puts the overview page on https://ericalbers.github.io/TensorTrace/
+name: Pages
+on:
+  push:
+    branches: [main]
+    paths: [docs/overview/**, docs/social-preview.png, llms.txt, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          cp -r docs/overview _site
+          cp docs/social-preview.png _site/
+          # its links are relative to the repository
+          sed -E 's#\]\(([^):]+)\)#](https://github.com/ericalbers/TensorTrace/blob/main/\1)#g' llms.txt > _site/llms.txt
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v5

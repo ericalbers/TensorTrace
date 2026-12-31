@@ -53,6 +53,7 @@ yaml = [
 ]
 
 [project.urls]
+Homepage = "https://ericalbers.github.io/TensorTrace/"
 Repository = "https://github.com/ericalbers/TensorTrace"
 Documentation = "https://github.com/ericalbers/TensorTrace/blob/main/MANUAL.md"
 Issues = "https://github.com/ericalbers/TensorTrace/issues"

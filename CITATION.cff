@@ -11,6 +11,7 @@ authors:
     email: eric@ericalbers.com
     website: https://www.ericalbers.com
 version: 0.2.0
+date-released: "2026-12-31"
 license: MIT
 repository-code: https://github.com/ericalbers/TensorTrace
 keywords:

@@ -54,7 +54,7 @@ tensortrace patch export fix.json edited.gguf                  # save the change
 
 | Read | For |
 |---|---|
-| [docs/overview/index.html](docs/overview/index.html) | what TensorTrace can do, on one page to show to others (open it in a browser) |
+| [ericalbers.github.io/TensorTrace](https://ericalbers.github.io/TensorTrace/) | what TensorTrace can do, on one page to show to others (source: [docs/overview/index.html](docs/overview/index.html)) |
 | [docs/TensorTrace-overview.pptx](docs/TensorTrace-overview.pptx) | presenting TensorTrace: 17 slides with speaker notes |
 | [docs/TensorTrace-user-guide.pptx](docs/TensorTrace-user-guide.pptx) | learning the window: every tab and feature on a slide, with captures and steps |
 | [MANUAL.md](MANUAL.md) | installing and using TensorTrace: the window, every command, the Python API |
