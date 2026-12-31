@@ -13,5 +13,5 @@ frames/
 # unfinished downloads and exports
 *.part
 
-# Downloaded models and concept sets
-/models/
+# Downloaded models and concept sets (a folder, or a link to one)
+/models
