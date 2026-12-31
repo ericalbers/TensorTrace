@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: If you use TensorTrace in your work, please cite it as below.
+type: software
+title: "TensorTrace: see inside, explain and edit open-weight LLMs"
+abstract: >-
+  A 3D step-by-step visualizer, interpretability tool and weight editor for language models in
+  GGUF format, with JSON commands and MCP tools for LLM agents.
+authors:
+  - family-names: Albers
+    given-names: Eric
+    email: eric@ericalbers.com
+    website: https://www.ericalbers.com
+version: 0.2.0
+license: MIT
+repository-code: https://github.com/ericalbers/TensorTrace
+keywords:
+  - mechanistic interpretability
+  - large language models
+  - GGUF
+  - activation patching
+  - model editing
+  - visualization

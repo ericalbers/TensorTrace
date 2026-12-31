@@ -79,7 +79,7 @@ ternary (`TQ1_0`, `TQ2_0`) and 4-bit float (`MXFP4`, `NVFP4`) formats are not su
 ## 3. Installation
 
 ```bash
-git clone <this repo> && cd TensorTrace
+git clone https://github.com/ericalbers/TensorTrace.git && cd TensorTrace
 
 python3 -m venv .venv
 source .venv/bin/activate

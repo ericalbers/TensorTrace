@@ -1,7 +1,12 @@
-# TensorTrace — A Single-Step Neural Activity Visualizer for Open-Weight LLMs
+# TensorTrace: see inside, explain and edit open-weight LLMs
 
-**Version:** 0.2
-**Model format:** GGUF v3 (quantized and full-precision tensors)
+[![CI](https://github.com/ericalbers/TensorTrace/actions/workflows/ci.yml/badge.svg)](https://github.com/ericalbers/TensorTrace/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)
+![Model format: GGUF](https://img.shields.io/badge/models-GGUF-orange.svg)
+
+**A 3D step-by-step visualizer, debugger and weight editor for language models that run on your own
+computer.**
 
 ![The 3-D view of Qwen3-0.6B](docs/screenshot.png)
 
@@ -18,8 +23,14 @@ Qwen3-0.6B.
 - **Let an LLM agent do it:** JSON commands and an MCP server. Agents: start with
   [llms.txt](llms.txt) and [the agent guide](docs/AGENTS-GUIDE.md).
 
+Install it and open a small model (Linux, Python 3.12 or later, about 4 GB of free memory):
+
 ```bash
+git clone https://github.com/ericalbers/TensorTrace.git && cd TensorTrace
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[viz,tokenizer]"
+mkdir -p models && curl -L -o models/Qwen3-0.6B-Q4_K_M.gguf \
+  https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf
 tensortrace ui models/Qwen3-0.6B-Q4_K_M.gguf --prompt "The capital of France is" --tokenizer llamacpp
 ```
 
@@ -302,5 +313,6 @@ The Latent space tab and the Tensor Surgeon use a faster path that runs many pro
 
 TensorTrace is made by Eric Albers ([website](https://www.ericalbers.com),
 [LinkedIn](https://www.linkedin.com/in/ericalbers314)) and released under the
-[MIT License](LICENSE). Models are not part of it: each has its own license, which also applies
+[MIT License](LICENSE). Contact: <eric@ericalbers.com>. To report a bug, suggest something or
+help, see [CONTRIBUTING.md](CONTRIBUTING.md); to cite TensorTrace, [CITATION.cff](CITATION.cff). Models are not part of it: each has its own license, which also applies
 to edited copies.

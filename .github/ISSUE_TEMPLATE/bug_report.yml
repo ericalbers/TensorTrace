@@ -1,0 +1,22 @@
+name: Bug report
+description: Something fails, or a number looks wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the command or the steps in the window, and the full error message.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      placeholder: Qwen3-0.6B-Q4_K_M.gguf, from huggingface.co/unsloth/Qwen3-0.6B-GGUF
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Operating system, Python version and memory
+      placeholder: Ubuntu 24.04, Python 3.12, 32 GB

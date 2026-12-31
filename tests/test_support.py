@@ -42,7 +42,7 @@ def test_the_design_is_read_from_the_file_and_not_its_name(tmp_path: Path, first
 def test_an_unknown_design_is_refused_with_the_ones_that_work(llama_model_path, tmp_path) -> None:
     found = identify(_header(tmp_path / "a.gguf", "deepseek2"))
     assert "deepseek2" in found.problem and "Gemma 3" in found.problem
-    from tests.conftest import _write_transformer_model
+    from conftest import _write_transformer_model
     odd = _write_transformer_model(tmp_path / "odd.gguf", arch="mystery")
     with GGUFFile(odd) as gguf, pytest.raises(ValueError, match="cannot execute mystery"):
         ExecutionStepper(gguf, CharTokenizer(64))

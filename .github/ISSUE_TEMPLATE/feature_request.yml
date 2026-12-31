@@ -1,0 +1,11 @@
+name: Idea or model request
+description: A feature, or a model design TensorTrace cannot open yet
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What would you like to do?
+      description: For a model, link to a GGUF file and paste the message TensorTrace shows.
+    validations:
+      required: true

@@ -23,6 +23,7 @@ Do not use it for fast text generation (use llama.cpp), for training, or for saf
 
 Facts:
 
+- Source: https://github.com/ericalbers/TensorTrace (`git clone https://github.com/ericalbers/TensorTrace.git`)
 - Install, in a clone of the repository: `pip install -e ".[viz,tokenizer]"`. Without the 3D window: `pip install -e ".[tokenizer]"`. Python 3.12 or later. It is developed and tested on Linux.
 - Runs: Llama-family, Qwen2, Qwen3, Qwen3.5 (tested on 0.8B and 35B-A3B), Gemma 1 to 3 (text only), Phi-3 and Phi-4, Mistral up to Ministral 3, and Granite 3 GGUF models, and the mixture-of-experts models Mixtral, Qwen2 MoE, Qwen3 MoE, Qwen3.5 MoE, Qwen 4 MoE (tested on 35B-A3B), OLMoE and Granite MoE. Models split into several files open as one. Merging, concepts and circuits do not support mixture-of-experts; averaging, concepts and circuits do not support Qwen3.5. An edited copy is always saved as one new file. Reads the usual quantizations, from IQ1 and Q2_K to Q8_0, F16 and BF16.
 - Author: Eric Albers ([website](https://www.ericalbers.com), [LinkedIn](https://www.linkedin.com/in/ericalbers314)).
@@ -67,6 +68,7 @@ Or run single commands, which print JSON:
 
 ## For contributors
 
+- [Contributing](CONTRIBUTING.md): reporting a bug, and what a change needs
 - [Onboarding](docs/ONBOARDING.md): a guided tour of the code with diagrams, setup and tests
 - [Architecture](ARCHITECTURE.md): the rules the design depends on, and the main types
 

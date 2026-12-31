@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -25,7 +25,7 @@ jobs:
       - run: >
           pip install -e ".[viz,tokenizer]"
           --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: model
         with:
           path: models
@@ -35,7 +35,7 @@ jobs:
           curl -fL --create-dirs -o models/Qwen3-0.6B-Q4_K_M.gguf
           https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf
       - run: xvfb-run -a python scripts/screenshot.py models/Qwen3-0.6B-Q4_K_M.gguf screenshot.png
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: screenshot
           path: screenshot.png
